@@ -1,0 +1,153 @@
+# AIS Scope
+
+A Baltic Sea AIS tracking and analysis app: live vessel map, time rewind/replay,
+vessel inspection with photos where available, and a triage view of physically
+suspicious tracks with explicit, human-readable evidence.
+
+**Status: planning.** The repository currently contains the implementation plan
+and the decision record. No application code has been written yet. The backend
+language is **Go**; the plan includes a suspected-collision detector and a
+sizing model for RAM, storage, and CPU.
+
+## What the app will do
+
+1. **Live map** of AIS traffic from free/open sources, initially the Baltic Sea.
+2. **Rewind and replay** any archived time range, with play/pause, speed control,
+   scrubbing, and shareable URLs.
+3. **Vessel inspection**: identity, flag, type, dimensions, destination, static
+   data history, track, and a photo when a properly licensed one exists.
+4. **Suspicious tracks tab**: filter by area, time, detector type, severity,
+   vessel type, flag, and more. Each vessel is listed once with the reasons it was
+   flagged (teleport, dark gap with projection deviation, sharp speed change,
+   sustained sideslip, land crossing, identity conflict, suspected collision, and
+   so on). Selecting a reason highlights the exact track segment and shows the
+   numbers behind it. A suspected collision is always labelled **unconfirmed**:
+   AIS shows proximity and kinematics, not physical contact.
+5. **Evidence, not verdicts**: every flag is explainable, versioned, and marked
+   for human review. AIS anomalies have many innocent causes, including receiver
+   errors, GNSS interference, and transponder faults.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/PLAN.md](docs/PLAN.md) | Product scope, user stories, phases, estimates, risks, acceptance criteria |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Decision record (ADR-style) with alternatives and reasoning |
+| [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) | Free AIS source evaluation, coverage, licensing, backfill strategy |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data model, API, replay design, deployment |
+| [docs/ANOMALY_DETECTION.md](docs/ANOMALY_DETECTION.md) | Detector formulas, thresholds, scoring, false-positive controls |
+| [docs/TESTING.md](docs/TESTING.md) | Unit, property, integration, E2E, performance, and detector-evaluation tests |
+
+## Recommended stack at a glance
+
+| Layer | Recommended | Main reason |
+|---|---|---|
+| Backend | Go 1.26+, `net/http` + chi, pgx + sqlc, goose | Single static binary, low RAM, strong concurrency, simple deployment |
+| Database | PostgreSQL 17 + TimescaleDB + PostGIS | One store for time series, geometry, relational metadata, and review state |
+| Ingest | MQTT/WebSocket connectors, pure-Go AIS decoder, batched `COPY` | Handles Baltic volume comfortably; official feeds are decoded JSON |
+| Batch analysis | Go worker, gonum, H3; Parquet/DuckDB for offline research | Reproducible analysis without a Python runtime in production |
+| Live fan-out | Redis Streams / pub-sub | Simple, already useful for cache and job queue |
+| API | REST + OpenAPI, WebSocket for live positions, Arrow for bulk tracks | Cacheable map queries; straightforward client code |
+| Frontend | React 19 + TypeScript + Vite | Ecosystem, map/table tooling, testability |
+| Map | MapLibre GL JS + deck.gl + OpenFreeMap | No API key, GPU rendering for many tracks, time-aware trail layers |
+| Charts/table | uPlot, TanStack Table + Virtual | Fast vessel telemetry charts and long result lists |
+| Tests | `go test`, rapid, testify, testcontainers-go, kin-openapi, Vitest, Playwright, k6 | Covers pure detectors, DB/API integration, UI replay, and load |
+| Deploy | Docker Compose on one VPS, S3-compatible backups | Right-sized for a Baltic regional service; clear scale-up path |
+
+## Backend sizing at a glance
+
+These are planning envelopes, not measured benchmarks. The model assumes
+**20–60 million AIS messages/day**, 90 days of raw positions in the database,
+2+ years of Parquet archive, and peak ingest of roughly 1,500–2,500 messages/s.
+Phase 0 replaces the assumption with measured volume.
+
+| Tier | vCPU | RAM | Hot NVMe | Object storage | Fits |
+|---|---|---|---|---|---|
+| Local development | 4 | 8 GB | 80 GB free | — | Fixtures, 1–7 days of data, Docker Compose |
+| MVP / low traffic | 4 | 16 GB | 500 GB | 1 TB | FI+DK feeds, 90 days, tens of users |
+| Recommended production | 8 | 32 GB | 1 TB | 2–4 TB | 90 days raw, 2+ years Parquet, 100+ concurrent users |
+| Scale-up | 16 DB + 8 workers | 64 GB DB + 16–32 GB workers | 2 TB+ | 5 TB+ | > 60M msgs/day or heavy analytics |
+
+Rules of thumb:
+
+- **Storage** ≈ `[7 days × messages/day + 83 days × messages/day ÷ compression] ×
+  150 B × 1.5`, with 3–6× compression after 7 days. Budget **150–500 GB** for the
+  90-day hot database and **0.3–1 TB/year** of Parquet, depending on source mix and
+  deduplication.
+- **RAM** is mostly PostgreSQL (`shared_buffers` ≈ 25% of host RAM) plus OS page
+  cache. The Go API itself typically uses 100–300 MB; the Go detector worker is
+  sized for 0.5–2 GB per concurrent job.
+- **CPU** is bursty: ingest and nightly detection matter more than average load.
+  4 vCPU is the floor; 8 vCPU leaves room for PostgreSQL, compression, backfills,
+  and a 24-hour detector run under 10 minutes.
+- Keep at least **20–30% free disk** for WAL, vacuum, compression, and restore
+  headroom.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.1 for the detailed model.
+
+## MVP scope
+
+- **Area**: Baltic Sea bounding box `52.5°N–66.5°N, 8.5°E–31.0°E`, plus named
+  sub-region presets (Gulf of Finland, Åland Sea, Bothnian Sea, Danish straits).
+- **Data**: Finnish Digitraffic (live + history), Danish Maritime Authority daily
+  archives (history), optional AISStream live gap-filler. HELCOM AIS access is the
+  path to true basin-wide coverage and is an explicit Phase 0 action.
+- **History**: at least 90 days available for replay; raw positions compressed
+  after 7 days and aggregated after 90 days.
+- **Detectors**: teleport/position jump, dark gap with projection deviation,
+  sharp speed change, sustained sideslip, land crossing, identity conflict,
+  correlated position anomalies across vessels, and suspected collision
+  (unconfirmed).
+- **Users**: anonymous, read-only triage UI; no accounts in the MVP. Review
+  feedback is stored with a local anonymous identity and rate limits.
+- **Platform**: responsive desktop-first web app; no native mobile app.
+
+## Coverage reality check
+
+No free source provides complete, uniform, high-resolution Baltic coverage.
+The honest MVP statement is:
+
+> AIS Scope shows the union of open Finnish and Danish land-based AIS feeds,
+> optionally supplemented by a free crowdsourced live stream. Coverage is strong
+> around Finland and Denmark, partial in the central Baltic and Swedish/Polish/
+> Baltic-state offshore areas, and not guaranteed anywhere. Basin-wide coverage
+> needs HELCOM AIS access or a commercial feed.
+
+This is documented in detail in [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md).
+
+## Data licensing and attribution
+
+- **Digitraffic** (Fintraffic): CC BY 4.0. Attribution required.
+- **Danish Maritime Authority / Beredskabsstyrelsen**: free historical AIS under
+  Danish PSI rules. Attribution terms to be confirmed in the Phase 0 spike.
+- **AISStream.io**: free live WebSocket, terms for storage/redistribution not
+  clearly documented. Treated as an optional, non-archived live source until
+  written clarification is obtained.
+- **OpenStreetMap / OpenFreeMap**: ODbL and OpenFreeMap attribution shown on the map.
+- **Photos**: only images with recorded license and attribution (Wikimedia
+  Commons, public domain, or explicitly licensed community uploads).
+
+Attribution strings are shown in the map footer and in an "About data" panel.
+
+## Non-goals for v1
+
+- Global or satellite AIS coverage.
+- Collision avoidance, collision-risk warnings, or navigation advice. A
+  *suspected collision* flag is retrospective triage of AIS kinematics, not a
+  safety system.
+- Automated reporting to authorities, or claims that a vessel has broken the law.
+- Predictive ETA, fleet management, multi-tenant accounts, native mobile apps.
+- Real-time anomaly alerts by email/SMS (the architecture leaves room for it).
+
+## Ethical and legal stance
+
+AIS is a public safety broadcast, but publishing "suspicious vessel" labels can
+harm operators and is technically uncertain. The app therefore:
+
+- uses neutral wording ("flagged for review", "anomaly", "not observed");
+- shows confidence and data-quality caveats next to every flag;
+- keeps a human in the loop and records dismissals with reasons;
+- never asserts intent or identity from AIS alone;
+- documents detector versions and thresholds so results are reproducible.
+
+See ADR-020 in [docs/DECISIONS.md](docs/DECISIONS.md).

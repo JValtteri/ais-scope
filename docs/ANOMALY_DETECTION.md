@@ -1,0 +1,985 @@
+# Anomaly Detection
+
+This document defines what "suspicious" means in AIS Scope, how each detector
+works, how false positives are controlled, and how the results are presented.
+
+## 1. Principles
+
+1. **Physical plausibility, not intent.** A flag says "this track is inconsistent
+   with the reported motion or with the data we have", not "this ship is doing
+   something illegal".
+2. **Evidence first.** Every detection carries the numbers, timestamps, geometry,
+   detector version, and config hash that produced it.
+3. **Observed, derived, projected.** Never mix them. A projected position is drawn
+   dashed and labelled; it is never used as evidence of where a ship was.
+4. **Coverage-aware.** Most "AIS gaps" are receiver gaps. Suppress them unless the
+   area is known to be covered.
+5. **Deterministic and versioned.** Same input + same config → same output. Re-runs
+   are comparable.
+6. **Conservative by default.** Precision matters more than recall at launch; a
+   short list of well-evidenced flags beats a flood of maybes.
+
+## 2. Pipeline
+
+```
+raw fixes
+  → clean (sentinels, placeholders, ordering, dedupe)
+  → identity epochs / static changes
+  → segment (split on gaps, identity changes, long port stays)
+  → build context (fixes, segments, coverage, ports, land, config)
+  → per-vessel detectors
+  → optional cross-vessel stage (suspected collision pairs, correlated jumps)
+  → score + confidence
+  → store anomaly events
+  → group per vessel/window for the list API
+```
+
+Each step is a pure function over values except the loading/storing at the edges.
+The context builder is the only place that knows about coverage and port masks.
+
+## 3. Cleaning rules
+
+Applied before any detector, in this order. Every rule has a test.
+
+| Rule | Condition | Action |
+|---|---|---|
+| Invalid coordinate | `lat ∉ [-90, 90]`, `lon ∉ [-180, 180]` | Drop |
+| Sentinel coordinate | `lat = 91`, `lon = 181`, both `0` | Drop |
+| Placeholder MMSI | `< 100000000`, ends `000000`/`999999`, `111111111` | Drop from vessel analysis |
+| Base station | MMSI `00xxxxxxx` | Store separately, never a vessel |
+| AtoN | MMSI `99xxxxxxx` | Store separately, exclude |
+| SAR aircraft | MMSI `111xxxxxx` | Exclude from vessel list |
+| SOG sentinel | `sog ≥ 102.2` | Null SOG |
+| COG sentinel | `cog ≥ 360` | Null COG |
+| Heading sentinel | `heading = 511` | Null heading |
+| ROT sentinel | `rot = -128` (or out of range) | Null ROT |
+| Duplicate key | same `(mmsi, event_ts)` | Keep best: `pos_accuracy`, then source priority, then closest to neighbours |
+| Out of order | `event_ts < previous` | Sort; if duplicate, keep first per key |
+| Clock skew | `received_at - event_ts` outside [-5 min, 24 h] | Keep with `quality=clock_suspect`; exclude from gap severity |
+| Identity change | static hash changes | Start new identity epoch; emit identity evidence |
+| Long gap | `Δt > segment_gap` (default 6 h) | New segment |
+| Port stay | SOG < 1 kn inside port polygon for > 2 h | New segment, `ended_reason=port` |
+
+Notes:
+
+- `event_ts` is the AIS-reported time resolved to a full UTC date. `received_at` is
+  the ingestor's clock. See ADR-021.
+- Dedupe keeps one fix per `(mmsi, event_ts)`. AIS timestamps have 1 s resolution, so
+  reports within the same second are merged; that is sufficient for track analysis
+  and prevents duplicate-receiver noise.
+- Multi-source duplicates with different positions are kept as one fix; the
+  disagreement is recorded as a quality flag and can feed the identity detector.
+
+## 4. Geodesy primitives
+
+All distances use WGS84. For short distances, a local equirectangular projection is
+accurate enough (error < 0.1% at Baltic latitudes over < 100 km); great-circle
+formulas are used for long legs.
+
+```go
+const earthRadiusM = 6_371_008.8
+
+type LatLon struct{ Lat, Lon float64 } // degrees
+
+func HaversineM(a, b LatLon) float64 {
+    phi1, phi2 := a.Lat*math.Pi/180, b.Lat*math.Pi/180
+    dPhi := phi2 - phi1
+    dLambda := (b.Lon - a.Lon) * math.Pi/180
+    h := math.Sin(dPhi/2)*math.Sin(dPhi/2) +
+        math.Cos(phi1)*math.Cos(phi2)*math.Sin(dLambda/2)*math.Sin(dLambda/2)
+    return 2 * earthRadiusM * math.Asin(math.Sqrt(h))
+}
+
+func InitialBearingDeg(a, b LatLon) float64 {
+    phi1, phi2 := a.Lat*math.Pi/180, b.Lat*math.Pi/180
+    dLambda := (b.Lon - a.Lon) * math.Pi/180
+    y := math.Sin(dLambda) * math.Cos(phi2)
+    x := math.Cos(phi1)*math.Sin(phi2) -
+        math.Sin(phi1)*math.Cos(phi2)*math.Cos(dLambda)
+    return math.Mod(math.Atan2(y, x)*180/math.Pi+360, 360)
+}
+
+func Wrap180(deg float64) float64 {
+    return math.Mod(math.Mod(deg+180, 360)+360, 360) - 180
+}
+
+func Destination(a LatLon, bearingDeg, distanceM float64) LatLon {
+    delta := distanceM / earthRadiusM
+    theta := bearingDeg * math.Pi / 180
+    phi1, lambda1 := a.Lat*math.Pi/180, a.Lon*math.Pi/180
+    phi2 := math.Asin(math.Sin(phi1)*math.Cos(delta) +
+        math.Cos(phi1)*math.Sin(delta)*math.Cos(theta))
+    lambda2 := lambda1 + math.Atan2(
+        math.Sin(theta)*math.Sin(delta)*math.Cos(phi1),
+        math.Cos(delta)-math.Sin(phi1)*math.Sin(phi2),
+    )
+    return LatLon{
+        Lat: phi2 * 180 / math.Pi,
+        Lon: math.Mod(lambda2*180/math.Pi+540, 360) - 180,
+    }
+}
+```
+
+Derived per consecutive pair:
+
+```go
+dtS := fix2.EventTS.Sub(fix1.EventTS).Seconds()
+dM := HaversineM(fix1.Pos, fix2.Pos)
+vImpliedKn := dM / dtS * 1.943844
+bearing := InitialBearingDeg(fix1.Pos, fix2.Pos)
+```
+
+Along-track / cross-track relative to the earlier course:
+
+```go
+delta := Wrap180(bearing - fix1.COG)
+alongM := dM * math.Cos(delta*math.Pi/180)
+crossM := dM * math.Sin(delta*math.Pi/180)
+```
+
+## 5. Detector catalog
+
+Detector IDs are stable strings used in the database and API. Codes are the
+specific reason variants shown in the UI.
+
+### 5.1 `teleport` — implausible position jump
+
+**Question:** did the vessel move farther than physically possible between two
+reports?
+
+**Inputs:** consecutive fixes, reported SOG/COG, ship type, position accuracy.
+
+**Formula:**
+
+```
+threshold_kn = max(50, v_max_type_kn + 20)
+flag if:
+    Δt ≥ 2 s
+    d ≥ 2 km
+    v_implied_kn > threshold_kn
+```
+
+`v_max_type_kn` defaults: cargo 25, tanker 20, passenger 40, high-speed 45, tug 15,
+fishing 15, other 40. The hard floor of 50 kn avoids flagging fast craft; the
+type-aware part catches a cargo ship "moving" at 54 kn.
+
+**Exclusions / downgrades:**
+
+- Single-axis jumps (`|Δlat| / |Δlon| > 50` or inverse): likely coordinate bit
+  error → code `POSITION_OUTLIER`, severity ≤ 0.3, confidence ≤ 0.4.
+- `Δt < 2 s`: duplicate/multipath → ignore.
+- The next fix returns near the previous location: single bad fix → low severity.
+  Collapse an outbound-and-return pair through one outlier into a single
+  `POSITION_OUTLIER` event (do not emit one event per leg).
+- The next fix stays near the new location: persistent jump → high severity.
+- Both endpoints inside the same port polygon and `d < 10 km`: berth/reporting
+  glitch → suppress.
+
+**Severity:**
+
+```
+r = v_implied_kn / threshold_kn
+severity = min(0.95, 0.40 + 0.55 × max(0, log10(r)))  # 1×→0.40, 3×→0.66, 10×→0.95
+```
+
+**Confidence:** base 0.55; +0.15 if next fix confirms; +0.10 if `pos_accuracy`;
++0.10 if two sources agree; +0.10 if clustered; −0.20 if axis-aligned; cap 0.95.
+
+**Evidence:**
+
+```json
+{
+  "from": [24.951, 60.169],
+  "to": [25.402, 59.881],
+  "distance_km": 46.8,
+  "dt_s": 10,
+  "implied_speed_kn": 9097,
+  "reported_sog_kn": 12.4,
+  "threshold_kn": 50.0,
+  "next_fix_confirms": true,
+  "axis_aligned": false
+}
+```
+
+**UI summary:** "Position jump: 46.8 km in 10 s (implied 9,097 kn)."
+
+---
+
+### 5.2 `dark_gap` — not observed while en route, then far from projection
+
+**Question:** while the vessel was making way, we stopped hearing it; when it
+reappeared, was it somewhere the last reported motion could not explain?
+
+**Definition of a gap:** `Δt` between consecutive fixes greater than
+`max(15 min, 5 × median_interval_6h)`. The median interval is computed per vessel
+from the surrounding 6 h, so a Class B vessel with sparse reporting is not flagged
+for a normal interval.
+
+**En-route test:** median SOG over the last 5 fixes before the gap ≥ 3 kn, and
+median SOG over the first 5 fixes after ≥ 3 kn. Alternatively navigational status
+indicates "under way" and the vessel is outside a port polygon.
+
+**Projection:** from the last fix, using the last reliable COG and median SOG:
+
+```
+d_pred_m = v_before_mps × Δt_s
+projected = destination(last_pos, cog_before, d_pred_m)
+```
+
+If COG is missing, use the bearing of the last 10 min of track. If SOG is missing,
+use the median of the last 10 min.
+
+**Errors:**
+
+```
+projection_error_m = haversine_m(projected, reappeared)
+along_m, cross_m   = components relative to cog_before
+implied_avg_kn     = haversine_m(last_pos, reappeared) / Δt_s × 1.943844
+```
+
+**Flag if any:**
+
+```
+A) projection_error_km > max(20, 0.25 × d_pred_km)
+B) |wrap180(cog_after - cog_before)| ≥ 45° and projection_error_km > 10
+C) implied_avg_kn > v_max_type_kn + 5          # physically impossible
+```
+
+**Coverage suppression (critical):**
+
+- Sample the great-circle path every 5 km plus both endpoints.
+- `coverage_fraction` = share of samples in cells/hours above the coverage
+  threshold (ADR-023).
+- If `coverage_fraction < 0.6`, set `coverage_ok=false` and:
+  - suppress the anomaly by default, or
+  - keep it with severity ≤ 0.3 and a visible "expected coverage gap" caveat.
+- If either endpoint is in a port/anchorage polygon and SOG < 2 kn, suppress as
+  `GAP_AT_BERTH`.
+
+**Severity:**
+
+```
+gap_score    = clamp(log10(gap_min / 30) / log10(24 * 60 / 30), 0, 1)
+error_score  = clamp(projection_error_km / 100, 0, 1)
+course_score = clamp(|Δcog| / 180, 0, 1)
+
+severity = min(0.95, 0.50 × error_score + 0.30 × gap_score + 0.20 × course_score)
+if implied_avg_kn > v_max_type_kn + 5: severity = max(severity, 0.90)
+```
+
+**Confidence:** base 0.55; +0.15 if ≥ 3 fixes before and after; +0.10 if
+`coverage_ok`; +0.10 if both sources/positions accurate; −0.25 if coverage
+fraction < 0.6; −0.15 if the gap is mostly explained by a known port stay.
+
+**Codes:**
+
+- `GAP_PROJECTION_DEVIATION` — the main flag.
+- `GAP_COURSE_CHANGE` — course change alone is the strongest signal.
+- `GAP_IMPOSSIBLE_SPEED` — reappearance implies impossible average speed.
+- `GAP_AT_BERTH` — suppressed/low.
+- `GAP_UNCOVERED` — suppressed/low.
+
+**Evidence:** gap start/end, duration, last fix, projected point, actual
+reappearance, projection/along/cross error, SOG/COG before/after, course change,
+coverage fraction, port proximity.
+
+**UI summary:** "Not observed for 3 h 12 min while underway; reappeared 61 km from
+the projected position, course changed 78°."
+
+**Wording:** "not observed", never "went dark" in the primary label. The evidence
+card may say "AIS gap" and explain coverage.
+
+---
+
+### 5.3 `speed_change` — sharp speed change while underway
+
+**Question:** did reported SOG change faster than this vessel type can physically
+accelerate or decelerate?
+
+**Preprocessing:** median-filter SOG with a 5-sample window to remove single-sample
+glitches; drop sentinel values.
+
+**Type limits (`a_max`, kn/min):**
+
+| Group | Limit |
+|---|---|
+| Tanker | 1.5 |
+| Cargo | 2.0 |
+| Passenger/ferry | 5.0 |
+| High-speed craft | 8.0 |
+| Tug / pilot / towing | 6.0 |
+| Fishing | 4.0 |
+| Other / unknown | 4.0 |
+
+**Formula:** compare median SOG in a 5-minute window before vs after the candidate
+point.
+
+```
+Δsog = |sog_after - sog_before|
+threshold = min(12, a_max × 5)      # cap for very maneuverable types
+flag if Δsog ≥ threshold
+    and sog_before > 2 kn                       # was making way, so a stop is real
+    and not inside a port/anchorage polygon     # exclude berthing and anchoring
+    and ROT < 20 °/min at the transition
+```
+
+**Corroboration:** compute the same change from positions (displacement over the
+window). If the track shows it, the change is physically real: `corroborated=true`.
+If not, it is likely a transponder/reporting glitch: `corroborated=false` and the
+severity is reduced.
+
+**Severity:**
+
+```
+ratio = Δsog / threshold
+base  = 0.35 + 0.30 × min(1, (ratio - 1) / 2)
+if corroborated: severity = base
+else:            severity = min(0.35, base × 0.6)
+```
+
+**Confidence:** base 0.6; +0.15 if corroborated; +0.10 if ≥ 5 clean samples on each
+side; −0.25 if ROT is high or the vessel is in a port; cap 0.9.
+
+**Codes:** `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK`.
+
+**Evidence:** before/after median SOG, timestamps, Δsog, implied acceleration
+(kn/min), type limit, ROT, corroborated flag, distance covered.
+
+**UI summary:** "Speed 14.2 → 3.1 kn in 2 min (5.6 kn/min; cargo limit ~2)."
+
+---
+
+### 5.4 `sideslip` — sustained heading/course mismatch
+
+**Question:** is the vessel moving significantly sideways relative to where its bow
+points, for longer than currents or a turn can explain?
+
+**Definitions:**
+
+```
+crab_deg = wrap180(cog - heading)
+lateral_offset_m ≈ distance_over_window × sin(|crab|)
+```
+
+**Validity:** heading not null and not 511; SOG ≥ 4 kn; at least 5 fixes in a
+10-minute window; not inside a port polygon; ROT < 20 °/min and |ΔCOG| < 30° over
+the window (exclude turns).
+
+**Flag:**
+
+```
+median(|crab_deg|) ≥ 30°
+and duration ≥ 10 min
+and lateral_offset_m ≥ 500
+```
+
+Why 30°? At 10 kn with a 1 kn cross-current, the current-induced crab is about 5.7°;
+severe leeway is typically < 10°. A sustained 30° is far outside normal
+environmental effects in the Baltic. It indicates a heading sensor error, a drifting
+vessel reporting speed, or manipulated heading/COG.
+
+**Variants:**
+
+- **Constant bias**: standard deviation of `crab_deg` < 5° and duration > 6 h. Code
+  `HEADING_OFFSET_PERSISTENT`, severity 0.35, confidence 0.6, note "possible compass
+  or installation error". Not a strong suspicion.
+- **Varying / large**: code `SIDESLIP`, severity 0.45–0.95 by angle and offset.
+
+**Severity:**
+
+```
+ang_score    = clamp((median_abs_crab - 30) / 45, 0, 1)
+offset_score = clamp(lateral_offset_m / 3000, 0, 1)
+severity = min(0.95, 0.45 + 0.35 × ang_score + 0.20 × offset_score)
+```
+
+At the 30° threshold with a 1.5 km lateral offset this yields ≈ 0.55 (medium);
+at 60° with a 3 km offset it is ≈ 0.88 (critical).
+
+**Confidence:** base 0.6; +0.15 if heading is present on every fix; +0.10 if
+`pos_accuracy`; −0.2 if COG/heading are quantized or missing in part of the window;
+cap 0.9.
+
+**Evidence:** median/max crab angle, signed mean, duration, SOG, lateral offset,
+ROT, heading availability, constant-bias flag.
+
+**UI summary:** "Heading 090° vs course 128° for 23 min at 9.4 kn (≈ 1.1 km lateral
+offset)."
+
+**Optional improvement:** subtract Copernicus CMEMS surface currents to get a
+through-water course before computing crab; this reduces false positives in strong
+current areas. Deferred (ADR deferred list).
+
+---
+
+### 5.5 `motion_inconsistent` — reported motion does not match the track
+
+**Question:** does the reported SOG/COG vector disagree with the actual displacement
+over a sustained window?
+
+**Formula:** over a 10-minute window with ≥ 5 fixes:
+
+```
+actual_speed_kn = distance / duration × 1.943844
+actual_bearing  = bearing(first, last)
+speed_error_kn  = |actual_speed_kn - median_sog_kn|
+dir_error_deg   = |wrap180(actual_bearing - median_cog_deg)|
+```
+
+**Flag:**
+
+```
+speed_error_kn ≥ 3
+or (dir_error_deg ≥ 30 and actual_speed_kn ≥ 3)
+```
+
+Exclude turns (ROT/ΔCOG), port polygons, and windows spanning a gap.
+
+**Why it matters:** it catches manipulated SOG/COG even when heading is unavailable,
+and it corroborates sideslip and speed-change flags.
+
+**Severity:** 0.45–0.8 by error magnitude; **confidence** 0.6–0.85 with clean fixes.
+
+**Codes:** `MOTION_SPEED_MISMATCH`, `MOTION_DIRECTION_MISMATCH`.
+
+**Interaction:** `motion_inconsistent` and `sideslip` overlap. When both fire for the
+same window, count only the stronger one in the vessel score (ADR-009 consequence).
+
+---
+
+### 5.6 `land` — track crosses land
+
+**Question:** does the track pass over land in a way that cannot be explained by a
+canal, map error, or a single bad fix?
+
+**Land mask:** Natural Earth 10m land polygons (public domain), with inland water
+removed, buffered inward by 300 m to tolerate coastline generalization. OSM canals
+and fairways are whitelisted: Kiel Canal, Saimaa Canal, Göta Canal, and any
+`waterway=canal`/`fairway` within 500 m (optional refinement).
+
+**Rule:** sample the segment every 200 m; flag if either
+
+- ≥ 3 consecutive fixes are ≥ 1 km inland, or
+- the sampled path spends ≥ 2 km inland continuously.
+
+**Suppression:** a single fix inland → `POSITION_OUTLIER` low severity, not `LAND`.
+Coordinates inside a known lake/port basin are not land.
+
+**Severity:** 0.5 + 0.4 × clamp(max_inland_km / 10, 0, 1).
+
+**Confidence:** 0.7 if ≥ 3 fixes with `pos_accuracy`; 0.5 if only one source; 0.9 if
+multiple sources agree.
+
+**Code:** `LAND_CROSSING`.
+
+**Evidence:** inland distance, fix count, start/end, sampled polygon intersection,
+map/land-mask version.
+
+**Note:** this is also a data-quality signal; the evidence card says "could be a
+positioning error, a map generalization error, or manipulated position".
+
+---
+
+### 5.7 `identity` — contradictory identity or simultaneous positions
+
+**Question:** is this MMSI being used by more than one transmitter, or is the static
+identity internally inconsistent?
+
+**Checks:**
+
+| Check | Code | Severity |
+|---|---|---|
+| Same MMSI in two clusters > 50 km apart within 10 min, each with ≥ 2 fixes | `MMSI_SIMULTANEOUS_POSITIONS` | 0.85 |
+| IMO checksum invalid | `IMO_INVALID` | 0.30 |
+| MID in MMSI does not match flag/callsign pattern | `MID_MISMATCH` | 0.35 |
+| Dimensions change > 20% mid-voyage | `DIMENSIONS_CHANGED` | 0.40 |
+| Ship type changes mid-voyage | `TYPE_CHANGED` | 0.45 |
+| Name/callsign changes without a long gap or port call | `IDENTITY_CHANGED` | 0.40 |
+| Two MMSIs report the same IMO simultaneously far apart | `IMO_CONFLICT` | 0.75 |
+
+**Confidence:** high for simultaneous positions (0.7–0.9); lower for static
+inconsistencies (0.5–0.7), because misconfigured transponders are common.
+
+**Clustering:** use a simple grid/DBSCAN over the 10-minute window, not a full
+trajectory model. The evidence includes both clusters and the alternating timestamps.
+
+---
+
+### 5.8 `correlated_jumps` — multiple vessels, same source and target
+
+**Question:** did several vessels appear to jump from the same area to the same
+target area at nearly the same time? This is characteristic of GNSS interference or
+a spoofing attack affecting many receivers, not of one rogue ship.
+
+**Stage 2 algorithm:**
+
+1. Collect `teleport` events in a 30-minute window (configurable).
+2. Cluster source points with DBSCAN `eps = 10 km`, `min_samples = 3`.
+3. Cluster target points with DBSCAN `eps = 100 m`.
+4. Require ≥ 3 distinct MMSIs sharing a source cluster and a target cluster.
+5. Emit one area-level event plus attach a corroborating reason to each vessel.
+
+**Severity:** `max(individual severity, 0.85)`; **confidence** 0.85.
+
+**Code:** `CORRELATED_POSITION_JUMPS`.
+
+**Evidence:** vessel count, source/target centroids, time span, radius, sample MMSIs.
+
+**Important:** AIS-only evidence cannot attribute the cause. The card says "possible
+GNSS interference or spoofing; affects multiple vessels; not a determination about
+any individual ship". This pattern has been documented in the Baltic and elsewhere.
+
+---
+
+### 5.9 `suspected_collision` — close approach plus incompatible kinematics
+
+**Question:** did two vessels come into close proximity while at least one showed a
+kinematic discontinuity consistent with a physical contact, without a benign
+explanation such as berthing, a lock, or a tug operation?
+
+AIS cannot prove contact. The detector looks for the *combination* of geometry and
+kinematics that makes a collision plausible; the output is always a review item.
+
+**Stage:** cross-vessel pair scan after cleaning and segmentation. Candidate pairs
+are found with an H3/grid bucket, not all-pairs comparison.
+
+**Candidate conditions (all required):**
+
+```
+CPA ≤ 300 m (closest point of approach, derived from interpolated track segments)
+both vessels have ≥ 3 clean fixes within the pair window
+at least one vessel had SOG ≥ 5 kn before the event
+both tracks lie outside port/anchorage/lock polygons
+```
+
+CPA is derived from linear interpolation between observed fixes and is labelled
+"estimated". It is not rendered as an observed position and cannot be used as the
+sole evidence. Candidate pairs are compared within a `pair_window_min` (10 min)
+window, and interpolation is only allowed across fixes ≤ `max_interpolation_s`
+(60 s); longer gaps reduce confidence instead of being bridged. Pairs that pass
+close to a port boundary are not suppressed outright, but they are downweighted by
+the confidence rule below.
+
+The lower MMSI is stored as `mmsi` and the higher as `related_mmsi`. That stable
+ordering makes the pair symmetric, idempotent, and safe to re-run; presentation may
+swap the perspective, but storage does not.
+
+**Kinematic trigger (at least one):**
+
+```
+A) speed loss: SOG drops ≥ 70% within ≤ 3 min, or falls from ≥ 6 kn to ≤ 2 kn
+B) deceleration + course change: |ΔSOG|/Δt exceeds 2× the type acceleration limit
+   AND |ΔCOG| ≥ 30° within the same 3 min
+C) track termination: last fix is within 500 m of the other vessel, no further fix
+   for ≥ 30 min, and coverage_ok=true on the predicted path
+```
+
+Require a second corroborating signal for high confidence: both vessels show a
+discontinuity, CPA ≤ 100 m, or track termination with coverage. A single speed drop
+near a passing vessel is not enough for a high-confidence flag.
+
+**Severity:**
+
+```
+drop_ratio = (pre_sog - post_sog) / max(pre_sog, 0.1)
+absolute_stop = pre_sog >= 6 and post_sog <= 2
+
+closeness  = clamp((300 - cpa_m) / 300, 0, 1)
+speed      = clamp((drop_ratio - 0.70) / 0.30, 0, 1)
+if absolute_stop and speed < 0.5: speed = 0.5   # 6 kn → 2 kn is still meaningful
+course     = clamp((|Δcog| - 30) / 60, 0, 1)
+termination = 1 if C else 0
+kinematic  = max(speed, course, termination)
+
+severity = min(0.95, 0.60 + 0.25 × closeness + 0.15 × kinematic)  # 0.60–0.95
+```
+
+**Confidence:** base 0.40; +0.15 if both tracks have ≥ 5 clean fixes; +0.10 if
+CPA ≤ 100 m; +0.10 if both vessels show a discontinuity; +0.10 if a track ends and
+coverage is confirmed; +0.10 if two independent sources agree; −0.20 if either
+track comes within `port_buffer_km` (1 km) of a port/anchorage boundary; −0.15 if
+coverage is uncertain or only one source; clamp to 0.05–0.90.
+
+**Exclusions / downgrades:**
+
+- Both vessels in a port, anchorage, lock, or canal: suppress.
+- One vessel is a tug/pilot/towing vessel in a normal operation: downweight and
+  require the stronger kinematic trigger; do not suppress automatically.
+- Routine ferry berthing, close passing in a narrow channel, or a race: suppress
+  when the kinematic trigger is absent.
+- A single position outlier that creates a false close approach: remove via the
+  teleport cleaning rules before pairing.
+- One vessel has no AIS or is outside coverage: not detectable. State this
+  limitation in the evidence card.
+
+**Evidence:** both MMSIs, CPA and time, observed vs interpolated flag, closing
+speed, pre/post SOG, deceleration, course change, track-end flag, distance to port,
+coverage fraction, and both track segments. The UI summary is "Two vessels came
+within 84 m at 14:32 UTC; one lost 11 kn in 40 s. AIS cannot confirm contact."
+
+**Label:** `Suspected collision (unconfirmed)`. Never "collision", "hit", "struck",
+or "accident" in the primary label.
+
+---
+
+### 5.10 Detector summary table
+
+| ID | Code(s) | Primary input | Key threshold | Typical severity |
+|---|---|---|---|---|
+| `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
+| `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) | 0.3–0.95 |
+| `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ type acceleration × 5 min | 0.21–0.65 |
+| `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading | ≥ 30° for ≥ 10 min | 0.35–0.95 |
+| `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
+| `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
+| `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
+| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 300 m + ≥ 70% speed loss or ≥ 30° course change in ≤ 3 min | 0.60–0.95 |
+| `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
+
+## 6. Scoring and grouping
+
+### 6.1 Atomic detection
+
+```
+contribution_i = severity_i × confidence_i × weight_detector
+```
+
+Default weights: `teleport 1.0`, `suspected_collision 1.0`, `correlated_jumps 1.0`,
+`dark_gap 0.9`, `land 0.8`, `sideslip 0.75`, `motion_inconsistent 0.7`,
+`speed_change 0.6`, `identity 0.5`, `position_outlier 0.2`.
+
+Weights express how much a detector's signal should move the triage score, not its
+truth. They are config, not code.
+
+### 6.2 Vessel/window score
+
+```
+score = 1 - Π(1 - contribution_i)
+bonus = min(0.10, 0.03 × max(0, distinct_families - 1))
+score = min(0.99, score + bonus)
+```
+
+- `distinct_families` counts independent detector families (teleport, gap, speed,
+  sideslip, land, identity, collision). The bonus is capped at +0.10.
+- Mutually exclusive pairs: `sideslip` + `motion_inconsistent` (keep the stronger);
+  `teleport` + `land` for the same fixes (keep `teleport`, which is more specific).
+- When `suspected_collision` fires, suppress the overlapping `speed_change`,
+  `motion_inconsistent`, and `sideslip` events on **both vessels in the pair** and
+  in the same window, so the same kinematic event is not counted three times.
+- Score is a **triage rank**, not a probability and not a verdict.
+
+### 6.3 Score bands
+
+`severity` on a detection is the physical seriousness of that event; the score band
+is the triage rank of the vessel/window row.
+
+| Score band | Label | UI treatment |
+|---|---|---|
+| < 0.25 | Info | Grey, hidden by default |
+| 0.25–0.44 | Low | Blue/grey chip |
+| 0.45–0.64 | Medium | Amber chip |
+| 0.65–0.84 | High | Orange chip |
+| ≥ 0.85 | Critical | Red chip, bold row |
+
+Color is never the only signal: every chip has a label and an icon.
+
+The same bands label atomic severity in API responses: a row's `severity` is the
+maximum severity of its detections, while its score band is computed from the
+aggregate. A high-severity event can therefore sit in a medium score band when its
+confidence is low.
+
+### 6.4 Grouping
+
+- API default: one row per `(mmsi, selected window)`.
+- Each row contains all detections in the window, the top three reasons, and the
+  total count.
+- A "show events" toggle expands to atomic detections.
+- Grouping must not hide a severe event: if any detection is high/critical, the row
+  is high/critical even if the aggregate score is lower (defensive rule).
+
+## 7. False-positive controls
+
+| Cause | Detector affected | Control |
+|---|---|---|
+| No receiver coverage | `dark_gap` | Coverage mask, path sampling, `coverage_ok` suppression |
+| Port/anchorage stay | `dark_gap`, `speed_change` | Port polygons, SOG < 2, suppression |
+| Normal manoeuvring | `speed_change`, `sideslip` | ROT/ΔCOG exclusion, type limits, persistence |
+| GPS multipath / glitch | `teleport`, `land` | Single-fix outlier handling, next-fix confirmation |
+| Coordinate bit error | `teleport` | Axis-aligned jump filter |
+| MMSI reuse | all | Identity epochs, simultaneous-position detector |
+| Clock skew | `dark_gap`, `speed_change` | `event_ts` vs `received_at`, quality flag |
+| Duplicate/out-of-order | all | Dedupe and sort before detectors |
+| Current / leeway | `sideslip` | 30° threshold, lateral offset, optional CMEMS correction |
+| Compass bias | `sideslip` | Constant-bias variant, lower severity |
+| Legitimate fast craft | `teleport` | Type-aware max speed and 50 kn floor |
+| Berthing / lock / narrow channel | `suspected_collision` | Port/lock polygons, CPA + kinematic requirement, routine-close-pass suppression |
+| Tug / pilot / towing operation | `suspected_collision` | Downweight and require stronger kinematics; never treat proximity alone as a flag |
+| Single position glitch creating a pair | `suspected_collision` | Clean and outlier-filter tracks before pairing |
+| Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
+| AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
+| Weather/ice avoidance | all | Route deviation is not a v1 detector; human review |
+| GNSS interference (many ships) | `teleport`, `land` | Correlated-jumps stage raises confidence and shifts wording to area-level |
+
+The coverage mask is the single most important control. It must be built and tested
+before the `dark_gap` detector ships.
+
+## 8. Detector configuration
+
+Validated by `koanf` + `go-playground/validator`. Stored in `detector_config`; the
+active version is explicit. Example (`backend/internal/config/detectors.yaml`):
+
+```yaml
+version: "2026-11-01"
+coverage:
+  cell_resolution: 7          # H3 resolution (~5 km²)
+  min_fixes_per_hour: 20
+  min_vessels_per_hour: 5
+  path_sample_km: 5
+  min_coverage_fraction: 0.6
+
+teleport:
+  min_distance_km: 2
+  min_dt_s: 2
+  hard_floor_kn: 50
+  type_margin_kn: 20
+  max_v_kn: {cargo: 25, tanker: 20, passenger: 40, high_speed: 45, tug: 15, fishing: 15, other: 40}
+  axis_ratio: 50
+  cluster:
+    window_min: 30
+    source_eps_km: 10
+    target_eps_km: 0.1
+    min_vessels: 3
+
+dark_gap:
+  min_gap_min: 15
+  interval_multiplier: 5
+  enroute_min_sog_kn: 3
+  port_buffer_km: 5
+  min_projection_error_km: 20
+  projection_error_ratio: 0.25
+  course_change_deg: 45
+  impossible_speed_margin_kn: 5
+  suppress_uncovered: true
+
+speed_change:
+  window_min: 5
+  min_sog_kn: 2
+  max_rot_deg_min: 20
+  a_max_kn_min: {tanker: 1.5, cargo: 2.0, passenger: 5.0, high_speed: 8.0, tug: 6.0, fishing: 4.0, other: 4.0}
+  threshold_cap_kn: 12
+
+sideslip:
+  min_sog_kn: 4
+  min_duration_min: 10
+  min_fixes: 5
+  max_crab_deg: 30
+  min_lateral_offset_m: 500
+  max_rot_deg_min: 20
+  max_cog_change_deg: 30
+  persistent_bias_std_deg: 5
+  persistent_bias_min_h: 6
+
+motion_inconsistent:
+  window_min: 10
+  min_fixes: 5
+  speed_error_kn: 3
+  direction_error_deg: 30
+
+land:
+  sample_step_m: 200
+  min_inland_km: 1
+  min_inland_fixes: 3
+  land_buffer_m: 300
+
+identity:
+  simultaneous_radius_km: 50
+  simultaneous_window_min: 10
+  min_cluster_fixes: 2
+
+suspected_collision:
+  pair_window_min: 10
+  cpa_max_m: 300
+  hard_cpa_m: 100
+  fix_time_tolerance_s: 60
+  min_fixes_per_vessel: 3
+  min_pre_sog_kn: 5
+  speed_drop_ratio: 0.70
+  speed_drop_window_min: 3
+  stop_from_sog_kn: 6
+  stop_sog_kn: 2
+  course_change_deg: 30
+  decel_factor: 2.0
+  track_end_radius_m: 500
+  track_end_min: 30
+  port_buffer_km: 1
+  max_interpolation_s: 60
+
+scoring:
+  weights:
+    teleport: 1.0
+    suspected_collision: 1.0
+    correlated_jumps: 1.0
+    dark_gap: 0.9
+    land: 0.8
+    sideslip: 0.75
+    motion_inconsistent: 0.7
+    speed_change: 0.6
+    identity: 0.5
+    position_outlier: 0.2
+  multi_family_bonus: 0.03
+  multi_family_cap: 0.10
+```
+
+Every threshold above is a starting point, not a validated constant. Phase 3
+calibrates them on a labelled 30-day sample and freezes v1.
+
+## 9. Evaluation and calibration
+
+### 9.1 Labelled set
+
+- 30 days of Baltic data stratified by sub-region, season, and ship type.
+- 100–200 events hand-labelled by replaying the track and checking independent
+  context: port calls, weather, known spoofing studies, and consistency across
+  nearby vessels. Add every available suspected-collision event and an equal
+  number of hard negatives (close passes, berthings, tug operations).
+- Include the four categories:
+  1. true anomaly (confirmed),
+  2. data-quality artefact,
+  3. normal operation (hard negative),
+  4. ambiguous (excluded from precision/recall but kept for review).
+
+### 9.2 Metrics
+
+| Metric | Target |
+|---|---|
+| Precision at medium+ (excluding suspected collision) | ≥ 0.80 |
+| Recall for teleport | ≥ 0.70 |
+| Recall for dark gap | ≥ 0.70 |
+| Precision for suspected collision at medium+ | ≥ 0.70; review-first and always labelled unconfirmed |
+| Collision recall on the labelled event set | Measured, no launch target; events are rare and AIS-incomplete |
+| False positives per 1,000 vessel-days | < 5 for sideslip/speed |
+| Score calibration | monotonic: higher bins have higher precision |
+| Runtime for 24 h | < 10 min |
+
+Report per detector, per ship type, and per sub-region. A detector that is excellent
+in the Gulf of Finland and poor in the Danish straits is not ready.
+
+### 9.3 Process
+
+1. Tune on days 1–15, validate on days 16–30. Never tune on the validation split.
+2. Freeze a config version; store its hash with every anomaly.
+3. Run a backtest over 90 days and compare flag counts per detector.
+4. Review the top 50 flags manually; record why each is right or wrong.
+5. Publish the precision/recall note in the release PR.
+6. Re-evaluate quarterly or when the data source changes.
+
+### 9.4 Regression protection
+
+- Synthetic scenarios in `data/scenarios/` for unit tests.
+- A downsampled "golden day" fixture for end-to-end detector counts.
+- A CI job that fails if the flag count for the golden day changes by more than a
+  set tolerance without an explicit config version bump.
+
+## 10. Presentation in the UI
+
+### 10.1 List row
+
+```
+EXAMPLE  🇫🇮  Cargo · 180 m · MMSI 230000001          score 0.87 · CRITICAL
+AIS gap · Teleport · Sideslip                          3 reasons
+Last seen 2026-11-13 22:41 UTC · window 24 h
+```
+
+- The vessel name is a link to the vessel panel.
+- Reason chips are buttons; clicking one zooms/highlights that segment.
+- A confidence bar and "data quality" icon sit next to the score.
+- The row has a keyboard-accessible expand action for all evidence.
+
+### 10.2 Evidence card
+
+Sections: What happened (summary), Numbers (table), Track (mini-map with observed
+solid / projected dashed), Data quality (fix count, sources, accuracy, coverage),
+Detector (id, version, config hash), Disclaimer.
+
+Example numbers table for a gap:
+
+| Field | Value |
+|---|---|
+| Not observed | 3 h 12 min |
+| Last fix | 60.169°N, 24.951°E |
+| Projected | 60.030°N, 25.710°E |
+| Reappeared | 59.720°N, 25.120°E |
+| Projection error | 61.2 km |
+| Along-track error | 18.4 km |
+| Cross-track error | 58.3 km |
+| Speed before / after | 13.2 / 9.1 kn |
+| Course change | 78° |
+| Expected coverage on path | 84% (covered) |
+
+### 10.3 Map highlighting
+
+- Observed segment: solid, normal track color.
+- Flagged segment: thicker accent color with a subtle glow.
+- Projected segment: dashed, 40% opacity, "projected" label.
+- Gap interval: hollow/dotted connector only when "show projected" is on.
+- Anomaly marker at the most diagnostic point (jump target, reappearance, max
+  sideslip, inland point, collision CPA).
+- Suspected collision: both observed tracks are highlighted and the CPA is marked;
+  neither track is extrapolated beyond observed fixes.
+- Clicking elsewhere in the row clears the highlight.
+
+### 10.4 Language
+
+Use: "flagged for review", "not observed", "projected", "possible", "suspected
+collision (unconfirmed)", "consistent with", "anomaly".
+
+Avoid: "illegal", "dark ship", "spoofing vessel", "smuggler", "guilty",
+"collision" as a statement of fact, "hit", "struck", "accident", or "confirmed
+attack" (unless a human reviewer explicitly confirms and the evidence supports it).
+
+The evidence card always includes: "AIS is self-reported and can be affected by
+receiver errors, transponder faults, and radio-frequency interference. This flag is
+not a determination of wrongdoing."
+
+## 11. Future detectors (not v1)
+
+| Detector | Idea | Why later |
+|---|---|---|
+| Route deviation | Learn common routes (density/HMM/map-matching); flag large deviations | Needs route baselines and labels |
+| Rendezvous / at-sea transfer | Two vessels < 500 m for > 2 h, SOG < 1, away from ports | High false-positive rate without tuning |
+| Dark rendezvous | A gap starts/ends near another vessel's track | Requires correlating gaps and tracks |
+| Unusual loitering | Stop in an area with no anchorage and no port | Needs good anchorage polygons |
+| Draft inconsistency | Draft changes without a port call | Requires reliable static messages |
+| Jamming | Simultaneous AIS loss for many vessels in an area | Receiver-side data and area model |
+| Identity via RF fingerprint | Carrier frequency offset / RSSI | Needs raw radio data |
+| Current-corrected sideslip | Subtract CMEMS currents | Extra dependency; only if false positives justify |
+| Fishing behaviour | Loitering/trawling patterns | Digitraffic filters fishing vessels; other sources needed |
+
+## 12. Test scenarios
+
+| Scenario | Expected |
+|---|---|
+| Straight transit, 12 kn, 2 s fixes | No flags |
+| Single 50 km jump then return | `POSITION_OUTLIER` low, not `TELEPORT` |
+| Persistent 50 km jump | `TELEPORT` high |
+| 4 h gap, straight projection, covered area | No flag (or low) |
+| 4 h gap, 60 km off projection, covered | `GAP_PROJECTION_DEVIATION` high |
+| 4 h gap, 60 km off projection, uncovered | Suppressed / low |
+| Gap at berth | Suppressed (`GAP_AT_BERTH`) |
+| Cargo 14 → 3 kn in 2 min, positions agree | `SPEED_DROP` medium |
+| Cargo SOG spike 12 → 40 → 12 in 10 s | `SPEED_INCONSISTENT_WITH_TRACK` low |
+| 30° crab for 20 min at 10 kn | `SIDESLIP` medium/high |
+| Constant 12° crab for 8 h | `HEADING_OFFSET_PERSISTENT` low |
+| Track crosses 3 km of land | `LAND_CROSSING` high |
+| Two clusters 300 km apart, alternating | `MMSI_SIMULTANEOUS_POSITIONS` high |
+| Five ships jump to same target in 10 min | `CORRELATED_POSITION_JUMPS` critical |
+| Two cargo ships reach 80 m in open water; one drops 12 → 0 kn in 40 s, other turns 40° | `SUSPECTED_COLLISION` high severity, medium confidence |
+| Ferry berths at a terminal with a nearby moored vessel | Suppressed (port polygon / no collision trigger) |
+| Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag |
+| One vessel stops in a lock beside another | Suppressed |
+| Suspected collision with only one vessel in coverage | Not detectable; limitation stated, no flag |
+| Duplicate/out-of-order fixes | No flags |
+| Clock skew + 30 min gap | Gap flagged with low confidence or suppressed |
+
+The exact fixtures live in `data/scenarios/*.yaml`; the expected detection codes and
+minimum severity are asserted in unit tests. See [TESTING.md](TESTING.md).
