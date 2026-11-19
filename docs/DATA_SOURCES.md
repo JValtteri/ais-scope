@@ -48,16 +48,27 @@
   are limited to about 60 requests/minute.
 - **License**: CC BY 4.0. Display "AIS data: Fintraffic / Digitraffic, CC BY 4.0".
 - **Quirks**:
-  - Location message timestamps are epoch **seconds**; metadata timestamps are
-    epoch **milliseconds**.
+  - MQTT location message timestamps are epoch **seconds**; metadata timestamps
+    are epoch **milliseconds**. The REST `from`/`to` query parameters are epoch
+    **milliseconds**.
+  - REST requires `Accept-Encoding: gzip`; a plain `curl` without it gets HTTP 406.
+  - REST returns the **latest fix per MMSI** in the requested window, not a full
+    message history. The POC therefore polls the snapshot on an interval and
+    builds its own bounded time series.
   - Fishing vessels (AIS type 30) are filtered out by Digitraffic.
   - AIS fields are already decoded; `timestamp` inside the message is the AIS
     UTC second, `timestampExternal` is receiver time in ms.
   - Coverage is Finnish-station-centric; offshore and foreign-EEZ gaps are real.
 - **History**: the REST endpoint accepts `from`/`to`, and observers have obtained
-  multi-year data from it, but retention is not documented as a guarantee. Verify
-  the actual horizon and response size in Phase 0. For bulk backfill, prefer the
-  DMA archive; use Digitraffic history to fill Finnish gaps and recent days.
+  multi-year data from it, but retention is not documented as a guarantee. A
+  spike on 2026-11-19 found recent windows useful (a 3-minute window returned
+  362 fixes) while windows 6–72 h back returned only a handful of latest fixes,
+  so REST is treated as a snapshot source until the horizon is verified. For
+  bulk backfill, prefer the DMA archive; use Digitraffic history to fill Finnish
+  gaps and recent days.
+- **Measured POC sizes (2026-11-19)**: locations snapshot ≈ 35 kB for roughly
+  1000 vessels; metadata snapshot ≈ 42 kB for roughly 800 vessels. Well within
+  the development budget when retained for 24 h.
 
 ### 3.2 Danish Maritime Authority / Beredskabsstyrelsen — history
 
@@ -221,8 +232,10 @@ These rules are implemented in the cleaning layer and tested directly; see
 
 ## 8. Phase 0 verification checklist
 
-- [ ] Digitraffic: actual history horizon, max response size, rate limit with a
-      proper `Digitraffic-User` header, MQTT stability over 24 h.
+- [x] Digitraffic REST: gzip requirement, epoch-ms `from`/`to`, latest-per-MMSI
+      semantics, response size, `Digitraffic-User` header. Verified in the POC spike.
+- [ ] Digitraffic: actual history horizon, rate limit under sustained polling,
+      and MQTT stability over 24 h.
 - [ ] DMA: latest available date, daily row count, schema for 2026, attribution
       wording, bulk download throughput.
 - [ ] HELCOM: application route, timeline, cost, redistribution constraints.

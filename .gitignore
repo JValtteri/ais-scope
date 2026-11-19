@@ -1,0 +1,10 @@
+# Bounded local data and build output
+/data/
+/bin/
+*.db
+*.db-shm
+*.db-wal
+
+# Editor/OS noise
+.DS_Store
+*.tmp

@@ -1,0 +1,166 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ais-scope/internal/core"
+	"ais-scope/internal/detector"
+	"ais-scope/internal/store"
+)
+
+func testServer(t *testing.T) (*Server, time.Time) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "api.db"), 10<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	fixes := []core.Fix{
+		{MMSI: 230000001, EventTS: now.Add(-time.Minute), ReceivedAt: now, Lat: 60.1, Lon: 24.9,
+			SOG: core.Ptr(12.0), COG: core.Ptr(90.0), PosAccuracy: true, MsgType: 1, Source: "test"},
+		{MMSI: 230000002, EventTS: now.Add(-time.Minute), ReceivedAt: now, Lat: 59.0, Lon: 20.0,
+			SOG: core.Ptr(8.0), PosAccuracy: true, MsgType: 1, Source: "test"},
+		{MMSI: 230000003, EventTS: now.Add(time.Hour), ReceivedAt: now, Lat: 60.2, Lon: 25.0,
+			PosAccuracy: true, MsgType: 1, Source: "test"},
+	}
+	if _, err := st.UpsertFixes(ctx(), fixes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertVessels(ctx(), []core.Vessel{{
+		MMSI: 230000001, Name: "TEST", Flag: "FI", ShipType: core.Ptr(70),
+		UpdatedAt: now, Source: "test",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	anomalies := detector.NewTeleport(detector.DefaultTeleportConfig()).Evaluate([]core.Fix{
+		{MMSI: 230000001, EventTS: now.Add(-2 * time.Minute), Lat: 60, Lon: 24, PosAccuracy: true},
+		{MMSI: 230000001, EventTS: now.Add(-time.Minute), Lat: 60, Lon: 24.5, PosAccuracy: true},
+	})
+	if _, err := st.UpsertAnomalies(ctx(), anomalies); err != nil {
+		t.Fatal(err)
+	}
+	s := New(st, "")
+	s.now = func() time.Time { return now }
+	return s, now
+}
+
+func ctx() context.Context { return context.Background() }
+
+func get(t *testing.T, s *Server, path string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON for %s: %v (%s)", path, err, rec.Body.String())
+	}
+	return rec.Code, body
+}
+
+func TestHealth(t *testing.T) {
+	s, _ := testServer(t)
+	code, body := get(t, s, "/api/v1/health")
+	if code != http.StatusOK || body["status"] != "ok" || body["source"] != "digitraffic" {
+		t.Fatalf("health = %d %+v", code, body)
+	}
+	storeData := body["store"].(map[string]any)
+	if storeData["positions"] != float64(3) {
+		t.Fatalf("positions = %v", storeData["positions"])
+	}
+	if storeData["max_db_bytes"] != float64(10<<20) {
+		t.Fatalf("max_db_bytes = %v", storeData["max_db_bytes"])
+	}
+}
+
+func TestVesselsFiltersAndShape(t *testing.T) {
+	s, now := testServer(t)
+	path := "/api/v1/vessels?bbox=24,59.5,26,61&t=" + urlQuery(now)
+	code, body := get(t, s, path)
+	if code != http.StatusOK || body["count"] != float64(1) {
+		t.Fatalf("vessels = %d %+v", code, body)
+	}
+	item := body["items"].([]any)[0].(map[string]any)
+	if item["mmsi"] != float64(230000001) || item["name"] != "TEST" || item["flag"] != "FI" {
+		t.Fatalf("unexpected vessel item: %+v", item)
+	}
+	if item["sog_kn"] != float64(12) {
+		t.Fatalf("sog = %v", item["sog_kn"])
+	}
+
+	// Future fix must not appear before its timestamp.
+	code, body = get(t, s, "/api/v1/vessels?bbox=24,59.5,26,61&t="+urlQuery(now.Add(-30*time.Minute)))
+	if code != http.StatusOK || body["count"] != float64(0) {
+		t.Fatalf("time filter failed: %d %+v", code, body)
+	}
+}
+
+func TestVesselDetailAndTrack(t *testing.T) {
+	s, _ := testServer(t)
+	code, body := get(t, s, "/api/v1/vessels/230000001")
+	if code != http.StatusOK {
+		t.Fatalf("detail = %d %+v", code, body)
+	}
+	if body["vessel"].(map[string]any)["name"] != "TEST" {
+		t.Fatalf("detail = %+v", body)
+	}
+	code, _ = get(t, s, "/api/v1/vessels/999999999")
+	if code != http.StatusNotFound {
+		t.Fatalf("missing vessel = %d", code)
+	}
+
+	code, body = get(t, s, "/api/v1/vessels/230000001/track")
+	if code != http.StatusOK || body["count"] != float64(1) {
+		t.Fatalf("track = %d %+v", code, body)
+	}
+	points := body["points"].([]any)[0].([]any)
+	if points[0] != float64(24.9) || points[1] != float64(60.1) {
+		t.Fatalf("track point = %+v", points)
+	}
+}
+
+func TestAnomaliesHaveEvidence(t *testing.T) {
+	s, _ := testServer(t)
+	code, body := get(t, s, "/api/v1/anomalies")
+	if code != http.StatusOK || body["count"] != float64(1) {
+		t.Fatalf("anomalies = %d %+v", code, body)
+	}
+	item := body["items"].([]any)[0].(map[string]any)
+	if item["detector_version"] != detector.TeleportVersion {
+		t.Fatalf("detector version missing: %+v", item)
+	}
+	evidence := item["evidence"].(map[string]any)
+	if evidence["implied_speed_kn"] == nil || evidence["distance_m"] == nil {
+		t.Fatalf("evidence = %+v", evidence)
+	}
+	if item["caveat"] == "" {
+		t.Fatal("anomaly must carry a caveat")
+	}
+}
+
+func TestInvalidRequests(t *testing.T) {
+	s, _ := testServer(t)
+	for _, path := range []string{
+		"/api/v1/vessels?bbox=bad",
+		"/api/v1/vessels?t=not-a-time",
+		"/api/v1/vessels?limit=0",
+		"/api/v1/vessels/not-a-number",
+		"/api/v1/anomalies?from=bad",
+	} {
+		code, body := get(t, s, path)
+		if code != http.StatusBadRequest || body["error"] == nil {
+			t.Errorf("%s: code=%d body=%+v", path, code, body)
+		}
+	}
+}
+
+func urlQuery(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
+}

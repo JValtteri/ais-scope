@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AIS Scope — POC</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>AIS Scope <span class="pill">POC</span></h1>
+      <p class="subtitle">Baltic AIS tracking and explainable anomaly triage — single source: Digitraffic</p>
+    </div>
+    <div id="health" class="health">Loading health…</div>
+  </header>
+
+  <main>
+    <section class="workspace">
+      <div class="map-wrap">
+        <div class="map-toolbar">
+          <label for="time-slider">Playhead</label>
+          <input id="time-slider" type="range" min="0" max="1000" value="1000" step="1" aria-label="Replay position in stored time range">
+          <button id="play" type="button" aria-label="Play replay">Play</button>
+          <button id="live" type="button" aria-label="Jump to latest stored data">Latest</button>
+          <span id="time-label" class="time-label">—</span>
+        </div>
+        <svg id="map" viewBox="0 0 800 600" role="img" aria-label="Schematic map of stored AIS positions in the Baltic bounding box">
+          <g id="grid"></g>
+          <g id="tracks"></g>
+          <g id="vessels"></g>
+        </svg>
+        <p class="map-note">Schematic lon/lat grid (no basemap in POC). Vessel triangles point along course over ground.</p>
+      </div>
+
+      <aside class="sidebar">
+        <section class="card">
+          <h2>Vessels <span id="vessel-count" class="count">0</span></h2>
+          <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
+        </section>
+
+        <section class="card detail" id="detail" hidden>
+          <h2>Vessel detail</h2>
+          <dl id="detail-fields"></dl>
+          <h3>Flags for review</h3>
+          <ul id="anomaly-list" class="anomaly-list"></ul>
+        </section>
+
+        <section class="card">
+          <h2>About this data</h2>
+          <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
+          <p>Flags are evidence for human review, not determinations of wrongdoing or contact.</p>
+          <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0</p>
+        </section>
+      </aside>
+    </section>
+  </main>
+
+  <footer>
+    <span>AIS Scope POC · schematic map, no external tiles · data capped locally at 50 MiB by default</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

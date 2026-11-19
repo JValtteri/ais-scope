@@ -4,10 +4,13 @@ A Baltic Sea AIS tracking and analysis app: live vessel map, time rewind/replay,
 vessel inspection with photos where available, and a triage view of physically
 suspicious tracks with explicit, human-readable evidence.
 
-**Status: planning.** The repository currently contains the implementation plan
-and the decision record. No application code has been written yet. The backend
-language is **Go**; the plan includes a suspected-collision detector and a
-sizing model for RAM, storage, and CPU.
+**Status: single-source POC implemented.** The repository contains the planning
+documents plus a runnable Go POC: bounded SQLite storage, Digitraffic REST
+ingestion, read API, one versioned teleport detector, and a minimal web UI.
+The production target remains Go + PostgreSQL/TimescaleDB/PostGIS; the POC
+deliberately uses one local file and one data source to stay within the 1 GB
+development-data cap. See [docs/ROADMAP.md](docs/ROADMAP.md) for the build order
+and test gates.
 
 ## What the app will do
 
@@ -31,12 +34,35 @@ sizing model for RAM, storage, and CPU.
 
 | Document | Contents |
 |---|---|
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Ordered implementation steps, test gates, POC definition of done |
 | [docs/PLAN.md](docs/PLAN.md) | Product scope, user stories, phases, estimates, risks, acceptance criteria |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Decision record (ADR-style) with alternatives and reasoning |
 | [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) | Free AIS source evaluation, coverage, licensing, backfill strategy |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data model, API, replay design, deployment |
 | [docs/ANOMALY_DETECTION.md](docs/ANOMALY_DETECTION.md) | Detector formulas, thresholds, scoring, false-positive controls |
 | [docs/TESTING.md](docs/TESTING.md) | Unit, property, integration, E2E, performance, and detector-evaluation tests |
+
+## POC quickstart
+
+Requires Go 1.26+ (the module pins the toolchain) and `jq` for the smoke check.
+No Docker, database server, or API key is needed.
+
+```bash
+make test                 # unit, store, adapter, API, and detector tests
+make smoke                # offline fixture ingest + API/UI + 1 GB budget check
+
+go run ./cmd/ais-scope ingest --fixture-locations testdata/digitraffic_locations.json \
+  --fixture-vessels testdata/digitraffic_vessels.json
+go run ./cmd/ais-scope serve
+# open http://localhost:8080
+```
+
+For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
+once, and `serve` polls every 30 s by default. The local DB defaults to 50 MiB
+with 24 h retention; caps over 1000 MiB are rejected. Data is pruned after each
+ingest batch. API documentation is available at `/api/v1/health`,
+`/api/v1/vessels`, `/api/v1/vessels/{mmsi}`,
+`/api/v1/vessels/{mmsi}/track`, and `/api/v1/anomalies`.
 
 ## Recommended stack at a glance
 

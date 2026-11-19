@@ -1,0 +1,220 @@
+// Command ais-scope runs the single-source POC: a bounded ingestor, read API,
+// and static web UI.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"ais-scope/internal/ais"
+	"ais-scope/internal/api"
+	"ais-scope/internal/core"
+	"ais-scope/internal/ingest"
+	"ais-scope/internal/store"
+)
+
+const (
+	defaultDB        = "data/ais-scope.db"
+	defaultWeb       = "web"
+	defaultAddr      = ":8080"
+	defaultMaxMB     = 50
+	absoluteMaxMB    = 1000
+	defaultRetention = 24 * time.Hour
+	defaultPoll      = 30 * time.Second
+	defaultLookback  = 5 * time.Minute
+	userAgent        = "AISScope/0.1 (local development; https://example.invalid/ais-scope)"
+)
+
+func main() {
+	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = serve(os.Args[2:])
+	case "ingest":
+		err = ingestOnce(os.Args[2:])
+	case "help", "-h", "--help":
+		usage()
+		return
+	default:
+		usage()
+		err = fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	if err != nil {
+		log.Fatalf("error: %v", err)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `Usage: ais-scope <command> [options]
+
+Commands:
+  serve   Run the API, static UI, and background Digitraffic polling
+  ingest  Ingest one snapshot (live, or from recorded fixture files)
+
+Run 'ais-scope <command> -h' for command options.`)
+}
+
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dbPath := fs.String("db", defaultDB, "SQLite file path")
+	webDir := fs.String("web", defaultWeb, "static web directory")
+	addr := fs.String("addr", defaultAddr, "listen address")
+	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
+	retention := fs.Duration("retention", defaultRetention, "position retention")
+	poll := fs.Duration("poll", defaultPoll, "Digitraffic polling interval; 0 disables polling")
+	lookback := fs.Duration("lookback", defaultLookback, "source time window per poll")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath, *maxMB, *retention)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := ais.NewClient("", userAgent, 20*time.Second)
+	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback))
+	if *poll > 0 {
+		go ingestor.RunLoop(ctx, *poll)
+		log.Printf("polling Digitraffic every %s (lookback %s)", *poll, *lookback)
+	}
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           api.New(st, *webDir).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("serving %s (db=%s, cap=%d MiB)", *addr, *dbPath, *maxMB)
+		errCh <- srv.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func ingestOnce(args []string) error {
+	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+	dbPath := fs.String("db", defaultDB, "SQLite file path")
+	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
+	retention := fs.Duration("retention", defaultRetention, "position retention")
+	lookback := fs.Duration("lookback", defaultLookback, "source time window")
+	fixtureLocations := fs.String("fixture-locations", "", "recorded Digitraffic locations JSON")
+	fixtureVessels := fs.String("fixture-vessels", "", "recorded Digitraffic vessels JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath, *maxMB, *retention)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	var fixes []core.Fix
+	var vessels []core.Vessel
+	client := ais.NewClient("", userAgent, 20*time.Second)
+
+	if *fixtureLocations != "" {
+		data, err := os.ReadFile(*fixtureLocations)
+		if err != nil {
+			return err
+		}
+		stats, fixStats, err := ais.ParseLocations(data, ais.SourceName, now)
+		if err != nil {
+			return err
+		}
+		fixes = stats
+		log.Printf("fixture locations: %d accepted, %d rejected, %d duplicates",
+			fixStats.Accepted, fixStats.Rejected, fixStats.Duplicates)
+	} else {
+		from := now.Add(-*lookback)
+		var stats ais.Stats
+		fixes, stats, err = client.FetchLocations(context.Background(), from, now, now)
+		if err != nil {
+			return err
+		}
+		log.Printf("live locations: %d accepted, %d rejected, %d duplicates",
+			stats.Accepted, stats.Rejected, stats.Duplicates)
+	}
+
+	if *fixtureVessels != "" {
+		data, err := os.ReadFile(*fixtureVessels)
+		if err != nil {
+			return err
+		}
+		vessels, err = ais.ParseVessels(data, ais.SourceName, now)
+		if err != nil {
+			return err
+		}
+	} else if *fixtureLocations == "" {
+		vessels, err = client.FetchVessels(context.Background(), now)
+		if err != nil {
+			return err
+		}
+	}
+
+	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback))
+	result, err := ingestor.Ingest(context.Background(), fixes, vessels, now)
+	if err != nil {
+		return err
+	}
+	stats, err := st.Stats(context.Background())
+	if err != nil {
+		return err
+	}
+	log.Printf("ingest complete: %d fixes, %d vessels, %d anomalies, %d pruned; db=%d/%d bytes",
+		result.Fixes, result.Vessels, result.Anomalies, result.Pruned,
+		stats.DBBytes, stats.MaxDBBytes)
+	return nil
+}
+
+func openStore(path string, maxMB int, retention time.Duration) (*store.Store, error) {
+	if maxMB <= 0 || maxMB > absoluteMaxMB {
+		return nil, fmt.Errorf("max-db-mb must be between 1 and %d", absoluteMaxMB)
+	}
+	if retention <= 0 {
+		return nil, fmt.Errorf("retention must be positive")
+	}
+	if err := os.MkdirAll(dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	return store.Open(path, int64(maxMB)<<20, retention)
+}
+
+func dir(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(path[i]) {
+			return path[:i]
+		}
+	}
+	return "."
+}

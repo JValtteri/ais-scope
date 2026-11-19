@@ -1,0 +1,699 @@
+// Package store owns the bounded local SQLite database used by the POC.
+// Production will replace this package with Postgres/TimescaleDB but keep the
+// same read/write methods.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"ais-scope/internal/core"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS position (
+    mmsi         INTEGER NOT NULL,
+    event_ts     INTEGER NOT NULL,
+    received_at  INTEGER NOT NULL,
+    lat          REAL NOT NULL,
+    lon          REAL NOT NULL,
+    sog          REAL,
+    cog          REAL,
+    heading      REAL,
+    rot          REAL,
+    nav_status   INTEGER,
+    pos_accuracy INTEGER NOT NULL,
+    raim         INTEGER NOT NULL,
+    msg_type     INTEGER NOT NULL,
+    source       TEXT NOT NULL,
+    PRIMARY KEY (mmsi, event_ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS position_event_ts_idx ON position(event_ts);
+
+CREATE TABLE IF NOT EXISTS vessel (
+    mmsi        INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '',
+    call_sign   TEXT NOT NULL DEFAULT '',
+    imo         INTEGER,
+    ship_type   INTEGER,
+    flag        TEXT NOT NULL DEFAULT '??',
+    length_m    REAL,
+    beam_m      REAL,
+    draught_m   REAL,
+    destination TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL,
+    source      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_state (
+    source         TEXT PRIMARY KEY,
+    last_success_at INTEGER,
+    last_error     TEXT NOT NULL DEFAULT '',
+    snapshots      INTEGER NOT NULL DEFAULT 0,
+    rows_total     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS anomaly (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    mmsi             INTEGER NOT NULL,
+    code             TEXT NOT NULL,
+    detector_version TEXT NOT NULL,
+    started_at       INTEGER NOT NULL,
+    ended_at         INTEGER NOT NULL,
+    severity         REAL NOT NULL,
+    confidence       REAL NOT NULL,
+    summary          TEXT NOT NULL,
+    evidence         TEXT NOT NULL,
+    UNIQUE (mmsi, code, detector_version, started_at, ended_at)
+);
+CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
+`
+
+// Store is a single-file, size-bounded store.
+type Store struct {
+	db        *sql.DB
+	path      string
+	maxBytes  int64
+	retention time.Duration
+}
+
+// Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
+// prunes old positions until the file is below 80% of it.
+func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("maxBytes must be positive")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// One connection keeps the POC free of SQLite lock contention.
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, path: path, maxBytes: maxBytes, retention: retention}
+	for _, pragma := range []string{
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA auto_vacuum = INCREMENTAL",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create schema: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) DB() *sql.DB { return s.db }
+
+// IngestState is the health record for one source.
+type IngestState struct {
+	Source        string
+	LastSuccessAt time.Time
+	LastError     string
+	Snapshots     int
+	RowsTotal     int
+}
+
+type Stats struct {
+	Positions  int
+	Vessels    int
+	Anomalies  int
+	DBBytes    int64
+	MaxDBBytes int64
+	RetentionH float64
+	FirstFix   time.Time
+	LastFix    time.Time
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+// UpsertFixes inserts or updates fixes using (mmsi, event_ts) as the key.
+func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) {
+	if len(fixes) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO position
+ (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
+  pos_accuracy, raim, msg_type, source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(mmsi, event_ts) DO UPDATE SET
+ received_at=excluded.received_at, lat=excluded.lat, lon=excluded.lon,
+ sog=excluded.sog, cog=excluded.cog, heading=excluded.heading, rot=excluded.rot,
+ nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
+ raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, f := range fixes {
+		_, err := stmt.ExecContext(ctx,
+			f.MMSI, f.EventTS.UnixMilli(), f.ReceivedAt.UnixMilli(),
+			f.Lat, f.Lon, nullableFloat(f.SOG), nullableFloat(f.COG),
+			nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
+			boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source)
+		if err != nil {
+			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(fixes), nil
+}
+
+// UpsertVessels stores the latest metadata snapshot.
+func (s *Store) UpsertVessels(ctx context.Context, vessels []core.Vessel) (int, error) {
+	if len(vessels) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO vessel
+ (mmsi, name, call_sign, imo, ship_type, flag, length_m, beam_m, draught_m,
+  destination, updated_at, source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(mmsi) DO UPDATE SET
+ name=excluded.name, call_sign=excluded.call_sign, imo=excluded.imo,
+ ship_type=excluded.ship_type, flag=excluded.flag, length_m=excluded.length_m,
+ beam_m=excluded.beam_m, draught_m=excluded.draught_m,
+ destination=excluded.destination, updated_at=excluded.updated_at,
+ source=excluded.source`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, v := range vessels {
+		_, err := stmt.ExecContext(ctx,
+			v.MMSI, v.Name, v.CallSign, nullableInt64(v.IMO), nullableInt(v.ShipType),
+			v.Flag, nullableFloat(v.LengthM), nullableFloat(v.BeamM),
+			nullableFloat(v.DraughtM), v.Destination, v.UpdatedAt.UnixMilli(), v.Source)
+		if err != nil {
+			return 0, fmt.Errorf("upsert vessel %d: %w", v.MMSI, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(vessels), nil
+}
+
+// UpsertAnomalies stores detector results idempotently.
+func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (int, error) {
+	if len(anomalies) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO anomaly
+ (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
+ severity=excluded.severity, confidence=excluded.confidence,
+ summary=excluded.summary, evidence=excluded.evidence`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, a := range anomalies {
+		evidence := a.Evidence
+		if len(evidence) == 0 {
+			evidence = json.RawMessage(`{}`)
+		}
+		_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
+			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
+			a.Confidence, a.Summary, string(evidence))
+		if err != nil {
+			return 0, fmt.Errorf("upsert anomaly %d: %w", a.MMSI, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(anomalies), nil
+}
+
+// Latest returns the newest fix per MMSI at or before at, limited to bbox.
+func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+       nav_status, pos_accuracy, raim, msg_type, source
+FROM (
+  SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
+  FROM position p WHERE event_ts <= ?
+)
+WHERE rn = 1 AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
+ORDER BY event_ts DESC LIMIT ?`,
+		at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	fixes := make([]core.Fix, 0, limit)
+	ids := make([]any, 0, limit)
+	for rows.Next() {
+		fix, err := scanFix(rows)
+		if err != nil {
+			return nil, err
+		}
+		fixes = append(fixes, fix)
+		ids = append(ids, fix.MMSI)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	vessels, err := s.vesselsByMMSI(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.VesselPosition, 0, len(fixes))
+	for _, fix := range fixes {
+		v, ok := vessels[fix.MMSI]
+		if !ok {
+			v = core.Vessel{MMSI: fix.MMSI, Flag: "??", Source: fix.Source}
+		}
+		out = append(out, core.VesselPosition{Vessel: v, Fix: fix})
+	}
+	return out, nil
+}
+
+// Vessel returns the latest metadata and the newest fix for one MMSI.
+func (s *Store) Vessel(ctx context.Context, mmsi int64) (*core.Vessel, *core.Fix, error) {
+	vessels, err := s.vesselsByMMSI(ctx, []any{mmsi})
+	if err != nil {
+		return nil, nil, err
+	}
+	v, ok := vessels[mmsi]
+	if !ok {
+		return nil, nil, nil
+	}
+	var fix *core.Fix
+	row := s.db.QueryRowContext(ctx, `
+SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+       nav_status, pos_accuracy, raim, msg_type, source
+FROM position WHERE mmsi = ? ORDER BY event_ts DESC LIMIT 1`, mmsi)
+	scanned, err := scanFix(row)
+	if err == nil {
+		fix = &scanned
+	} else if err != sql.ErrNoRows {
+		return nil, nil, err
+	}
+	return &v, fix, nil
+}
+
+// Fixes returns one vessel's fixes in chronological order.
+func (s *Store) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limit int) ([]core.Fix, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	query := `
+SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+       nav_status, pos_accuracy, raim, msg_type, source
+FROM position WHERE mmsi = ?`
+	args := []any{mmsi}
+	if !from.IsZero() {
+		query += " AND event_ts >= ?"
+		args = append(args, from.UnixMilli())
+	}
+	if !to.IsZero() {
+		query += " AND event_ts <= ?"
+		args = append(args, to.UnixMilli())
+	}
+	query += " ORDER BY event_ts ASC LIMIT ?"
+	args = append(args, limit)
+	return queryFixes(ctx, s.db, query, args...)
+}
+
+// AllFixes returns bounded fixes in a time window, grouped by MMSI. It is used
+// by the batch detector runner, not by the map API.
+func (s *Store) AllFixes(ctx context.Context, from, to time.Time, maxRows int) (map[int64][]core.Fix, error) {
+	if maxRows <= 0 {
+		maxRows = 100000
+	}
+	query := `
+SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+       nav_status, pos_accuracy, raim, msg_type, source
+FROM position WHERE 1 = 1`
+	args := []any{}
+	if !from.IsZero() {
+		query += " AND event_ts >= ?"
+		args = append(args, from.UnixMilli())
+	}
+	if !to.IsZero() {
+		query += " AND event_ts <= ?"
+		args = append(args, to.UnixMilli())
+	}
+	query += " ORDER BY mmsi, event_ts LIMIT ?"
+	args = append(args, maxRows)
+	fixes, err := queryFixes(ctx, s.db, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64][]core.Fix)
+	for _, fix := range fixes {
+		out[fix.MMSI] = append(out[fix.MMSI], fix)
+	}
+	return out, nil
+}
+
+// Anomalies returns detector results in a time window.
+func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	query := `SELECT id, mmsi, code, detector_version, started_at, ended_at,
+	                 severity, confidence, summary, evidence
+	          FROM anomaly WHERE 1 = 1`
+	args := []any{}
+	if !from.IsZero() {
+		query += " AND started_at >= ?"
+		args = append(args, from.UnixMilli())
+	}
+	if !to.IsZero() {
+		query += " AND started_at <= ?"
+		args = append(args, to.UnixMilli())
+	}
+	query += " ORDER BY started_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Anomaly{}
+	for rows.Next() {
+		var a core.Anomaly
+		var started, ended int64
+		var evidence string
+		if err := rows.Scan(&a.ID, &a.MMSI, &a.Code, &a.DetectorVersion, &started,
+			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence); err != nil {
+			return nil, err
+		}
+		a.StartedAt = time.UnixMilli(started).UTC()
+		a.EndedAt = time.UnixMilli(ended).UTC()
+		a.Evidence = json.RawMessage(evidence)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SetIngestState records a successful snapshot or the last failure.
+func (s *Store) SetIngestState(ctx context.Context, state IngestState) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO ingest_state (source, last_success_at, last_error, snapshots, rows_total)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(source) DO UPDATE SET
+ last_success_at=excluded.last_success_at, last_error=excluded.last_error,
+ snapshots=excluded.snapshots, rows_total=excluded.rows_total`,
+		state.Source, nullableTime(state.LastSuccessAt), state.LastError,
+		state.Snapshots, state.RowsTotal)
+	return err
+}
+
+func (s *Store) IngestState(ctx context.Context, source string) (IngestState, error) {
+	var state IngestState
+	var success sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+SELECT source, last_success_at, last_error, snapshots, rows_total
+FROM ingest_state WHERE source = ?`, source).Scan(
+		&state.Source, &success, &state.LastError, &state.Snapshots, &state.RowsTotal)
+	if err == sql.ErrNoRows {
+		return IngestState{Source: source}, nil
+	}
+	if err != nil {
+		return state, err
+	}
+	if success.Valid {
+		state.LastSuccessAt = time.UnixMilli(success.Int64).UTC()
+	}
+	return state, nil
+}
+
+// Prune enforces retention and the byte cap. It returns the number of removed
+// position rows.
+func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
+	cutoff := now.UTC().Add(-s.retention).UnixMilli()
+	res, err := s.db.ExecContext(ctx, "DELETE FROM position WHERE event_ts < ?", cutoff)
+	if err != nil {
+		return 0, err
+	}
+	removed, _ := res.RowsAffected()
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", cutoff); err != nil {
+		return int(removed), err
+	}
+
+	target := int64(float64(s.maxBytes) * 0.8)
+	for {
+		size, err := s.fileSize()
+		if err != nil || size <= s.maxBytes {
+			return int(removed), err
+		}
+		// Delete the oldest 10% first; fewer, larger transactions are faster
+		// than deleting row by row.
+		res, err := s.db.ExecContext(ctx, `
+DELETE FROM position WHERE (mmsi, event_ts) IN (
+  SELECT mmsi, event_ts FROM position ORDER BY event_ts LIMIT
+  MAX(1, (SELECT COUNT(*) FROM position) / 10)
+)`)
+		if err != nil {
+			return int(removed), err
+		}
+		n, _ := res.RowsAffected()
+		removed += n
+		if n == 0 {
+			if err := s.truncateToTarget(ctx, target); err != nil {
+				return int(removed), err
+			}
+			size, err := s.fileSize()
+			if err != nil || size <= s.maxBytes {
+				return int(removed), err
+			}
+			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
+		}
+		if err := s.incrementalVacuum(ctx); err != nil {
+			return int(removed), err
+		}
+	}
+}
+
+func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
+	if target <= 0 {
+		return nil
+	}
+	size, err := s.fileSize()
+	if err == nil && size <= target {
+		return nil
+	}
+	// Old anomalies are cheap to recompute; drop them before the fixes.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly"); err != nil {
+		return err
+	}
+	return s.incrementalVacuum(ctx)
+}
+
+func (s *Store) incrementalVacuum(ctx context.Context) error {
+	// A fixed number of pages per call keeps the operation bounded. The
+	// pragma returns no rows, so Exec is the correct driver call.
+	_, err := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(100)")
+	return err
+}
+
+// Stats reports bounded counters for /health.
+func (s *Store) Stats(ctx context.Context) (Stats, error) {
+	stats := Stats{MaxDBBytes: s.maxBytes, RetentionH: s.retention.Hours()}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM vessel").Scan(&stats.Vessels); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly").Scan(&stats.Anomalies); err != nil {
+		return stats, err
+	}
+	var first, last sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, "SELECT MIN(event_ts), MAX(event_ts) FROM position").Scan(&first, &last); err != nil {
+		return stats, err
+	}
+	if first.Valid {
+		stats.FirstFix = time.UnixMilli(first.Int64).UTC()
+	}
+	if last.Valid {
+		stats.LastFix = time.UnixMilli(last.Int64).UTC()
+	}
+	stats.DBBytes, _ = s.fileSize()
+	return stats, nil
+}
+
+func (s *Store) fileSize() (int64, error) {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+func (s *Store) vesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Vessel, error) {
+	out := map[int64]core.Vessel{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	rows, err := s.db.QueryContext(ctx, `
+SELECT mmsi, name, call_sign, imo, ship_type, flag, length_m, beam_m, draught_m,
+       destination, updated_at, source
+FROM vessel WHERE mmsi IN (`+placeholders+`)`, ids...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		v, err := scanVessel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[v.MMSI] = v
+	}
+	return out, rows.Err()
+}
+
+func queryFixes(ctx context.Context, db *sql.DB, query string, args ...any) ([]core.Fix, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Fix{}
+	for rows.Next() {
+		fix, err := scanFix(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fix)
+	}
+	return out, rows.Err()
+}
+
+func scanFix(row scanner) (core.Fix, error) {
+	var f core.Fix
+	var ts, received int64
+	var sog, cog, heading, rot sql.NullFloat64
+	var nav sql.NullInt64
+	var posAcc, raim int
+	if err := row.Scan(&f.MMSI, &ts, &received, &f.Lat, &f.Lon, &sog, &cog,
+		&heading, &rot, &nav, &posAcc, &raim, &f.MsgType, &f.Source); err != nil {
+		return f, err
+	}
+	f.EventTS = time.UnixMilli(ts).UTC()
+	f.ReceivedAt = time.UnixMilli(received).UTC()
+	f.SOG = nullFloatPtr(sog)
+	f.COG = nullFloatPtr(cog)
+	f.Heading = nullFloatPtr(heading)
+	f.ROT = nullFloatPtr(rot)
+	if nav.Valid {
+		n := int(nav.Int64)
+		f.NavStatus = &n
+	}
+	f.PosAccuracy = posAcc != 0
+	f.RAIM = raim != 0
+	return f, nil
+}
+
+func scanVessel(row scanner) (core.Vessel, error) {
+	var v core.Vessel
+	var imo, shipType sql.NullInt64
+	var length, beam, draught sql.NullFloat64
+	var updated int64
+	if err := row.Scan(&v.MMSI, &v.Name, &v.CallSign, &imo, &shipType, &v.Flag,
+		&length, &beam, &draught, &v.Destination, &updated, &v.Source); err != nil {
+		return v, err
+	}
+	v.UpdatedAt = time.UnixMilli(updated).UTC()
+	if imo.Valid {
+		n := imo.Int64
+		v.IMO = &n
+	}
+	if shipType.Valid {
+		n := int(shipType.Int64)
+		v.ShipType = &n
+	}
+	v.LengthM = nullFloatPtr(length)
+	v.BeamM = nullFloatPtr(beam)
+	v.DraughtM = nullFloatPtr(draught)
+	return v, nil
+}
+
+func nullableFloat(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func nullableInt(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func nullableInt64(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func nullableTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+func nullFloatPtr(n sql.NullFloat64) *float64 {
+	if !n.Valid {
+		return nil
+	}
+	return &n.Float64
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

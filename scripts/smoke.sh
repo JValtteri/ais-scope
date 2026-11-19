@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Offline smoke test: ingest recorded fixtures, start the API/UI, and check the
+# bounded data budget. Never contacts Digitraffic.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+PORT="${PORT:-18089}"
+TMP="$(mktemp -d /tmp/opencode/ais-scope-smoke.XXXXXX)"
+DB="$TMP/ais-scope.db"
+BIN="$TMP/ais-scope"
+SERVER_PID=""
+
+cleanup() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+echo "==> building POC binary"
+go build -o "$BIN" ./cmd/ais-scope
+
+echo "==> ingesting recorded Digitraffic fixtures into $DB"
+"$BIN" ingest \
+  --db "$DB" \
+  --fixture-locations testdata/digitraffic_locations.json \
+  --fixture-vessels testdata/digitraffic_vessels.json \
+  --retention 72h \
+  --max-db-mb 50
+
+echo "==> starting API and UI on 127.0.0.1:$PORT"
+"$BIN" serve \
+  --db "$DB" \
+  --web web \
+  --addr "127.0.0.1:$PORT" \
+  --poll 0 \
+  --retention 72h \
+  --max-db-mb 50 >"$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+
+for _ in $(seq 1 50); do
+  if curl -fsS "http://127.0.0.1:$PORT/api/v1/health" >"$TMP/health.json" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if [[ ! -s "$TMP/health.json" ]]; then
+  echo "server did not become healthy" >&2
+  cat "$TMP/server.log" >&2
+  exit 1
+fi
+
+echo "==> checking API responses"
+jq -e '.status == "ok" and .source == "digitraffic" and .store.positions > 0 and .store.vessels > 0' "$TMP/health.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
+jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
+jq -e 'has("count") and has("items")' "$TMP/anomalies.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q "AIS Scope"
+
+echo "==> checking data budget"
+BYTES=$(stat -c %s "$DB")
+MAX=$((50 * 1024 * 1024))
+if (( BYTES > MAX )); then
+  echo "database $BYTES bytes exceeds $MAX byte cap" >&2
+  exit 1
+fi
+TOTAL=$(du -sc testdata "$DB" | tail -1 | cut -f1)
+if (( TOTAL > 1024 * 1024 )); then
+  echo "smoke data $TOTAL KiB exceeds 1 GiB budget" >&2
+  exit 1
+fi
+
+echo "OK: $(jq -r '.store.positions' "$TMP/health.json") positions, $(jq -r '.store.vessels' "$TMP/health.json") vessels, DB $((BYTES / 1024)) KiB"
