@@ -12,17 +12,20 @@
   ];
   const W = 800;
   const H = 600;
+  // A vessel marker is stale once its last fix is older than five minutes.
+  const STALE_SECONDS = 20 * 60;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STATE_KEY = "ais-scope.view.v1";
-  // Storage and API timestamps stay UTC; every displayed time is converted to
-  // the browser's local zone and labelled with that zone.
+  // Storage and API timestamps stay UTC; displayed times are converted to the
+  // browser's local zone. Today's date is redundant, and the compact playhead
+  // ticks omit the zone to keep the timeline readable.
   const LOCAL_DATETIME = new Intl.DateTimeFormat(undefined, {
     year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit",
     hourCycle: "h23", timeZoneName: "short",
   });
   const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   });
 
   const el = {
@@ -64,6 +67,9 @@
     filterFlagged: document.getElementById("filter-flagged"),
     filterReset: document.getElementById("filter-reset"),
     filterClose: document.getElementById("filter-close"),
+    aboutToggle: document.getElementById("about-toggle"),
+    aboutMenu: document.getElementById("about-menu"),
+    aboutClose: document.getElementById("about-close"),
     adminToggle: document.getElementById("admin-toggle"),
     adminMenu: document.getElementById("admin-menu"),
     adminMaxMB: document.getElementById("admin-max-mb"),
@@ -279,11 +285,15 @@
     return parts.timeZoneName ? ` ${parts.timeZoneName}` : "";
   }
 
-  function fmtTime(value) {
+  function fmtTime(value, withZone = true) {
     if (!value) return "—";
     const p = localParts(LOCAL_DATETIME, value);
     if (!p) return "—";
-    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}${timeZoneLabel(p)}`;
+    const now = localParts(LOCAL_DATETIME, Date.now());
+    const isToday = now && p.year === now.year && p.month === now.month && p.day === now.day;
+    const clock = `${p.hour}:${p.minute}:${p.second}`;
+    const zone = withZone ? timeZoneLabel(p) : "";
+    return isToday ? `${clock}${zone}` : `${p.year}-${p.month}-${p.day} ${clock}${zone}`;
   }
 
   function fmtNum(value, digits = 1) {
@@ -367,13 +377,16 @@
     const cap = s.max_db_bytes / (1024 * 1024);
     const pct = cap > 0 ? Math.min(100, (mb / cap) * 100) : 0;
     const barClass = pct >= 90 ? "full" : pct >= 70 ? "warn" : "";
+    const sourceError = health.ingest.last_error
+      ? ` · <span class="source-error" title="${h(health.ingest.last_error)}">source error</span>`
+      : "";
     el.health.innerHTML =
       `<strong>${h(health.source)}</strong> · ${h(s.positions)} positions · ` +
-      `${h(s.vessels)} vessels · ${h(s.anomalies)} flags<br>` +
-      `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · last ingest ${h(fmtTime(health.ingest.last_success_at))}` +
-      (health.ingest.last_error ? `<br><span class="code">source error: ${h(health.ingest.last_error)}</span>` : "") +
-      `<div class="db-meter" title="Database ${pct.toFixed(0)}% of limit">` +
-      `<div class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></div></div>`;
+      `${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
+      `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · ` +
+      `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
+      `<span class="db-meter" title="Database ${pct.toFixed(0)}% of limit">` +
+      `<span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>`;
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
@@ -393,7 +406,7 @@
 
   function fmtClock(value) {
     const p = localParts(LOCAL_CLOCK, value);
-    return p ? `${p.hour}:${p.minute}${timeZoneLabel(p)}` : "—";
+    return p ? `${p.hour}:${p.minute}` : "—";
   }
 
   function renderTimeTicks() {
@@ -421,7 +434,7 @@
         const tick = document.createElement("span");
         tick.className = "time-event";
         tick.style.left = `${pct}%`;
-        tick.title = `${fmtTime(ts)} · MMSI ${item.mmsi}`;
+        tick.title = `${fmtTime(ts, false)} · MMSI ${item.mmsi}`;
         el.timeTicks.append(tick);
       }
     }
@@ -468,7 +481,7 @@
       if (f.flag && v.flag !== f.flag) return false;
       if (f.type && (v.ship_type_group || "unknown") !== f.type) return false;
       if (f.minSog !== null && !(v.sog_kn >= f.minSog)) return false;
-      if (f.staleOnly && !(v.stale_s > 600)) return false;
+      if (f.staleOnly && !(v.stale_s > STALE_SECONDS)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
       return true;
     });
@@ -534,7 +547,7 @@
 
     for (const v of vessels) {
       const { x, y } = project(v.lon, v.lat);
-      const stale = v.stale_s > 600;
+      const stale = v.stale_s > STALE_SECONDS;
       const group = v.ship_type_group || "unknown";
       const marker = svg("g", {
         transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${s.toFixed(4)})`,
@@ -746,10 +759,18 @@
     }
   }
 
+  let lastDetailMMSI = null;
+
   function renderDetail(vessel, fix, track, anomalies) {
     state.track = track.points || [];
     state.anomalies = anomalies;
     el.detail.hidden = false;
+    // The sidebar scrolls independently; bring the detail panel into view when
+    // the selection changes, but leave it alone on refreshes of the same ship.
+    if (lastDetailMMSI !== vessel.mmsi) {
+      lastDetailMMSI = vessel.mmsi;
+      el.detail.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
     const fields = [
       ["Name", vessel.name || "(unnamed)"],
       ["Flag", `${vessel.flag_emoji || "🏳"} ${vessel.country_name || vessel.flag || "Unknown"}`],
@@ -1072,6 +1093,17 @@
     applyFilters();
   });
 
+  // --- about popover --------------------------------------------------------
+  function toggleAboutMenu(open, returnFocus = false) {
+    el.aboutMenu.hidden = !open;
+    el.aboutToggle.setAttribute("aria-expanded", String(open));
+    if (open) el.aboutClose.focus();
+    else if (returnFocus) el.aboutToggle.focus();
+  }
+
+  el.aboutToggle.addEventListener("click", () => toggleAboutMenu(el.aboutMenu.hidden));
+  el.aboutClose.addEventListener("click", () => toggleAboutMenu(false, true));
+
   // --- admin settings -------------------------------------------------------
   function fillAdminForm(settings) {
     el.adminMaxMB.value = String(Math.round(settings.max_db_mb));
@@ -1127,10 +1159,14 @@
     if (!el.filterMenu.hidden && !el.filterMenu.contains(event.target) && !el.filterToggle.contains(event.target)) {
       toggleFilterMenu(false);
     }
+    if (!el.aboutMenu.hidden && !el.aboutMenu.contains(event.target) && !el.aboutToggle.contains(event.target)) {
+      toggleAboutMenu(false);
+    }
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!el.adminMenu.hidden) closeAdmin();
+    else if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
     else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
   });
 
@@ -1167,6 +1203,7 @@
       state.anomalies = [];
       state.highlighted = null;
       el.detail.hidden = true;
+      lastDetailMMSI = null;
       saveState();
       renderTrack();
       await refreshData();

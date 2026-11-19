@@ -716,7 +716,8 @@ serious bugs in replay and gap detection.
   local timezone.
 - Display times in the viewer's local timezone, labelled with its abbreviation
   and offset. The POC UI does this in the browser and still sends UTC RFC 3339
-  timestamps to the API.
+  timestamps to the API. Today's date is omitted as redundant, and the compact
+  playhead ticks show only the local clock time.
 
 **Alternatives considered.**
 - *Local time storage*: convenient for one country, wrong for a basin-wide product.

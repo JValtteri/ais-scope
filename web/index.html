@@ -8,13 +8,24 @@
 </head>
 <body>
   <header class="topbar">
-    <div>
+    <div class="brand">
       <h1>AIS Scope <span class="pill">POC</span></h1>
-      <p class="subtitle">Baltic AIS tracking and explainable anomaly triage — single source: Digitraffic</p>
+      <span class="subtitle">Baltic AIS tracking and explainable anomaly triage — single source: Digitraffic</span>
     </div>
-    <div class="health-wrap">
-      <button id="admin-toggle" type="button" aria-haspopup="dialog">DB settings</button>
+    <div class="header-meta">
       <div id="health" class="health">Loading health…</div>
+      <button id="about-toggle" class="icon-button" type="button" title="About this data"
+              aria-label="About this data" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
+      <button id="admin-toggle" type="button" aria-haspopup="dialog">DB settings</button>
+      <div id="about-menu" class="menu about-menu" hidden>
+        <div class="menu-title">About this data</div>
+        <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
+        <p>Flags are evidence for human review, not determinations of wrongdoing or contact.</p>
+        <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0<br>
+           Shorelines: Natural Earth (public domain)<br>
+           MID flags: ITU-R M.585 via mids.json (Apache-2.0)</p>
+        <div class="menu-actions"><button id="about-close" type="button">Close</button></div>
+      </div>
     </div>
   </header>
 
@@ -114,15 +125,6 @@
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>
             <ul id="flagged-list" class="vessel-list" aria-live="polite"></ul>
           </div>
-        </section>
-
-        <section class="card">
-          <h2>About this data</h2>
-          <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
-          <p>Flags are evidence for human review, not determinations of wrongdoing or contact.</p>
-          <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0<br>
-             Shorelines: Natural Earth (public domain)<br>
-             MID flags: ITU-R M.585 via mids.json (Apache-2.0)</p>
         </section>
       </aside>
     </section>

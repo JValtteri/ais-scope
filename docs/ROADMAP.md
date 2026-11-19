@@ -71,6 +71,12 @@ Digitraffic HTTP 429 responses (including `Retry-After`) to the server log, and
 displays UI/log times in the local timezone with the zone labelled. Stored and
 API timestamps remain UTC.
 
+A further UI pass drops today's date from displayed timestamps, removes zone
+labels from playhead ticks, shortens the stale-marker threshold from 10 minutes
+to 5 minutes, compresses the header into one row with the DB settings button
+beside the health summary, moves data-source notes behind an ⓘ popover, and
+scrolls the sidebar to Vessel detail when a new track is selected.
+
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:
 

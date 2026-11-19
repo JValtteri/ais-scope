@@ -82,6 +82,8 @@ grep -q "xMidYMid meet" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
 grep -q "filter-menu" "$TMP/index.html"
 grep -q "admin-menu" "$TMP/index.html"
+grep -q "about-toggle" "$TMP/index.html"
+grep -q "about-menu" "$TMP/index.html"
 grep -q "Mark reviewed" web/app.js
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
@@ -93,6 +95,8 @@ grep -q "fitTrack" web/app.js
 grep -q "clientToView" web/app.js
 grep -q "renderCities" web/app.js
 grep -q "timeZoneName" web/app.js
+grep -q "STALE_SECONDS" web/app.js
+grep -q "scrollIntoView" web/app.js
 grep -q "/api/v1/admin/settings" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 

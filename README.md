@@ -93,12 +93,13 @@ The UI has no build step, CDN, or external tiles:
   again. Each flag event is also drawn so geographic clustering can be inspected.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
-  MMSI, flag, ship type, speed, staleness, and flagged status. Displayed times
-  use the browser's local timezone, labelled with its abbreviation and offset;
-  API payloads remain UTC.
-- The header shows a visual database usage bar. DB settings are stored in the
-  database and survive restarts; flagged history defaults to one year, while
-  unflagged history uses the shorter retention.
+  MMSI, flag, ship type, speed, staleness (> 5 min), and flagged status.
+  Displayed times use the browser's local timezone; today's date is omitted and
+  playhead ticks show only the clock time. API payloads remain UTC.
+- The compact header shows a visual database usage bar beside the DB settings
+  button; data-source details live behind the ⓘ button. DB settings are stored
+  in the database and survive restarts; flagged history defaults to one year,
+  while unflagged history uses the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 
