@@ -92,6 +92,7 @@ grep -q "renderFlaggedList" web/app.js
 grep -q "fitTrack" web/app.js
 grep -q "clientToView" web/app.js
 grep -q "renderCities" web/app.js
+grep -q "timeZoneName" web/app.js
 grep -q "/api/v1/admin/settings" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 

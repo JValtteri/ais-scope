@@ -3,6 +3,7 @@ package ais
 import (
 	"compress/gzip"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,5 +64,28 @@ func TestClientReportsHTTPErrors(t *testing.T) {
 	client := NewClient(srv.URL, "test", time.Second)
 	if _, _, err := client.FetchLocations(context.Background(), time.Time{}, time.Time{}, time.Now()); err == nil {
 		t.Fatal("expected an error for HTTP 400")
+	}
+}
+
+func TestClientLogsRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	var logs strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+
+	client := NewClient(srv.URL, "test", time.Second)
+	_, _, err := client.FetchLocations(context.Background(), time.Time{}, time.Time{}, time.Now())
+	if err == nil {
+		t.Fatal("expected an error for HTTP 429")
+	}
+	line := logs.String()
+	if !strings.Contains(line, "rate limited") || !strings.Contains(line, "HTTP 429") || !strings.Contains(line, "Retry-After: 7") {
+		t.Fatalf("rate limit was not logged clearly: %q", line)
 	}
 }

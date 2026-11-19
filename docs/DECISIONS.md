@@ -700,7 +700,7 @@ defamatory.
 
 ## ADR-021 — UTC everywhere; event time vs receive time
 
-**Status:** Accepted
+**Status:** Accepted; display rule amended for the POC UI
 
 **Context.** AIS timestamps are UTC seconds with no date, receiver clocks drift, and
 messages arrive out of order. Mixing local time and receive time creates subtle,
@@ -712,8 +712,11 @@ serious bugs in replay and gap detection.
 - Use `event_ts` for tracks and detectors; use `received_at` for lag and ordering
   tie-breaks.
 - Resolve the AIS second-of-day against the receiver date; reject implausible dates.
-- Display UTC by default with an optional Europe/Helsinki (or user) toggle.
-- Never parse dates with the server's local timezone.
+- Store and exchange timestamps in UTC; never parse dates with the server's
+  local timezone.
+- Display times in the viewer's local timezone, labelled with its abbreviation
+  and offset. The POC UI does this in the browser and still sends UTC RFC 3339
+  timestamps to the API.
 
 **Alternatives considered.**
 - *Local time storage*: convenient for one country, wrong for a basin-wide product.

@@ -132,7 +132,7 @@ func (i *Ingestor) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.
 // failures but never hot-looping.
 func (i *Ingestor) RunLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
-		interval = 30 * time.Second
+		interval = time.Minute
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

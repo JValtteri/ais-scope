@@ -59,7 +59,7 @@ go run ./cmd/ais-scope serve
 ```
 
 For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
-once, and `serve` polls every 30 s by default. The local DB defaults to 50 MiB
+once, and `serve` polls every minute by default. The local DB defaults to 50 MiB
 with 24 h retention for unflagged history; caps over 1000 MiB are rejected.
 Flagged tracks keep their history for one year by default. Data is pruned after
 each ingest batch, and the admin UI can change the limits, prune immediately, or
@@ -93,7 +93,9 @@ The UI has no build step, CDN, or external tiles:
   again. Each flag event is also drawn so geographic clustering can be inspected.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
-  MMSI, flag, ship type, speed, staleness, and flagged status.
+  MMSI, flag, ship type, speed, staleness, and flagged status. Displayed times
+  use the browser's local timezone, labelled with its abbreviation and offset;
+  API payloads remain UTC.
 - The header shows a visual database usage bar. DB settings are stored in the
   database and survive restarts; flagged history defaults to one year, while
   unflagged history uses the shorter retention.

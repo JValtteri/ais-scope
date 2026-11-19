@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,13 +29,15 @@ const (
 	defaultMaxMB     = 50
 	absoluteMaxMB    = 1000
 	defaultRetention = 24 * time.Hour
-	defaultPoll      = 30 * time.Second
+	defaultPoll      = time.Minute
 	defaultLookback  = 5 * time.Minute
 	userAgent        = "AISScope/0.1 (local development; https://example.invalid/ais-scope)"
 )
 
 func main() {
-	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
+	// Use the machine's local clock and identify the zone on every log line.
+	log.SetFlags(log.Ldate | log.Ltime)
+	log.SetPrefix(strings.TrimSpace(time.Now().Format("MST -07:00")) + " ")
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)

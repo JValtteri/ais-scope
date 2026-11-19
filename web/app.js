@@ -14,6 +14,16 @@
   const H = 600;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STATE_KEY = "ais-scope.view.v1";
+  // Storage and API timestamps stay UTC; every displayed time is converted to
+  // the browser's local zone and labelled with that zone.
+  const LOCAL_DATETIME = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23", timeZoneName: "short",
+  });
+  const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short",
+  });
 
   const el = {
     health: document.getElementById("health"),
@@ -120,10 +130,17 @@
     };
   }
 
-  // The SVG viewBox magnifies everything when zoomed in. Multiply marker
-  // geometries by this inverse factor so they stay a constant screen size.
+  // The viewBox magnifies markers when zoomed, so scale their local geometry by
+  // the inverse zoom. preserveAspectRatio="meet" can letterbox the map inside a
+  // wide container; compensate for that base scale so markers keep their
+  // original on-screen size instead of shrinking with the fitted map.
   function markerScale() {
-    return state.view.w / W;
+    const rect = el.map.getBoundingClientRect();
+    const zoomInverse = state.view.w / W;
+    if (!rect.width || !rect.height) return zoomInverse;
+    const fitScale = Math.min(rect.width / W, rect.height / H);
+    if (fitScale <= 0) return zoomInverse;
+    return zoomInverse * (rect.width / W) / fitScale;
   }
 
   function clampView() {
@@ -251,10 +268,22 @@
       .replaceAll("'", "&#39;");
   }
 
+  function localParts(formatter, value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return null;
+    const parts = formatter.formatToParts(date).filter((part) => part.type !== "literal");
+    return Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  }
+
+  function timeZoneLabel(parts) {
+    return parts.timeZoneName ? ` ${parts.timeZoneName}` : "";
+  }
+
   function fmtTime(value) {
     if (!value) return "—";
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? "—" : d.toISOString().replace("T", " ").slice(0, 19) + "Z";
+    const p = localParts(LOCAL_DATETIME, value);
+    if (!p) return "—";
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}${timeZoneLabel(p)}`;
   }
 
   function fmtNum(value, digits = 1) {
@@ -363,9 +392,8 @@
   }
 
   function fmtClock(value) {
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return "—";
-    return d.toISOString().slice(11, 16);
+    const p = localParts(LOCAL_CLOCK, value);
+    return p ? `${p.hour}:${p.minute}${timeZoneLabel(p)}` : "—";
   }
 
   function renderTimeTicks() {
@@ -930,6 +958,7 @@
   el.zoomIn.addEventListener("click", () => zoomAt(1 / 1.3));
   el.zoomOut.addEventListener("click", () => zoomAt(1.3));
   el.resetView.addEventListener("click", resetView);
+  window.addEventListener("resize", () => refreshOverlays());
 
   el.tabVessels.addEventListener("click", () => setActiveTab("vessels"));
   el.tabFlagged.addEventListener("click", () => setActiveTab("flagged"));

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -93,6 +94,13 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := resp.Header.Get("Retry-After")
+			if retryAfter == "" {
+				retryAfter = "not provided"
+			}
+			log.Printf("Digitraffic rate limited %s: HTTP 429, Retry-After: %s", path, retryAfter)
+		}
 		return nil, fmt.Errorf("source %s returned %s: %s", path, resp.Status, string(body))
 	}
 

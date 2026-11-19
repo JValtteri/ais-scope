@@ -65,6 +65,12 @@ flag keep their positions until their flagged retention expires or an admin
 clears them; a new flag reopens a reviewed track as pending. All of this is
 still offline and has no auth layer — admin endpoints are POC tools only.
 
+A small follow-up restores the original ship marker size in wide letterboxed
+map containers, changes the default serve polling interval to one minute, logs
+Digitraffic HTTP 429 responses (including `Retry-After`) to the server log, and
+displays UI/log times in the local timezone with the zone labelled. Stored and
+API timestamps remain UTC.
+
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:
 
