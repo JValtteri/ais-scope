@@ -88,7 +88,12 @@
   calibration and replay.
 - **Quirks**: multiple CSV dialects across years (comma/22 columns, semicolon with
   decimal commas, comma/26 columns); "Unknown"/sentinel values; base stations and
-  AtoN included; duplicate rows across receivers.
+  AtoN included; duplicate rows across receivers. Timestamps are basestation time
+  in `DD/MM/YYYY HH:MM:SS`.
+- **1 GB constraint**: one compressed daily ZIP is 0.4–0.9 GB for recent years,
+  so a single file barely fits; the uncompressed CSV (≈1.5–2.6 GB) does not.
+  Filter while streaming and keep only a small bbox/time slice. Older files have
+  been moved to external storage.
 
 ### 3.3 HELCOM AIS — the only true Baltic-wide dataset
 
@@ -111,6 +116,8 @@
   per IP; one subscription update per second; initial subscription within 3 s.
 - **Coverage**: crowdsourced, variable. A Baltic bounding box is cheap and useful,
   but density depends on volunteer receivers.
+- **No replay**: events are not durably replayed and there is no SLA, so it can
+  only build history from the moment you start capturing it.
 - **Terms risk**: the service is free but does not publish clear permission to
   store and redistribute the data. Do **not** make it the archive of record.
   Options:
@@ -191,10 +198,18 @@ REST snapshot ─────┘
 ### Historical backfill
 
 ```
-DMA daily ZIP ─▶ download (idempotent) ─▶ CSV → Parquet ─▶ clean/normalize ─▶ COPY
-Digitraffic REST ─▶ paginate by hour/mmsi ─▶ clean/normalize ─▶ COPY
+DMA daily ZIP ─▶ download (idempotent) ─▶ stream/filter CSV ─▶ clean/normalize ─▶ COPY
+HELCOM (by application) ─▶ agreed extract ─▶ clean/normalize ─▶ COPY
+AISStream.io ─▶ filtered WebSocket ─▶ persist locally from now on ─▶ COPY
 ```
 
+- **Digitraffic cannot be backfilled.** Its OpenAPI spec exposes only
+  `/locations`, `/vessels` and `/vessels/{mmsi}`; there is no history endpoint.
+  `/locations` stores one *latest fix per MMSI* and merely filters that table by
+  timestamp. Verified in 2026-11: a 3-minute window returned ~360 unique MMSIs,
+  while a fixed 2024-03-01 window returned 5 stale rows. Longer rolling windows
+  accumulate distinct MMSIs, not trajectories. The local track therefore has to
+  be built by polling from now on.
 - Download once, verify size/hash, keep the ZIP in object storage with a
   `manifest.json` (source, date, bytes, sha256, license).
 - Convert CSV to Parquet partitioned by `date`; this is 3–5× smaller and much
