@@ -45,11 +45,13 @@ clean positions exist.
 
 The first post-POC increment stays on SQLite and one source while moving toward
 the full product. It adds map pan/zoom, an offline shoreline layer, flagged-track
-and flag-event overlays, selected-track indicators, verbal ship types, flag
-emoji, WAL durability with a persistence test, and browser-side view/session
-persistence. Its exit gate is the existing `go test ./...`, `go vet ./...`, and
-`make smoke`, plus a manual check that a synthetic flagged track renders on the
-map. Docker and Postgres are deliberately not introduced in this increment.
+and flag-event overlays, selected-track indicators, click-to-select on tracks,
+a detail panel above tabbed Vessels/Flagged lists (with a flagged-track count
+badge), verbal ship types, flag emoji, WAL durability with a persistence test,
+and browser-side view/session persistence. Its exit gate is the existing
+`go test ./...`, `go vet ./...`, and `make smoke`, plus a manual check that a
+synthetic flagged track renders on the map. Docker and Postgres are deliberately
+not introduced in this increment.
 
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:

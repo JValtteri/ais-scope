@@ -39,6 +39,7 @@
             <g id="land"></g>
             <g id="flagged"></g>
             <g id="tracks"></g>
+            <g id="track-hits"></g>
             <g id="vessels"></g>
           </svg>
 
@@ -57,20 +58,35 @@
           </div>
         </div>
 
-        <p class="map-note">Drag to pan, scroll or use +/− to zoom. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
+        <p class="map-note">Drag to pan, scroll or use +/− to zoom. Click a track, flag, or vessel to inspect it. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
       </div>
 
       <aside class="sidebar">
-        <section class="card">
-          <h2>Vessels <span id="vessel-count" class="count">0</span></h2>
-          <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
-        </section>
-
         <section class="card detail" id="detail" hidden>
           <h2>Vessel detail</h2>
           <dl id="detail-fields"></dl>
           <h3>Flags for review</h3>
           <ul id="anomaly-list" class="anomaly-list"></ul>
+        </section>
+
+        <section class="card">
+          <h2 class="sr-only">Track lists</h2>
+          <div class="tabs" role="tablist" aria-label="Track lists">
+            <button id="tab-vessels" class="tab" type="button" role="tab"
+                    aria-selected="true" aria-controls="panel-vessels">Vessels
+              <span id="vessel-count" class="count">0</span>
+            </button>
+            <button id="tab-flagged" class="tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="panel-flagged" tabindex="-1">Flagged
+              <span class="badge"><span id="flagged-count">0</span><span class="sr-only"> flagged tracks</span></span>
+            </button>
+          </div>
+          <div id="panel-vessels" role="tabpanel" aria-labelledby="tab-vessels">
+            <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
+          </div>
+          <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>
+            <ul id="flagged-list" class="vessel-list" aria-live="polite"></ul>
+          </div>
         </section>
 
         <section class="card">

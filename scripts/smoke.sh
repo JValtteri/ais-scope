@@ -66,9 +66,13 @@ curl -fsS "http://127.0.0.1:$PORT/" >"$TMP/index.html"
 grep -q "AIS Scope" "$TMP/index.html"
 grep -q "zoom-in" "$TMP/index.html"
 grep -q "Natural Earth" "$TMP/index.html"
+grep -q "tab-flagged" "$TMP/index.html"
+grep -q "track-hits" "$TMP/index.html"
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
 grep -q "markerScale" web/app.js
+grep -q "renderTrackHits" web/app.js
+grep -q "renderFlaggedList" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"

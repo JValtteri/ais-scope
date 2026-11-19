@@ -14,6 +14,7 @@
     grid: document.getElementById("grid"),
     flagged: document.getElementById("flagged"),
     tracks: document.getElementById("tracks"),
+    trackHits: document.getElementById("track-hits"),
     vessels: document.getElementById("vessels"),
     slider: document.getElementById("time-slider"),
     timeLabel: document.getElementById("time-label"),
@@ -24,6 +25,12 @@
     resetView: document.getElementById("reset-view"),
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
+    flaggedCount: document.getElementById("flagged-count"),
+    flaggedList: document.getElementById("flagged-list"),
+    tabVessels: document.getElementById("tab-vessels"),
+    tabFlagged: document.getElementById("tab-flagged"),
+    panelVessels: document.getElementById("panel-vessels"),
+    panelFlagged: document.getElementById("panel-flagged"),
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
     anomalyList: document.getElementById("anomaly-list"),
@@ -38,6 +45,7 @@
     anomalies: [],
     flagged: [],
     highlighted: null,
+    activeTab: "vessels",
     timer: null,
     debounce: null,
     viewDebounce: null,
@@ -277,6 +285,7 @@
     const data = await api("/api/v1/map/flags?limit=100");
     state.flagged = data.items || [];
     renderFlagged();
+    renderFlaggedList();
   }
 
   // --- rendering ------------------------------------------------------------
@@ -298,7 +307,10 @@
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
       marker.append(svg("title", {}, `${v.flag_emoji || "🏳"} ${v.name || "Unknown"} (${v.mmsi}) · ${v.ship_type_label} · ${fmtNum(v.sog_kn)} kn`));
-      marker.addEventListener("click", () => selectVessel(v.mmsi));
+      marker.addEventListener("click", () => {
+        if (ignoreClick) return;
+        selectVessel(v.mmsi);
+      });
       el.vessels.append(marker);
 
       const li = document.createElement("li");
@@ -341,7 +353,10 @@
         }).join(" ");
         const line = svg("polyline", { points, class: "flagged-track" });
         line.append(svg("title", {}, `${item.flag_emoji} ${item.name || item.mmsi} — ${item.anomalies.length} review flag(s)`));
-        line.addEventListener("click", () => selectVessel(item.mmsi));
+        line.addEventListener("click", () => {
+          if (ignoreClick) return;
+          selectVessel(item.mmsi);
+        });
         el.flagged.append(line);
       }
       for (const anomaly of item.anomalies || []) {
@@ -358,6 +373,7 @@
         group.append(svg("title", {},
           `${anomaly.code} · ${anomaly.summary} · severity ${anomaly.severity} · MMSI ${item.mmsi}`));
         group.addEventListener("click", async () => {
+          if (ignoreClick) return;
           await selectVessel(item.mmsi, false);
           state.highlighted = { ...anomaly, mmsi: item.mmsi };
           renderTrack();
@@ -366,6 +382,63 @@
         el.flagged.append(group);
       }
     }
+    renderTrackHits();
+  }
+
+  function setActiveTab(tab) {
+    state.activeTab = tab;
+    const vessels = tab === "vessels";
+    el.tabVessels.setAttribute("aria-selected", String(vessels));
+    el.tabFlagged.setAttribute("aria-selected", String(!vessels));
+    el.tabVessels.tabIndex = vessels ? 0 : -1;
+    el.tabFlagged.tabIndex = vessels ? -1 : 0;
+    el.panelVessels.hidden = !vessels;
+    el.panelFlagged.hidden = vessels;
+  }
+
+  function renderFlaggedList() {
+    el.flaggedCount.textContent = String(state.flagged.length);
+    el.flaggedCount.parentElement.classList.toggle("empty", state.flagged.length === 0);
+    el.flaggedList.innerHTML = state.flagged.length
+      ? ""
+      : `<li>No flagged tracks in the stored window.</li>`;
+
+    for (const item of state.flagged) {
+      const flags = item.anomalies || [];
+      const latest = flags[0];
+      const li = document.createElement("li");
+      li.tabIndex = 0;
+      li.className = item.mmsi === state.selected ? "selected" : "";
+      li.innerHTML =
+        `<span class="severity">sev ${h(item.max_severity ?? "—")}</span><br>` +
+        `<span class="flag">${h(item.flag_emoji)}</span> ` +
+        `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
+        `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
+        `<span class="flags">${flags.length} review flag(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
+      const choose = () => {
+        selectFlagged(item, latest).catch((err) => console.warn("flagged track selection failed", err));
+      };
+      li.addEventListener("click", choose);
+      li.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          choose();
+        }
+      });
+      el.flaggedList.append(li);
+    }
+  }
+
+  async function selectFlagged(item, anomaly) {
+    await selectVessel(item.mmsi, false);
+    const flag = anomaly || (item.anomalies || [])[0];
+    if (!flag) return;
+    state.highlighted = { ...flag, mmsi: item.mmsi };
+    renderTrack();
+    const ev = flag.evidence || {};
+    if (Number.isFinite(Number(ev.to_lat)) && Number.isFinite(Number(ev.to_lon))) {
+      focusOn(Number(ev.to_lat), Number(ev.to_lon));
+    }
   }
 
   async function selectVessel(mmsi, keepFocus = true) {
@@ -373,6 +446,7 @@
     state.highlighted = null;
     saveState();
     renderVessels();
+    renderFlaggedList();
     try {
       const [detail, track, anomalies] = await Promise.all([
         api(`/api/v1/vessels/${mmsi}`),
@@ -499,26 +573,91 @@
       const b = project(Number(ev.to_lon), Number(ev.to_lat));
       el.tracks.append(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "flag-segment" }));
     }
+    renderTrackHits();
+  }
+
+  function trackHit(points, label, onClick) {
+    const hitPoints = points.map((p) => {
+      const q = project(Number(p[0]), Number(p[1]));
+      return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+    }).join(" ");
+    const line = svg("polyline", { points: hitPoints, class: "track-hit" });
+    line.append(svg("title", {}, label));
+    line.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (ignoreClick) return;
+      onClick().catch((err) => console.warn("track selection failed", err));
+    });
+    return line;
+  }
+
+  // Invisible wide strokes live above the visible tracks but below vessel
+  // markers. Flagged hits are added last so they win where tracks overlap.
+  function renderTrackHits() {
+    el.trackHits.replaceChildren();
+    if (state.selected !== null && state.track.length > 1) {
+      el.trackHits.append(trackHit(
+        state.track,
+        `Selected track · MMSI ${state.selected}`,
+        () => selectVessel(state.selected),
+      ));
+    }
+    for (const item of state.flagged) {
+      if (!item.points || item.points.length < 2) continue;
+      el.trackHits.append(trackHit(
+        item.points,
+        `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`,
+        () => selectFlagged(item),
+      ));
+    }
   }
 
   // --- interaction ----------------------------------------------------------
+  let press = null;
   let drag = null;
+  let ignoreClick = false;
+  const DRAG_THRESHOLD = 4;
+
   el.map.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
-    drag = { x: event.clientX, y: event.clientY, vx: state.view.x, vy: state.view.y };
-    el.map.setPointerCapture(event.pointerId);
-    el.map.classList.add("dragging");
+    press = {
+      id: event.pointerId,
+      x: event.clientX, y: event.clientY,
+      vx: state.view.x, vy: state.view.y,
+    };
   });
   el.map.addEventListener("pointermove", (event) => {
-    if (!drag) return;
+    if (!press || event.pointerId !== press.id) return;
+    const dx = event.clientX - press.x;
+    const dy = event.clientY - press.y;
+    if (!drag && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+    if (!drag) {
+      // Capture only after a real drag starts. Capturing on pointerdown would
+      // retarget the click away from tracks, flags and vessel markers.
+      drag = { x: press.x, y: press.y, vx: press.vx, vy: press.vy };
+      el.map.setPointerCapture(event.pointerId);
+      el.map.classList.add("dragging");
+    }
     const rect = el.map.getBoundingClientRect();
     state.view.x = drag.vx - ((event.clientX - drag.x) / rect.width) * state.view.w;
     state.view.y = drag.vy - ((event.clientY - drag.y) / rect.height) * state.view.h;
     applyView();
   });
-  const endDrag = () => { drag = null; el.map.classList.remove("dragging"); };
-  el.map.addEventListener("pointerup", endDrag);
-  el.map.addEventListener("pointercancel", endDrag);
+  const endPress = (event) => {
+    if (press && event.pointerId !== press.id) return;
+    press = null;
+    if (drag) {
+      if (el.map.hasPointerCapture(event.pointerId)) {
+        el.map.releasePointerCapture(event.pointerId);
+      }
+      drag = null;
+      ignoreClick = true;
+      setTimeout(() => { ignoreClick = false; }, 0);
+    }
+    el.map.classList.remove("dragging");
+  };
+  el.map.addEventListener("pointerup", endPress);
+  el.map.addEventListener("pointercancel", endPress);
   el.map.addEventListener("wheel", (event) => {
     event.preventDefault();
     zoomAt(event.deltaY > 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
@@ -539,6 +678,23 @@
   el.zoomIn.addEventListener("click", () => zoomAt(1 / 1.3));
   el.zoomOut.addEventListener("click", () => zoomAt(1.3));
   el.resetView.addEventListener("click", resetView);
+
+  el.tabVessels.addEventListener("click", () => setActiveTab("vessels"));
+  el.tabFlagged.addEventListener("click", () => setActiveTab("flagged"));
+  const tabs = [el.tabVessels, el.tabFlagged];
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("keydown", (event) => {
+      let next = null;
+      if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
+      else if (event.key === "ArrowLeft") next = tabs[(index + tabs.length - 1) % tabs.length];
+      else if (event.key === "Home") next = tabs[0];
+      else if (event.key === "End") next = tabs[tabs.length - 1];
+      if (!next) return;
+      event.preventDefault();
+      setActiveTab(next === el.tabVessels ? "vessels" : "flagged");
+      next.focus();
+    });
+  });
 
   el.slider.addEventListener("input", () => {
     stopPlayback();
