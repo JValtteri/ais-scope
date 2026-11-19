@@ -25,12 +25,39 @@
           <button id="live" type="button" aria-label="Jump to latest stored data">Latest</button>
           <span id="time-label" class="time-label">—</span>
         </div>
-        <svg id="map" viewBox="0 0 800 600" role="img" aria-label="Schematic map of stored AIS positions in the Baltic bounding box">
-          <g id="grid"></g>
-          <g id="tracks"></g>
-          <g id="vessels"></g>
-        </svg>
-        <p class="map-note">Schematic lon/lat grid (no basemap in POC). Vessel triangles point along course over ground.</p>
+
+        <div class="map-stage">
+          <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="none" tabindex="0"
+               role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll to zoom.">
+            <defs>
+              <marker id="track-arrow" viewBox="0 0 10 10" refX="7" refY="5"
+                      markerWidth="5" markerHeight="5" orient="auto">
+                <path d="M0,0 L10,5 L0,10 Z" fill="#9ceaff"></path>
+              </marker>
+            </defs>
+            <g id="land"></g>
+            <g id="grid"></g>
+            <g id="flagged"></g>
+            <g id="tracks"></g>
+            <g id="vessels"></g>
+          </svg>
+
+          <div class="map-controls" role="group" aria-label="Map zoom controls">
+            <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+            <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+            <button id="reset-view" type="button" title="Reset map view" aria-label="Reset map view">Reset</button>
+          </div>
+
+          <div class="legend" aria-label="Map legend">
+            <div><span class="key key-vessel"></span> vessel</div>
+            <div><span class="key key-stale"></span> stale position</div>
+            <div><span class="key key-flag-track"></span> flagged track</div>
+            <div><span class="key key-flag-event"></span> review flag</div>
+            <div><span class="key key-selected"></span> selected track</div>
+          </div>
+        </div>
+
+        <p class="map-note">Drag to pan, scroll or use +/− to zoom. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
       </div>
 
       <aside class="sidebar">
@@ -50,14 +77,16 @@
           <h2>About this data</h2>
           <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
           <p>Flags are evidence for human review, not determinations of wrongdoing or contact.</p>
-          <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0</p>
+          <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0<br>
+             Shorelines: Natural Earth (public domain)<br>
+             MID flags: ITU-R M.585 via mids.json (Apache-2.0)</p>
         </section>
       </aside>
     </section>
   </main>
 
   <footer>
-    <span>AIS Scope POC · schematic map, no external tiles · data capped locally at 50 MiB by default</span>
+    <span>AIS Scope POC · offline basemap · data capped locally at 50 MiB by default · map view saved in this browser</span>
   </footer>
 
   <script src="/app.js"></script>

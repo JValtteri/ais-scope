@@ -256,3 +256,18 @@ These rules are implemented in the cleaning layer and tested directly; see
 5. Is a commercial photo/vessel-data license available at a reasonable price if
    Commons coverage proves too thin?
 6. Is the deployment public (legal review, abuse handling) or internal?
+
+## 10. Offline reference data (UI)
+
+These datasets are not AIS sources. They are vendored so the UI works with no
+network access and stay far below the fixture budget.
+
+| Data | File | License / attribution | Processing |
+|---|---|---|---|
+| Baltic land polygons | `web/data/baltic_land.geojson` | Natural Earth 1:50m land, public domain | Clipped to the Baltic bbox from `ne_50m_land.geojson`, coordinates rounded to 4 decimals; 32 kB |
+| MID → flag state | `internal/core/mid.go` | ITU-R M.585 assignments via [mids.json](https://github.com/michaeljfazio/MIDs), Apache-2.0 | Generated Go map with ISO 3166-1 alpha-2 code and country name; rendered as Unicode flag emoji |
+| AIS ship type labels | `internal/core/shiptype.go` | ITU-R M.1371 / USCG AIS code tables | Hand-written range table; the code is operator-entered and unverified |
+
+The shoreline is a coarse basemap only. It must not be used for navigation or
+for judging land-crossing anomalies; a production detector needs a dedicated,
+validated coastline source.

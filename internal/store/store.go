@@ -97,14 +97,34 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 	// One connection keeps the POC free of SQLite lock contention.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path, maxBytes: maxBytes, retention: retention}
+	// auto_vacuum must be selected before WAL is enabled; SQLite silently
+	// ignores the change once a WAL file exists. Both must be set before the
+	// schema is created.
 	for _, pragma := range []string{
-		"PRAGMA busy_timeout = 5000",
 		"PRAGMA auto_vacuum = INCREMENTAL",
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA synchronous = NORMAL",
 	} {
 		if _, err := db.Exec(pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("%s: %w", pragma, err)
 		}
+	}
+	// WAL keeps committed rows durable across an abrupt restart while the API
+	// reads concurrently with ingestion. The byte budget below counts the WAL
+	// and shared-memory files too, so enabling it cannot hide data growth.
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("PRAGMA journal_mode = WAL: %w", err)
+	}
+	walLimit := maxBytes / 8
+	if walLimit < 64<<10 {
+		walLimit = 64 << 10
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", walLimit)); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("PRAGMA journal_size_limit: %w", err)
 	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -113,7 +133,15 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+// Close checkpoints the WAL into the main file so a clean shutdown leaves a
+// single self-contained database that can be copied or reopened elsewhere.
+func (s *Store) Close() error {
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		_ = s.db.Close()
+		return err
+	}
+	return s.db.Close()
+}
 
 func (s *Store) DB() *sql.DB { return s.db }
 
@@ -528,7 +556,13 @@ func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
 func (s *Store) incrementalVacuum(ctx context.Context) error {
 	// A fixed number of pages per call keeps the operation bounded. The
 	// pragma returns no rows, so Exec is the correct driver call.
-	_, err := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(100)")
+	if _, err := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(100)"); err != nil {
+		return err
+	}
+	// Fold freed pages back into the main file and truncate the WAL. A passive
+	// checkpoint reuses the WAL file, which would hide the reclaimed bytes
+	// from the size cap.
+	_, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	return err
 }
 
@@ -559,11 +593,18 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 }
 
 func (s *Store) fileSize() (int64, error) {
-	info, err := os.Stat(s.path)
-	if err != nil {
-		return 0, err
+	var total int64
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Stat(s.path + suffix)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		total += info.Size()
 	}
-	return info.Size(), nil
+	return total, nil
 }
 
 func (s *Store) vesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Vessel, error) {

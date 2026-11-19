@@ -58,7 +58,15 @@ curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
 jq -e 'has("count") and has("items")' "$TMP/anomalies.json" >/dev/null
-curl -fsS "http://127.0.0.1:$PORT/" | grep -q "AIS Scope"
+curl -fsS "http://127.0.0.1:$PORT/api/v1/map/flags" >"$TMP/flags.json"
+jq -e 'has("count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/data/baltic_land.geojson" >"$TMP/land.json"
+jq -e '(.features | length) > 0' "$TMP/land.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/" >"$TMP/index.html"
+grep -q "AIS Scope" "$TMP/index.html"
+grep -q "zoom-in" "$TMP/index.html"
+grep -q "Natural Earth" "$TMP/index.html"
+jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"
 BYTES=$(stat -c %s "$DB")

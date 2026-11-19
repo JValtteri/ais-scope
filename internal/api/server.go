@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	DefaultBBox = "8.5,52.5,31.0,66.5"
-	Attribution = "AIS data: Fintraffic / Digitraffic, CC BY 4.0"
-	maxLimit    = 5000
+	DefaultBBox   = "8.5,52.5,31.0,66.5"
+	Attribution   = "AIS data: Fintraffic / Digitraffic, CC BY 4.0"
+	maxLimit      = 5000
+	maxFlagMMSIs  = 100
+	flagTrackRows = 500
 )
 
 type Server struct {
@@ -37,6 +39,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.vessel)
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.track)
 	mux.HandleFunc("GET /api/v1/anomalies", s.anomalies)
+	mux.HandleFunc("GET /api/v1/map/flags", s.flags)
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -221,12 +224,115 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// flags returns one compact payload for drawing review flags on the map. It
+// groups anomalies by MMSI and includes each vessel's stored track so the UI
+// does not need one request per flagged vessel.
+func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	from, err := parseTime(r.URL.Query().Get("from"), time.Time{})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	to, err := parseTime(r.URL.Query().Get("to"), time.Time{})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	limit, err := parseLimit(r.URL.Query().Get("limit"), maxFlagMMSIs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if limit > maxFlagMMSIs {
+		limit = maxFlagMMSIs
+	}
+
+	anomalies, err := s.store.Anomalies(ctx, from, to, maxLimit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	byMMSI := make(map[int64][]core.Anomaly)
+	order := make([]int64, 0)
+	for _, a := range anomalies {
+		if _, ok := byMMSI[a.MMSI]; !ok {
+			order = append(order, a.MMSI)
+		}
+		byMMSI[a.MMSI] = append(byMMSI[a.MMSI], a)
+	}
+	if len(order) > limit {
+		order = order[:limit]
+	}
+
+	items := make([]map[string]any, 0, len(order))
+	for _, mmsi := range order {
+		vessel, _, err := s.store.Vessel(ctx, mmsi)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		fixes, err := s.store.Fixes(ctx, mmsi, from, to, flagTrackRows)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		points := make([][]any, 0, len(fixes))
+		for _, f := range fixes {
+			points = append(points, []any{round7(f.Lon), round7(f.Lat), f.EventTS.UnixMilli()})
+		}
+		flags := make([]map[string]any, 0, len(byMMSI[mmsi]))
+		maxSeverity := 0.0
+		for _, a := range byMMSI[mmsi] {
+			flags = append(flags, map[string]any{
+				"code": a.Code, "detector_version": a.DetectorVersion,
+				"started_at": a.StartedAt, "ended_at": a.EndedAt,
+				"severity": a.Severity, "confidence": a.Confidence,
+				"summary": a.Summary, "evidence": json.RawMessage(a.Evidence),
+			})
+			if a.Severity > maxSeverity {
+				maxSeverity = a.Severity
+			}
+		}
+		country := core.CountryFromMMSI(mmsi)
+		name := ""
+		if vessel != nil {
+			name = vessel.Name
+		}
+		items = append(items, map[string]any{
+			"mmsi": mmsi, "name": name, "flag": country.ISO2,
+			"flag_emoji": country.Emoji(), "country_name": country.Name,
+			"ship_type":    vesselShipType(vessel),
+			"max_severity": maxSeverity, "anomalies": flags, "points": points,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count": len(items), "items": items, "attribution": Attribution,
+		"caveat": "Review flags are evidence for human review, not a determination of wrongdoing or contact.",
+	})
+}
+
+func vesselShipType(v *core.Vessel) map[string]any {
+	if v == nil {
+		return map[string]any{"code": nil, "label": "Not reported", "group": "unknown"}
+	}
+	return map[string]any{
+		"code": v.ShipType, "label": core.ShipTypeLabel(v.ShipType),
+		"group": core.ShipTypeGroup(v.ShipType),
+	}
+}
+
 func vesselPositionJSON(row core.VesselPosition) map[string]any {
+	country := core.CountryFromMMSI(row.Fix.MMSI)
 	return map[string]any{
 		"mmsi":              row.Fix.MMSI,
 		"name":              row.Vessel.Name,
-		"flag":              row.Vessel.Flag,
+		"flag":              country.ISO2,
+		"flag_emoji":        country.Emoji(),
+		"country_name":      country.Name,
 		"ship_type":         row.Vessel.ShipType,
+		"ship_type_label":   core.ShipTypeLabel(row.Vessel.ShipType),
+		"ship_type_group":   core.ShipTypeGroup(row.Vessel.ShipType),
 		"length_m":          row.Vessel.LengthM,
 		"lat":               round7(row.Fix.Lat),
 		"lon":               round7(row.Fix.Lon),
@@ -241,9 +347,13 @@ func vesselPositionJSON(row core.VesselPosition) map[string]any {
 }
 
 func vesselJSON(v core.Vessel) map[string]any {
+	country := core.CountryFromMMSI(v.MMSI)
 	return map[string]any{
 		"mmsi": v.MMSI, "name": v.Name, "call_sign": v.CallSign, "imo": v.IMO,
-		"ship_type": v.ShipType, "flag": v.Flag, "length_m": v.LengthM,
+		"ship_type": v.ShipType, "ship_type_label": core.ShipTypeLabel(v.ShipType),
+		"ship_type_group": core.ShipTypeGroup(v.ShipType),
+		"flag":            country.ISO2, "flag_emoji": country.Emoji(),
+		"country_name": country.Name, "length_m": v.LengthM,
 		"beam_m": v.BeamM, "draught_m": v.DraughtM,
 		"destination": v.Destination, "updated_at": v.UpdatedAt, "source": v.Source,
 	}

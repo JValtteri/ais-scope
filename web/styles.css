@@ -7,6 +7,7 @@
   --text: #e5eef5;
   --muted: #9bb0c1;
   --accent: #63c7d6;
+  --accent-bright: #9ceaff;
   --warning: #f2b366;
   --danger: #ef7d7d;
 }
@@ -40,7 +41,7 @@ h3 { margin: 1rem 0 .4rem; font-size: .9rem; color: var(--muted); }
 .health strong { color: var(--text); }
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr);
   gap: 1rem;
   padding: 1rem;
 }
@@ -57,10 +58,36 @@ button {
   border-radius: 6px; padding: .35rem .7rem; cursor: pointer;
 }
 button:hover { border-color: var(--accent); }
-button:focus-visible, input:focus-visible, li:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, li:focus-visible, svg#map:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 .time-label { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 11rem; }
-svg#map { width: 100%; height: auto; background: #0a121a; border-radius: 6px; border: 1px solid var(--line); }
+
+.map-stage { position: relative; }
+svg#map {
+  width: 100%; height: auto; background: #0a121a; border-radius: 6px;
+  border: 1px solid var(--line); touch-action: none; cursor: grab; display: block;
+}
+svg#map.dragging { cursor: grabbing; }
+.map-controls {
+  position: absolute; top: .5rem; right: .5rem;
+  display: flex; flex-direction: column; gap: .3rem;
+}
+.map-controls button { min-width: 2.2rem; font-weight: 700; line-height: 1; }
+.legend {
+  position: absolute; left: .5rem; bottom: .5rem;
+  background: rgba(10, 18, 26, .86); border: 1px solid var(--line); border-radius: 6px;
+  padding: .4rem .55rem; font-size: .72rem; color: var(--muted);
+  display: grid; gap: .18rem; pointer-events: none;
+}
+.key { display: inline-block; width: .85rem; height: .5rem; margin-right: .35rem; vertical-align: middle; }
+.key-vessel { background: var(--accent); clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
+.key-stale { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
+.key-flag-track { border-top: 2px dashed var(--danger); }
+.key-flag-event { border: 2px solid var(--warning); border-radius: 50%; height: .7rem; }
+.key-selected { border-top: 3px solid var(--accent-bright); }
 .map-note { color: var(--muted); font-size: .75rem; margin: .45rem 0 0; }
+
 .sidebar { display: flex; flex-direction: column; gap: 1rem; max-height: calc(100vh - 9rem); overflow-y: auto; }
 .count { color: var(--muted); font-weight: normal; }
 .vessel-list, .anomaly-list { list-style: none; margin: 0; padding: 0; max-height: 22rem; overflow-y: auto; }
@@ -68,20 +95,51 @@ svg#map { width: 100%; height: auto; background: #0a121a; border-radius: 6px; bo
 .vessel-list li:hover, .vessel-list li.selected { background: var(--panel-2); }
 .vessel-list .mmsi { color: var(--muted); font-variant-numeric: tabular-nums; }
 .vessel-list .sog { float: right; color: var(--accent); }
+.vessel-list .type { color: var(--muted); font-size: .78rem; }
+.vessel-list .flag { font-size: 1.05rem; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .75rem; margin: 0; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.anomaly-list li { padding: .5rem 0; border-top: 1px solid var(--line); }
+.anomaly-list li { padding: .5rem 0; border-top: 1px solid var(--line); cursor: pointer; }
+.anomaly-list li:hover { background: var(--panel-2); }
 .anomaly-list .code { color: var(--warning); font-weight: 600; }
 .anomaly-list .evidence { color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .attribution { color: var(--muted); font-size: .78rem; }
 footer { padding: .75rem 1.25rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
+
 .grid-line { stroke: #213648; stroke-width: 1; }
 .grid-label { fill: #6d879b; font-size: 10px; }
-.trail { fill: none; stroke: #63c7d6; stroke-width: 1.5; opacity: .8; }
-.highlight { fill: none; stroke: #ef7d7d; stroke-width: 3; }
-.vessel-marker { fill: var(--accent); stroke: #06131b; stroke-width: 1; cursor: pointer; }
-.vessel-marker.stale { fill: var(--warning); }
+.land { fill: #17303a; stroke: #457785; stroke-width: 1; }
+.trail { fill: none; stroke: var(--accent); stroke-width: 1.5; opacity: .8; }
+.flagged-track { fill: none; stroke: var(--danger); stroke-width: 1.6; stroke-dasharray: 5 4; opacity: .7; }
+.flag-segment { stroke: var(--warning); stroke-width: 2.6; opacity: .9; }
+.flag-point { fill: rgba(242, 179, 102, .15); stroke: var(--warning); stroke-width: 2; }
+.selected-track {
+  fill: none; stroke: var(--accent-bright); stroke-width: 2.6;
+  marker-mid: url(#track-arrow); filter: drop-shadow(0 0 3px rgba(156, 234, 255, .5));
+}
+.track-start { fill: #7ee0a0; stroke: #06222a; stroke-width: 1; }
+.current-ring { fill: none; stroke: var(--accent-bright); stroke-width: 2; animation: pulse 1.6s ease-out infinite; }
+.current-dot { fill: #fff; stroke: #0a121a; stroke-width: 1.5; }
+.current-label { fill: var(--accent-bright); font-size: 11px; paint-order: stroke; stroke: #0a121a; stroke-width: 3; }
+.current-cross { stroke: var(--accent-bright); stroke-width: 1.5; }
+.vessel-marker { cursor: pointer; }
+.vessel-marker .vessel-shape { fill: var(--accent); stroke: #06131b; stroke-width: 1; }
+.vessel-marker.cargo .vessel-shape { fill: #63c7d6; }
+.vessel-marker.tanker .vessel-shape { fill: #c9a0f0; }
+.vessel-marker.passenger .vessel-shape { fill: #7ee0a0; }
+.vessel-marker.fishing .vessel-shape { fill: #f2b366; }
+.vessel-marker.tug .vessel-shape { fill: #f08d8d; }
+.vessel-marker.military .vessel-shape { fill: #d0d6dd; }
+.vessel-marker.leisure .vessel-shape { fill: #e6e37a; }
+.vessel-marker.other .vessel-shape, .vessel-marker.unknown .vessel-shape { fill: #8fa8bb; }
+.vessel-marker.stale .vessel-shape { fill: var(--warning); }
+.vessel-marker.active .vessel-shape { stroke: #fff; stroke-width: 2; }
+@keyframes pulse {
+  0% { r: 5; opacity: .95; }
+  100% { r: 18; opacity: 0; }
+}
+
 @media (max-width: 900px) {
   .workspace { grid-template-columns: 1fr; }
   .sidebar { max-height: none; }

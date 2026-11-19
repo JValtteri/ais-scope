@@ -176,6 +176,46 @@ func TestSizeCapPrunesOldestRowsAndShrinksFile(t *testing.T) {
 	}
 }
 
+func TestDataSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "persist.db")
+	fix := sampleFix(230000001, 0, 60, 24)
+
+	st, err := Open(path, 10<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertFixes(ctx, []core.Fix{fix}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertVessels(ctx, []core.Vessel{{
+		MMSI: fix.MMSI, Name: "PERSISTED", Flag: "FI", UpdatedAt: fix.EventTS, Source: "test",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(path, 10<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	stats, err := reopened.Stats(ctx)
+	if err != nil || stats.Positions != 1 || stats.Vessels != 1 {
+		t.Fatalf("stats after reopen = %+v, err = %v", stats, err)
+	}
+	v, gotFix, err := reopened.Vessel(ctx, fix.MMSI)
+	if err != nil || v == nil || v.Name != "PERSISTED" || gotFix == nil {
+		t.Fatalf("vessel after reopen = %+v, fix = %+v, err = %v", v, gotFix, err)
+	}
+	if !gotFix.EventTS.Equal(fix.EventTS) || gotFix.Lon != fix.Lon {
+		t.Fatalf("fix after reopen = %+v", gotFix)
+	}
+}
+
 func TestIngestState(t *testing.T) {
 	st := newTestStore(t, 10<<20, time.Hour)
 	ctx := context.Background()

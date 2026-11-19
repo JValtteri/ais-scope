@@ -41,6 +41,16 @@ clean positions exist.
 | 7 | Minimal UI | Vanilla HTML/CSS/JS: Baltic bbox map, vessel list, detail panel, track, time slider, anomaly list, attribution and coverage caveat. No build step, no CDN dependency. | Manual smoke with Playwright not yet required: load page, click vessel, scrub time, open evidence. Keyboard-reachable controls checked by hand. | A reviewer can reproduce a vessel track and an anomaly from the UI. |
 | 8 | POC review | Volume measurement from the sample, updated ADRs, cleanup list. | `go test ./...`, `go vet ./...`, `make smoke`, `du -sh data testdata`. | POC demo passes with < 50 MB DB and no unexplained rejected rows. |
 
+### Current increment after the POC review
+
+The first post-POC increment stays on SQLite and one source while moving toward
+the full product. It adds map pan/zoom, an offline shoreline layer, flagged-track
+and flag-event overlays, selected-track indicators, verbal ship types, flag
+emoji, WAL durability with a persistence test, and browser-side view/session
+persistence. Its exit gate is the existing `go test ./...`, `go vet ./...`, and
+`make smoke`, plus a manual check that a synthetic flagged track renders on the
+map. Docker and Postgres are deliberately not introduced in this increment.
+
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:
 
@@ -87,12 +97,12 @@ Rules:
 
 ## 3. POC definition of done
 
-- [ ] `go test ./...` and `go vet ./...` pass without network access.
-- [ ] `make smoke` starts from a fixture and serves the UI and API.
-- [ ] One file DB is ≤ 50 MB by default and refuses caps over 1 GB.
-- [ ] UI shows stored vessels and their tracks; anomalies appear with numbers,
+- [x] `go test ./...` and `go vet ./...` pass without network access.
+- [x] `make smoke` starts from a fixture and serves the UI and API.
+- [x] One file DB is ≤ 50 MB by default and refuses caps over 1 GB.
+- [x] UI shows stored vessels and their tracks; anomalies appear with numbers,
       detector version, and caveats whenever the detector has produced them
       (synthetic detector scenarios are covered by unit tests).
-- [ ] Attributions for Digitraffic/CC BY 4.0 and the coverage caveat are visible.
-- [ ] `docs/ROADMAP.md`, `README.md`, and `docs/DATA_SOURCES.md` reflect what was
+- [x] Attributions for Digitraffic/CC BY 4.0 and the coverage caveat are visible.
+- [x] `docs/ROADMAP.md`, `README.md`, and `docs/DATA_SOURCES.md` reflect what was
       actually built and what was learned about the source.

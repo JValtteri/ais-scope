@@ -60,15 +60,6 @@ type vesselMetadata struct {
 	Timestamp       int64   `json:"timestamp"`
 }
 
-// midFlag covers the flags most often seen in the POC area. Unknown MIDs are
-// reported as "??" rather than guessed.
-var midFlag = map[int]string{
-	211: "DE", 218: "DK", 219: "DK", 230: "FI", 244: "NL",
-	248: "GR", 255: "MT", 257: "NO", 261: "FR", 265: "SE",
-	273: "RU", 276: "EE", 305: "PA", 311: "PL", 352: "CN",
-	353: "HK", 477: "HK", 636: "SG", 667: "??",
-}
-
 // ParseLocations decodes a Digitraffic locations GeoJSON payload and applies
 // the shared cleaning rules. receivedAt is injected for deterministic tests.
 func ParseLocations(data []byte, source string, receivedAt time.Time) ([]core.Fix, Stats, error) {
@@ -177,7 +168,7 @@ func ParseVessels(data []byte, source string, now time.Time) ([]core.Vessel, err
 			CallSign:    row.CallSign,
 			IMO:         row.IMO,
 			ShipType:    row.ShipType,
-			Flag:        flagFromMMSI(row.MMSI),
+			Flag:        core.CountryFromMMSI(row.MMSI).ISO2,
 			Destination: row.Destination,
 			UpdatedAt:   now.UTC(),
 			Source:      source,
@@ -196,14 +187,6 @@ func ParseVessels(data []byte, source string, now time.Time) ([]core.Vessel, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].MMSI < out[j].MMSI })
 	return out, nil
-}
-
-func flagFromMMSI(mmsi int64) string {
-	mid := int(mmsi / 1000000)
-	if flag, ok := midFlag[mid]; ok {
-		return flag
-	}
-	return "??"
 }
 
 func validCoord(lat, lon float64) bool {

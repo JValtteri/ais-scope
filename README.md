@@ -4,13 +4,14 @@ A Baltic Sea AIS tracking and analysis app: live vessel map, time rewind/replay,
 vessel inspection with photos where available, and a triage view of physically
 suspicious tracks with explicit, human-readable evidence.
 
-**Status: single-source POC implemented.** The repository contains the planning
-documents plus a runnable Go POC: bounded SQLite storage, Digitraffic REST
-ingestion, read API, one versioned teleport detector, and a minimal web UI.
-The production target remains Go + PostgreSQL/TimescaleDB/PostGIS; the POC
-deliberately uses one local file and one data source to stay within the 1 GB
-development-data cap. See [docs/ROADMAP.md](docs/ROADMAP.md) for the build order
-and test gates.
+**Status: single-source POC implemented; now growing toward the full product.**
+The repository contains the planning documents plus a runnable Go POC: bounded
+SQLite storage, Digitraffic REST ingestion, read API, one versioned teleport
+detector, and an interactive web UI. SQLite is intentionally retained while the
+UI and detector workflow mature; Docker/PostgreSQL are deferred and will be
+re-assessed later. The POC uses one local file and one data source to stay within
+the 1 GB development-data cap. See [docs/ROADMAP.md](docs/ROADMAP.md) for the
+build order and test gates.
 
 ## What the app will do
 
@@ -60,9 +61,29 @@ go run ./cmd/ais-scope serve
 For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
 once, and `serve` polls every 30 s by default. The local DB defaults to 50 MiB
 with 24 h retention; caps over 1000 MiB are rejected. Data is pruned after each
-ingest batch. API documentation is available at `/api/v1/health`,
-`/api/v1/vessels`, `/api/v1/vessels/{mmsi}`,
-`/api/v1/vessels/{mmsi}/track`, and `/api/v1/anomalies`.
+ingest batch. WAL journaling keeps committed data durable across restarts; the
+byte budget counts the database and its WAL/shared-memory files.
+
+API endpoints: `/api/v1/health`, `/api/v1/vessels`,
+`/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
+`/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
+geometry for the map, in one bounded response).
+
+### POC map UI
+
+The UI has no build step, CDN, or external tiles:
+
+- Pan by dragging, zoom with the wheel, `+`/`−` buttons, or keyboard arrows;
+  `0` resets the view. The view, selected vessel, and playhead position are
+  saved in browser `localStorage`.
+- An offline Natural Earth shoreline layer gives the map a recognisable Baltic
+  outline without network access.
+- Selecting a vessel highlights its stored track with direction arrows, start
+  and current-position indicators, and its review flags with evidence numbers.
+- Tracks with review flags are drawn in red on the map, and each flag event is
+  marked so geographic clustering can be inspected. Clicking a flag zooms to it.
+- Vessel lists and detail panels show flag emoji plus flag-state name and a
+  human-readable AIS ship type (e.g. "Cargo ship", code 70).
 
 ## Recommended stack at a glance
 

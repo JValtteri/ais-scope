@@ -94,6 +94,12 @@ func TestVesselsFiltersAndShape(t *testing.T) {
 	if item["sog_kn"] != float64(12) {
 		t.Fatalf("sog = %v", item["sog_kn"])
 	}
+	if item["flag_emoji"] != "🇫🇮" || item["country_name"] != "Finland" {
+		t.Fatalf("flag fields = %v / %v", item["flag_emoji"], item["country_name"])
+	}
+	if item["ship_type_label"] != "Cargo ship" || item["ship_type_group"] != "cargo" {
+		t.Fatalf("ship type fields = %v / %v", item["ship_type_label"], item["ship_type_group"])
+	}
 
 	// Future fix must not appear before its timestamp.
 	code, body = get(t, s, "/api/v1/vessels?bbox=24,59.5,26,61&t="+urlQuery(now.Add(-30*time.Minute)))
@@ -108,8 +114,12 @@ func TestVesselDetailAndTrack(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("detail = %d %+v", code, body)
 	}
-	if body["vessel"].(map[string]any)["name"] != "TEST" {
-		t.Fatalf("detail = %+v", body)
+	vessel := body["vessel"].(map[string]any)
+	if vessel["name"] != "TEST" || vessel["ship_type_label"] != "Cargo ship" {
+		t.Fatalf("detail = %+v", vessel)
+	}
+	if vessel["flag_emoji"] != "🇫🇮" || vessel["country_name"] != "Finland" {
+		t.Fatalf("detail flag = %+v", vessel)
 	}
 	code, _ = get(t, s, "/api/v1/vessels/999999999")
 	if code != http.StatusNotFound {
@@ -145,6 +155,28 @@ func TestAnomaliesHaveEvidence(t *testing.T) {
 	}
 }
 
+func TestMapFlagsEndpoint(t *testing.T) {
+	s, _ := testServer(t)
+	code, body := get(t, s, "/api/v1/map/flags")
+	if code != http.StatusOK || body["count"] != float64(1) {
+		t.Fatalf("flags = %d %+v", code, body)
+	}
+	item := body["items"].([]any)[0].(map[string]any)
+	if item["mmsi"] != float64(230000001) || item["max_severity"] == nil {
+		t.Fatalf("flag item = %+v", item)
+	}
+	if item["points"] == nil || len(item["points"].([]any)) != 1 {
+		t.Fatalf("flag track = %+v", item["points"])
+	}
+	flag := item["anomalies"].([]any)[0].(map[string]any)
+	if flag["code"] == "" || flag["evidence"] == nil {
+		t.Fatalf("flag evidence = %+v", flag)
+	}
+	if body["caveat"] == "" {
+		t.Fatal("flags response must carry the review caveat")
+	}
+}
+
 func TestInvalidRequests(t *testing.T) {
 	s, _ := testServer(t)
 	for _, path := range []string{
@@ -153,6 +185,8 @@ func TestInvalidRequests(t *testing.T) {
 		"/api/v1/vessels?limit=0",
 		"/api/v1/vessels/not-a-number",
 		"/api/v1/anomalies?from=bad",
+		"/api/v1/map/flags?to=bad",
+		"/api/v1/map/flags?limit=0",
 	} {
 		code, body := get(t, s, path)
 		if code != http.StatusBadRequest || body["error"] == nil {
