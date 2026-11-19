@@ -81,6 +81,12 @@
     };
   }
 
+  // The SVG viewBox magnifies everything when zoomed in. Multiply marker
+  // geometries by this inverse factor so they stay a constant screen size.
+  function markerScale() {
+    return state.view.w / W;
+  }
+
   function clampView() {
     const v = state.view;
     v.w = Math.max(20, Math.min(W * 2, v.w));
@@ -97,6 +103,20 @@
     state.viewDebounce = setTimeout(saveState, 200);
   }
 
+  // Re-render screen-space decorations after a zoom (panning needs none because
+  // the scale is unchanged). Debounced so wheel zooming stays responsive.
+  let overlayTimer = null;
+  function refreshOverlays() {
+    clearTimeout(overlayTimer);
+    overlayTimer = setTimeout(() => {
+      const s = markerScale();
+      drawGrid(s);
+      renderVessels();
+      renderFlagged();
+      renderTrack();
+    }, 40);
+  }
+
   function zoomAt(factor, clientX, clientY) {
     const rect = el.map.getBoundingClientRect();
     const px = clientX === undefined ? 0.5 : Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
@@ -110,12 +130,14 @@
     v.w = newW;
     v.h = newW * H / W;
     applyView();
+    refreshOverlays();
   }
 
   function resetView() {
     state.view = { x: 0, y: 0, w: W, h: H };
     applyView();
     saveState();
+    refreshOverlays();
   }
 
   function focusOn(lat, lon, scale = 0.55) {
@@ -126,6 +148,7 @@
     state.view.y = p.y - state.view.h / 2;
     applyView();
     saveState();
+    refreshOverlays();
   }
 
   // --- SVG helpers ----------------------------------------------------------
@@ -164,18 +187,19 @@
   }
 
   // --- static layers --------------------------------------------------------
-  function drawGrid() {
+  function drawGrid(s = markerScale()) {
     el.grid.replaceChildren();
     el.grid.append(svg("rect", { x: 0, y: 0, width: W, height: H, class: "grid-line" }));
+    const fontSize = (10 * s).toFixed(1);
     for (let lon = 10; lon <= 30; lon += 5) {
       const { x } = project(lon, BBOX.minLat);
       el.grid.append(svg("line", { x1: x, y1: 0, x2: x, y2: H, class: "grid-line" }));
-      el.grid.append(svg("text", { x: x + 3, y: 14, class: "grid-label" }, `${lon}°E`));
+      el.grid.append(svg("text", { x: x + 3, y: 14, class: "grid-label", style: `font-size:${fontSize}px` }, `${lon}°E`));
     }
     for (let lat = 55; lat <= 65; lat += 5) {
       const { y } = project(BBOX.minLon, lat);
       el.grid.append(svg("line", { x1: 0, y1: y, x2: W, y2: y, class: "grid-line" }));
-      el.grid.append(svg("text", { x: 4, y: y - 4, class: "grid-label" }, `${lat}°N`));
+      el.grid.append(svg("text", { x: 4, y: y - 4 * s, class: "grid-label", style: `font-size:${fontSize}px` }, `${lat}°N`));
     }
   }
 
@@ -258,6 +282,7 @@
   // --- rendering ------------------------------------------------------------
   function renderVessels() {
     el.vessels.replaceChildren();
+    const s = markerScale();
     el.vesselCount.textContent = String(state.vessels.length);
     el.vesselList.innerHTML = state.vessels.length
       ? ""
@@ -268,7 +293,7 @@
       const stale = v.stale_s > 600;
       const group = v.ship_type_group || "unknown";
       const marker = svg("g", {
-        transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)})`,
+        transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${s.toFixed(4)})`,
         class: `vessel-marker ${group}${stale ? " stale" : ""}${v.mmsi === state.selected ? " active" : ""}`,
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
@@ -307,6 +332,7 @@
 
   function renderFlagged() {
     el.flagged.replaceChildren();
+    const s = markerScale();
     for (const item of state.flagged) {
       if (item.points && item.points.length > 1) {
         const points = item.points.map((p) => {
@@ -321,7 +347,7 @@
       for (const anomaly of item.anomalies || []) {
         const pts = anomalyPoints(anomaly);
         if (!pts) continue;
-        const radius = 3 + 7 * Number(anomaly.severity || 0);
+        const radius = (3 + 7 * Number(anomaly.severity || 0)) * s;
         const group = svg("g", { class: "flag-event" });
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
@@ -427,6 +453,16 @@
 
   function renderTrack() {
     el.tracks.replaceChildren();
+    const s = markerScale();
+    // userSpaceOnUse markers need their size re-applied in inverse zoom units
+    // so direction arrows stay the same size as the rest of the overlay.
+    const arrow = document.getElementById("track-arrow");
+    if (arrow) {
+      arrow.setAttribute("markerWidth", (10 * s).toFixed(2));
+      arrow.setAttribute("markerHeight", (10 * s).toFixed(2));
+      arrow.setAttribute("refX", (7 * s).toFixed(2));
+      arrow.setAttribute("refY", (5 * s).toFixed(2));
+    }
     if (state.track.length > 1) {
       const points = state.track
         .map((p) => project(Number(p[0]), Number(p[1])))
@@ -436,19 +472,24 @@
 
       const firstPoint = project(Number(state.track[0][0]), Number(state.track[0][1]));
       el.tracks.append(svg("circle", {
-        cx: firstPoint.x, cy: firstPoint.y, r: 3.5, class: "track-start",
+        cx: firstPoint.x, cy: firstPoint.y, r: (3.5 * s).toFixed(2), class: "track-start",
       }));
     }
 
     if (state.track.length) {
       const last = state.track[state.track.length - 1];
       const p = project(Number(last[0]), Number(last[1]));
-      const group = svg("g", { class: "current-position" });
-      group.append(svg("circle", { cx: p.x, cy: p.y, r: 5, class: "current-ring" }));
-      group.append(svg("circle", { cx: p.x, cy: p.y, r: 3.5, class: "current-dot" }));
-      group.append(svg("line", { x1: p.x - 10, y1: p.y, x2: p.x - 5, y2: p.y, class: "current-cross" }));
-      group.append(svg("line", { x1: p.x + 5, y1: p.y, x2: p.x + 10, y2: p.y, class: "current-cross" }));
-      group.append(svg("text", { x: p.x + 10, y: p.y - 8, class: "current-label" }, `MMSI ${state.selected}`));
+      // Local coordinates inside a translated + inverse-scaled group keep the
+      // ring, crosshair and label the same size at every zoom level.
+      const group = svg("g", {
+        class: "current-position",
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)}) scale(${s.toFixed(4)})`,
+      });
+      group.append(svg("circle", { cx: 0, cy: 0, r: 5, class: "current-ring" }));
+      group.append(svg("circle", { cx: 0, cy: 0, r: 3.5, class: "current-dot" }));
+      group.append(svg("line", { x1: -10, y1: 0, x2: -5, y2: 0, class: "current-cross" }));
+      group.append(svg("line", { x1: 5, y1: 0, x2: 10, y2: 0, class: "current-cross" }));
+      group.append(svg("text", { x: 10, y: -8, class: "current-label" }, `MMSI ${state.selected}`));
       el.tracks.append(group);
     }
 

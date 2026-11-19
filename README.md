@@ -74,8 +74,9 @@ geometry for the map, in one bounded response).
 The UI has no build step, CDN, or external tiles:
 
 - Pan by dragging, zoom with the wheel, `+`/`−` buttons, or keyboard arrows;
-  `0` resets the view. The view, selected vessel, and playhead position are
-  saved in browser `localStorage`.
+  `0` resets the view. Vessel markers, flags and labels keep a constant screen
+  size while zooming, so dense traffic stays readable. The view, selected
+  vessel, and playhead position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
 - Selecting a vessel highlights its stored track with direction arrows, start

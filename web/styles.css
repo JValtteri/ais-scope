@@ -107,7 +107,11 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .attribution { color: var(--muted); font-size: .78rem; }
 footer { padding: .75rem 1.25rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
 
-.grid-line { stroke: #213648; stroke-width: 1; }
+/* A zoomed viewBox must not magnify strokes or marker outlines. */
+svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
+  vector-effect: non-scaling-stroke;
+}
+.grid-line { fill: none; stroke: #213648; stroke-width: 1; }
 .grid-label { fill: #6d879b; font-size: 10px; }
 .land { fill: #17303a; stroke: #457785; stroke-width: 1; }
 .trail { fill: none; stroke: var(--accent); stroke-width: 1.5; opacity: .8; }
