@@ -12,7 +12,7 @@ they are explicitly revised:
 | Limit | Value | Enforcement |
 |---|---|---|
 | Total project data on disk | **1 GB absolute maximum** | `du -sh data testdata` in smoke checks; no dataset download may exceed the remaining budget |
-| Local database | 50 MB default, 200 MB configurable ceiling | retention pruning + size-based pruning after every ingest batch |
+| Local database | 50 MB default, 1000 MB absolute ceiling | retention pruning + size-based pruning after every ingest batch |
 | Committed fixture data | ≤ 5 MB | small recorded JSON snapshots only, with attribution |
 | Live history horizon (POC) | 24 h, configurable | oldest positions deleted by retention job |
 | External services | none | single SQLite file, no Docker dependency for the POC |
@@ -52,6 +52,18 @@ and browser-side view/session persistence. Its exit gate is the existing
 `go test ./...`, `go vet ./...`, and `make smoke`, plus a manual check that a
 synthetic flagged track renders on the map. Docker and Postgres are deliberately
 not introduced in this increment.
+
+A second increment stays on the same POC storage and source while improving
+review ergonomics: clicking a selected track fits it in the map using
+aspect-correct screen-to-viewBox geometry; the playhead has time and flag ticks;
+the map has offline city labels and a filter menu; flagged tracks have distinct
+pending/reviewed styling and a Mark reviewed action; and the database health
+indicator is a bar. Admin settings are persisted in SQLite (size limit,
+unflagged retention, and flagged retention, with a one-year default for flagged
+history) and exposed through read/update/prune/clear endpoints. Tracks with a
+flag keep their positions until their flagged retention expires or an admin
+clears them; a new flag reopens a reviewed track as pending. All of this is
+still offline and has no auth layer — admin endpoints are POC tools only.
 
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:

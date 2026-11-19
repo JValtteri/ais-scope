@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +66,19 @@ func get(t *testing.T, s *Server, path string) (int, map[string]any) {
 	return rec.Code, body
 }
 
+func request(t *testing.T, s *Server, method, path, body string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("invalid JSON for %s %s: %v (%s)", method, path, err, rec.Body.String())
+	}
+	return rec.Code, out
+}
+
 func TestHealth(t *testing.T) {
 	s, _ := testServer(t)
 	code, body := get(t, s, "/api/v1/health")
@@ -77,6 +91,9 @@ func TestHealth(t *testing.T) {
 	}
 	if storeData["max_db_bytes"] != float64(10<<20) {
 		t.Fatalf("max_db_bytes = %v", storeData["max_db_bytes"])
+	}
+	if storeData["flagged_retention_hours"] != float64(8760) {
+		t.Fatalf("flagged_retention_hours = %v", storeData["flagged_retention_hours"])
 	}
 }
 
@@ -177,6 +194,58 @@ func TestMapFlagsEndpoint(t *testing.T) {
 	}
 }
 
+func TestReviewAndAdminEndpoints(t *testing.T) {
+	s, _ := testServer(t)
+	_, flags := get(t, s, "/api/v1/map/flags")
+	if flags["pending_count"] != float64(1) {
+		t.Fatalf("pending_count = %v", flags["pending_count"])
+	}
+	item := flags["items"].([]any)[0].(map[string]any)
+	if item["reviewed"] != false || item["pending_count"] != float64(1) {
+		t.Fatalf("new flag should be pending: %+v", item)
+	}
+
+	code, body := request(t, s, http.MethodPost, "/api/v1/flags/230000001/review", "")
+	if code != http.StatusOK || body["reviewed"] != true || body["updated"] != float64(1) {
+		t.Fatalf("review = %d %+v", code, body)
+	}
+	_, flags = get(t, s, "/api/v1/map/flags")
+	item = flags["items"].([]any)[0].(map[string]any)
+	if flags["pending_count"] != float64(0) || item["reviewed"] != true {
+		t.Fatalf("reviewed flag state = %+v / %+v", flags, item)
+	}
+
+	code, settings := get(t, s, "/api/v1/admin/settings")
+	if code != http.StatusOK || settings["max_db_mb"] != float64(10) {
+		t.Fatalf("settings = %d %+v", code, settings)
+	}
+	if settings["flagged_retention_hours"] != float64(8760) {
+		t.Fatalf("flagged retention = %v", settings["flagged_retention_hours"])
+	}
+	code, settings = request(t, s, http.MethodPut, "/api/v1/admin/settings",
+		`{"max_db_mb":20,"unflagged_retention_hours":48,"flagged_retention_hours":8760}`)
+	if code != http.StatusOK || settings["max_db_mb"] != float64(20) {
+		t.Fatalf("update settings = %d %+v", code, settings)
+	}
+	_, health := get(t, s, "/api/v1/health")
+	if health["store"].(map[string]any)["max_db_bytes"] != float64(20<<20) {
+		t.Fatalf("health did not reflect new cap: %+v", health["store"])
+	}
+
+	code, pruned := request(t, s, http.MethodPost, "/api/v1/admin/db/prune", "")
+	if code != http.StatusOK || pruned["removed_positions"] == nil {
+		t.Fatalf("prune = %d %+v", code, pruned)
+	}
+	code, cleared := request(t, s, http.MethodPost, "/api/v1/admin/db/clear", "")
+	if code != http.StatusOK || cleared["positions"] != float64(3) {
+		t.Fatalf("clear = %d %+v", code, cleared)
+	}
+	_, health = get(t, s, "/api/v1/health")
+	if health["store"].(map[string]any)["positions"] != float64(0) {
+		t.Fatalf("clear did not remove positions: %+v", health["store"])
+	}
+}
+
 func TestInvalidRequests(t *testing.T) {
 	s, _ := testServer(t)
 	for _, path := range []string{
@@ -191,6 +260,20 @@ func TestInvalidRequests(t *testing.T) {
 		code, body := get(t, s, path)
 		if code != http.StatusBadRequest || body["error"] == nil {
 			t.Errorf("%s: code=%d body=%+v", path, code, body)
+		}
+	}
+	writes := []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/v1/flags/not-a-number/review", "{}"},
+		{http.MethodPut, "/api/v1/admin/settings", `{"max_db_mb":0}`},
+		{http.MethodPut, "/api/v1/admin/settings", `{"max_db_mb":10,"unflagged_retention_hours":1,"flagged_retention_hours":0}`},
+		{http.MethodPut, "/api/v1/admin/settings", `not json`},
+	}
+	for _, tc := range writes {
+		code, body := request(t, s, tc.method, tc.path, tc.body)
+		if code != http.StatusBadRequest || body["error"] == nil {
+			t.Errorf("%s %s: code=%d body=%+v", tc.method, tc.path, code, body)
 		}
 	}
 }

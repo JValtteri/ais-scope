@@ -216,6 +216,132 @@ func TestDataSurvivesReopen(t *testing.T) {
 	}
 }
 
+func testAnomaly(mmsi int64, at time.Time, code string) core.Anomaly {
+	return core.Anomaly{
+		MMSI: mmsi, Code: code, DetectorVersion: "teleport-v0.1",
+		StartedAt: at, EndedAt: at.Add(10 * time.Second),
+		Severity: 0.8, Confidence: 0.7, Summary: "test",
+		Evidence: json.RawMessage(`{}`),
+	}
+}
+
+func TestReviewStateAndNewEventReopensTrack(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	first := testAnomaly(230000001, time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), "A")
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{first}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
+	if err != nil || len(rows) != 1 || !rows[0].ReviewedAt.IsZero() {
+		t.Fatalf("new anomaly should be pending: %+v, err = %v", rows, err)
+	}
+	if _, err := st.SetAnomaliesReviewed(ctx, first.MMSI, true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
+	if err != nil || len(rows) != 1 || rows[0].ReviewedAt.IsZero() {
+		t.Fatalf("reviewed anomaly: %+v, err = %v", rows, err)
+	}
+	second := testAnomaly(first.MMSI, first.StartedAt.Add(time.Hour), "B")
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{second}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("anomalies = %+v, err = %v", rows, err)
+	}
+	pending := 0
+	for _, a := range rows {
+		if a.ReviewedAt.IsZero() {
+			pending++
+		}
+	}
+	if pending != 1 {
+		t.Fatalf("new event should leave one pending finding, got %d", pending)
+	}
+}
+
+func TestPruneKeepsFlaggedHistory(t *testing.T) {
+	st := newTestStore(t, 10<<20, time.Hour)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 1, 13, 0, 0, 0, time.UTC)
+	old := now.Add(-48 * time.Hour)
+	flagged := sampleFix(230000001, -48*time.Hour, 60, 24)
+	unflagged := sampleFix(230000002, -48*time.Hour, 60, 25)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{flagged, unflagged}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{testAnomaly(230000001, old, "TELEPORT")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Prune(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := st.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 10)
+	if err != nil || len(tracks) != 1 {
+		t.Fatalf("flagged track should be kept: %+v, err = %v", tracks, err)
+	}
+	tracks, err = st.Fixes(ctx, 230000002, time.Time{}, time.Time{}, 10)
+	if err != nil || len(tracks) != 0 {
+		t.Fatalf("unflagged track should be pruned: %+v, err = %v", tracks, err)
+	}
+
+	cfg, err := st.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FlaggedRetention = time.Hour
+	if _, err := st.UpdateSettings(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Prune(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = st.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 10)
+	if err != nil || len(tracks) != 0 {
+		t.Fatalf("flagged track should expire after admin retention: %+v, err = %v", tracks, err)
+	}
+}
+
+func TestAdminSettingsPersistAndClearKeepsThem(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.db")
+	st, err := Open(path, 10<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	want := Settings{
+		MaxDBBytes:         20 << 20,
+		UnflaggedRetention: 48 * time.Hour,
+		FlaggedRetention:   30 * 24 * time.Hour,
+	}
+	if _, err := st.UpdateSettings(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000001, 0, 60, 24)}); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := st.Clear(ctx)
+	if err != nil || cleared.Positions != 1 {
+		t.Fatalf("clear = %+v, err = %v", cleared, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Different CLI defaults on reopen must not overwrite persisted admin values.
+	reopened, err := Open(path, 10<<20, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.Settings(ctx)
+	if err != nil || got != want {
+		t.Fatalf("settings after reopen = %+v, err = %v; want %+v", got, err, want)
+	}
+}
+
 func TestIngestState(t *testing.T) {
 	st := newTestStore(t, 10<<20, time.Hour)
 	ctx := context.Background()

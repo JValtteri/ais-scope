@@ -60,14 +60,19 @@ go run ./cmd/ais-scope serve
 
 For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
 once, and `serve` polls every 30 s by default. The local DB defaults to 50 MiB
-with 24 h retention; caps over 1000 MiB are rejected. Data is pruned after each
-ingest batch. WAL journaling keeps committed data durable across restarts; the
-byte budget counts the database and its WAL/shared-memory files.
+with 24 h retention for unflagged history; caps over 1000 MiB are rejected.
+Flagged tracks keep their history for one year by default. Data is pruned after
+each ingest batch, and the admin UI can change the limits, prune immediately, or
+clear the database. WAL journaling keeps committed data durable across restarts;
+the byte budget counts the database and its WAL/shared-memory files.
 
 API endpoints: `/api/v1/health`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response).
+geometry for the map, in one bounded response). Review/admin endpoints are
+`POST /api/v1/flags/{mmsi}/review`, `GET`/`PUT /api/v1/admin/settings`,
+`POST /api/v1/admin/db/prune`, and `POST /api/v1/admin/db/clear`. They have no
+auth layer in this offline POC.
 
 ### POC map UI
 
@@ -79,10 +84,19 @@ The UI has no build step, CDN, or external tiles:
   vessel, and playhead position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
-- Selecting a vessel highlights its stored track with direction arrows, start
-  and current-position indicators, and its review flags with evidence numbers.
-- Tracks with review flags are drawn in red on the map, and each flag event is
-  marked so geographic clustering can be inspected. Clicking a flag zooms to it.
+- Selecting a vessel on the map or in either list fits its whole track in view
+  and centres it. Direction arrows, start/current-position indicators and flag
+  evidence remain aligned at every zoom level.
+- Tracks with pending review flags are drawn in red; reviewed tracks stay in the
+  list with muted styling and are excluded from the tab's pending count. Marking
+  a track reviewed does not hide old flags, but a new flag makes it pending
+  again. Each flag event is also drawn so geographic clustering can be inspected.
+- The playhead has time and flag ticks for easier seeking, the map includes
+  small offline city labels, and the Filters menu can narrow vessels by name,
+  MMSI, flag, ship type, speed, staleness, and flagged status.
+- The header shows a visual database usage bar. DB settings are stored in the
+  database and survive restarts; flagged history defaults to one year, while
+  unflagged history uses the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 

@@ -61,6 +61,9 @@ type Anomaly struct {
 	Confidence      float64
 	Summary         string
 	Evidence        json.RawMessage
+	// ReviewedAt is zero while the finding is pending review. A newly stored
+	// anomaly starts pending, so a new event re-opens a reviewed track.
+	ReviewedAt time.Time
 }
 
 // BBox is [minLon, minLat, maxLon, maxLat].

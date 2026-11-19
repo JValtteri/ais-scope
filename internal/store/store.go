@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,10 +72,35 @@ CREATE TABLE IF NOT EXISTS anomaly (
     confidence       REAL NOT NULL,
     summary          TEXT NOT NULL,
     evidence         TEXT NOT NULL,
+    reviewed_at      INTEGER,
     UNIQUE (mmsi, code, detector_version, started_at, ended_at)
 );
 CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
+CREATE INDEX IF NOT EXISTS anomaly_mmsi_idx ON anomaly(mmsi);
+
+CREATE TABLE IF NOT EXISTS setting (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 `
+
+const (
+	// DefaultFlaggedRetention keeps tracks with review flags for a year. It is
+	// only reached through the admin settings; unflagged history is shorter.
+	DefaultFlaggedRetention = 365 * 24 * time.Hour
+
+	settingMaxDBBytes         = "max_db_bytes"
+	settingUnflaggedRetention = "unflagged_retention_seconds"
+	settingFlaggedRetention   = "flagged_retention_seconds"
+)
+
+// Settings are the runtime-adjustable storage policies exposed to the admin UI.
+type Settings struct {
+	MaxDBBytes         int64
+	UnflaggedRetention time.Duration
+	FlaggedRetention   time.Duration
+}
 
 // Store is a single-file, size-bounded store.
 type Store struct {
@@ -118,11 +144,7 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("PRAGMA journal_mode = WAL: %w", err)
 	}
-	walLimit := maxBytes / 8
-	if walLimit < 64<<10 {
-		walLimit = 64 << 10
-	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", walLimit)); err != nil {
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", journalLimit(maxBytes))); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("PRAGMA journal_size_limit: %w", err)
 	}
@@ -130,7 +152,82 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := s.seedSettings(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("seed settings: %w", err)
+	}
+	// Admin settings can lower the cap below the CLI default; use the persisted
+	// value after reopening so the WAL budget matches the enforced limit.
+	cfg, err := s.Settings(context.Background())
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", journalLimit(cfg.MaxDBBytes))); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("PRAGMA journal_size_limit: %w", err)
+	}
 	return s, nil
+}
+
+func journalLimit(maxBytes int64) int64 {
+	limit := maxBytes / 8
+	if limit < 64<<10 {
+		limit = 64 << 10
+	}
+	return limit
+}
+
+// migrate adds columns introduced after the first POC schema. CREATE TABLE
+// IF NOT EXISTS cannot update an existing file, so each addition is explicit.
+func (s *Store) migrate() error {
+	rows, err := s.db.Query("PRAGMA table_info(anomaly)")
+	if err != nil {
+		return err
+	}
+	hasReviewed := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "reviewed_at" {
+			hasReviewed = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasReviewed {
+		if _, err := s.db.Exec("ALTER TABLE anomaly ADD COLUMN reviewed_at INTEGER"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// seedSettings persists the CLI defaults once. Admin changes survive restarts
+// because INSERT OR IGNORE leaves an existing setting untouched.
+func (s *Store) seedSettings() error {
+	unflagged := s.retention
+	if unflagged <= 0 {
+		unflagged = 24 * time.Hour
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO setting (key, value, updated_at) VALUES
+		(?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+		settingMaxDBBytes, strconv.FormatInt(s.maxBytes, 10), time.Now().UnixMilli(),
+		settingUnflaggedRetention, strconv.FormatInt(int64(unflagged.Seconds()), 10), time.Now().UnixMilli(),
+		settingFlaggedRetention, strconv.FormatInt(int64(DefaultFlaggedRetention.Seconds()), 10), time.Now().UnixMilli())
+	return err
 }
 
 // Close checkpoints the WAL into the main file so a clean shutdown leaves a
@@ -155,14 +252,15 @@ type IngestState struct {
 }
 
 type Stats struct {
-	Positions  int
-	Vessels    int
-	Anomalies  int
-	DBBytes    int64
-	MaxDBBytes int64
-	RetentionH float64
-	FirstFix   time.Time
-	LastFix    time.Time
+	Positions         int
+	Vessels           int
+	Anomalies         int
+	DBBytes           int64
+	MaxDBBytes        int64
+	RetentionH        float64
+	FlaggedRetentionH float64
+	FirstFix          time.Time
+	LastFix           time.Time
 }
 
 type scanner interface {
@@ -424,7 +522,7 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		limit = 500
 	}
 	query := `SELECT id, mmsi, code, detector_version, started_at, ended_at,
-	                 severity, confidence, summary, evidence
+	                 severity, confidence, summary, evidence, reviewed_at
 	          FROM anomaly WHERE 1 = 1`
 	args := []any{}
 	if !from.IsZero() {
@@ -447,13 +545,17 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		var a core.Anomaly
 		var started, ended int64
 		var evidence string
+		var reviewed sql.NullInt64
 		if err := rows.Scan(&a.ID, &a.MMSI, &a.Code, &a.DetectorVersion, &started,
-			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence); err != nil {
+			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &reviewed); err != nil {
 			return nil, err
 		}
 		a.StartedAt = time.UnixMilli(started).UTC()
 		a.EndedAt = time.UnixMilli(ended).UTC()
 		a.Evidence = json.RawMessage(evidence)
+		if reviewed.Valid {
+			a.ReviewedAt = time.UnixMilli(reviewed.Int64).UTC()
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -491,46 +593,215 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 	return state, nil
 }
 
-// Prune enforces retention and the byte cap. It returns the number of removed
-// position rows.
+// Settings returns the persisted admin settings, falling back to the values
+// supplied when the store was opened for keys that have never been written.
+func (s *Store) Settings(ctx context.Context) (Settings, error) {
+	cfg := Settings{
+		MaxDBBytes:         s.maxBytes,
+		UnflaggedRetention: s.retention,
+		FlaggedRetention:   DefaultFlaggedRetention,
+	}
+	if cfg.UnflaggedRetention <= 0 {
+		cfg.UnflaggedRetention = 24 * time.Hour
+	}
+	for _, key := range []string{settingMaxDBBytes, settingUnflaggedRetention, settingFlaggedRetention} {
+		raw, ok, err := s.settingValue(ctx, key)
+		if err != nil {
+			return cfg, err
+		}
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid setting %s: %w", key, err)
+		}
+		switch key {
+		case settingMaxDBBytes:
+			cfg.MaxDBBytes = n
+		case settingUnflaggedRetention:
+			cfg.UnflaggedRetention = time.Duration(n) * time.Second
+		case settingFlaggedRetention:
+			cfg.FlaggedRetention = time.Duration(n) * time.Second
+		}
+	}
+	return cfg, nil
+}
+
+func (s *Store) settingValue(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM setting WHERE key = ?", key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	return value, err == nil, err
+}
+
+// UpdateSettings validates and persists admin changes. The byte ceiling is
+// capped at the same 1 GiB absolute maximum as the CLI flag.
+func (s *Store) UpdateSettings(ctx context.Context, cfg Settings) (Settings, error) {
+	if cfg.MaxDBBytes < 1<<20 || cfg.MaxDBBytes > 1000<<20 {
+		return Settings{}, fmt.Errorf("max_db_bytes must be between 1 and 1000 MiB")
+	}
+	if cfg.UnflaggedRetention <= 0 || cfg.FlaggedRetention <= 0 {
+		return Settings{}, fmt.Errorf("retention values must be positive")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Settings{}, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
+	if err != nil {
+		return Settings{}, err
+	}
+	defer stmt.Close()
+	now := time.Now().UnixMilli()
+	rows := []struct {
+		key   string
+		value string
+	}{
+		{settingMaxDBBytes, strconv.FormatInt(cfg.MaxDBBytes, 10)},
+		{settingUnflaggedRetention, strconv.FormatInt(int64(cfg.UnflaggedRetention.Seconds()), 10)},
+		{settingFlaggedRetention, strconv.FormatInt(int64(cfg.FlaggedRetention.Seconds()), 10)},
+	}
+	for _, row := range rows {
+		if _, err := stmt.ExecContext(ctx, row.key, row.value, now); err != nil {
+			return Settings{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Settings{}, err
+	}
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d", journalLimit(cfg.MaxDBBytes))); err != nil {
+		return Settings{}, err
+	}
+	return cfg, nil
+}
+
+// SetAnomaliesReviewed marks every finding for an MMSI reviewed or pending.
+// Newly stored anomalies have a NULL reviewed_at, so a fresh event reopens the
+// track without any extra bookkeeping.
+func (s *Store) SetAnomaliesReviewed(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
+	var reviewedAt any
+	if reviewed {
+		reviewedAt = time.Now().UTC().UnixMilli()
+	}
+	res, err := s.db.ExecContext(ctx, "UPDATE anomaly SET reviewed_at = ? WHERE mmsi = ?", reviewedAt, mmsi)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ClearResult reports how much data an admin cleared.
+type ClearResult struct {
+	Positions int64
+	Vessels   int64
+	Anomalies int64
+}
+
+// Clear removes all operational data but keeps the admin settings.
+func (s *Store) Clear(ctx context.Context) (ClearResult, error) {
+	var result ClearResult
+	counts := []struct {
+		query string
+		dest  *int64
+	}{
+		{"SELECT COUNT(*) FROM position", &result.Positions},
+		{"SELECT COUNT(*) FROM vessel", &result.Vessels},
+		{"SELECT COUNT(*) FROM anomaly", &result.Anomalies},
+	}
+	for _, c := range counts {
+		if err := s.db.QueryRowContext(ctx, c.query).Scan(c.dest); err != nil {
+			return result, err
+		}
+	}
+	for _, table := range []string{"position", "anomaly", "vessel", "ingest_state"} {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			return result, err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		return result, err
+	}
+	if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// Prune enforces retention and the byte cap. Tracks with a review flag keep
+// their full history until they pass the (admin-adjustable, one-year default)
+// flagged retention. Unflagged tracks use the shorter retention.
 func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
-	cutoff := now.UTC().Add(-s.retention).UnixMilli()
-	res, err := s.db.ExecContext(ctx, "DELETE FROM position WHERE event_ts < ?", cutoff)
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	now = now.UTC()
+	unflaggedCutoff := now.Add(-cfg.UnflaggedRetention).UnixMilli()
+	flaggedCutoff := now.Add(-cfg.FlaggedRetention).UnixMilli()
+
+	// Once a finding is older than the flagged retention it no longer protects
+	// the vessel's history.
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff); err != nil {
+		return 0, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM position
+WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
+   OR (mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)`,
+		flaggedCutoff, unflaggedCutoff)
 	if err != nil {
 		return 0, err
 	}
 	removed, _ := res.RowsAffected()
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", cutoff); err != nil {
-		return int(removed), err
-	}
 
-	target := int64(float64(s.maxBytes) * 0.8)
+	target := int64(float64(cfg.MaxDBBytes) * 0.8)
 	for {
 		size, err := s.fileSize()
-		if err != nil || size <= s.maxBytes {
+		if err != nil || size <= cfg.MaxDBBytes {
 			return int(removed), err
 		}
-		// Delete the oldest 10% first; fewer, larger transactions are faster
-		// than deleting row by row.
+		// Prefer unflagged history when the hard cap forces an early deletion.
 		res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
-  SELECT mmsi, event_ts FROM position ORDER BY event_ts LIMIT
-  MAX(1, (SELECT COUNT(*) FROM position) / 10)
+  SELECT mmsi, event_ts FROM position
+  WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)
+  ORDER BY event_ts LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
 		if err != nil {
 			return int(removed), err
 		}
 		n, _ := res.RowsAffected()
+		if n == 0 {
+			// Only flagged history is left. The cap still wins, but drop the
+			// oldest findings first so the track loses its protected status in
+			// a predictable order.
+			res, err = s.db.ExecContext(ctx, `
+DELETE FROM position WHERE (mmsi, event_ts) IN (
+  SELECT mmsi, event_ts FROM position ORDER BY event_ts
+  LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
+)`)
+			if err != nil {
+				return int(removed), err
+			}
+			n, _ = res.RowsAffected()
+		}
 		removed += n
 		if n == 0 {
 			if err := s.truncateToTarget(ctx, target); err != nil {
 				return int(removed), err
 			}
 			size, err := s.fileSize()
-			if err != nil || size <= s.maxBytes {
+			if err != nil || size <= cfg.MaxDBBytes {
 				return int(removed), err
 			}
-			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
+			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, cfg.MaxDBBytes)
 		}
 		if err := s.incrementalVacuum(ctx); err != nil {
 			return int(removed), err
@@ -546,8 +817,12 @@ func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
 	if err == nil && size <= target {
 		return nil
 	}
-	// Old anomalies are cheap to recompute; drop them before the fixes.
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly"); err != nil {
+	// Last resort: drop the oldest findings, not every review decision.
+	if _, err := s.db.ExecContext(ctx, `
+DELETE FROM anomaly WHERE id IN (
+  SELECT id FROM anomaly ORDER BY started_at
+  LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)
+)`); err != nil {
 		return err
 	}
 	return s.incrementalVacuum(ctx)
@@ -568,7 +843,15 @@ func (s *Store) incrementalVacuum(ctx context.Context) error {
 
 // Stats reports bounded counters for /health.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
-	stats := Stats{MaxDBBytes: s.maxBytes, RetentionH: s.retention.Hours()}
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		return Stats{}, err
+	}
+	stats := Stats{
+		MaxDBBytes:        cfg.MaxDBBytes,
+		RetentionH:        cfg.UnflaggedRetention.Hours(),
+		FlaggedRetentionH: cfg.FlaggedRetention.Hours(),
+	}
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
 		return stats, err
 	}

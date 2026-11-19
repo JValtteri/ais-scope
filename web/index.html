@@ -12,22 +12,47 @@
       <h1>AIS Scope <span class="pill">POC</span></h1>
       <p class="subtitle">Baltic AIS tracking and explainable anomaly triage — single source: Digitraffic</p>
     </div>
-    <div id="health" class="health">Loading health…</div>
+    <div class="health-wrap">
+      <button id="admin-toggle" type="button" aria-haspopup="dialog">DB settings</button>
+      <div id="health" class="health">Loading health…</div>
+    </div>
   </header>
 
   <main>
     <section class="workspace">
       <div class="map-wrap">
         <div class="map-toolbar">
+          <button id="filter-toggle" type="button" aria-expanded="false" aria-controls="filter-menu">Filters</button>
           <label for="time-slider">Playhead</label>
-          <input id="time-slider" type="range" min="0" max="1000" value="1000" step="1" aria-label="Replay position in stored time range">
+          <div class="slider-wrap">
+            <input id="time-slider" type="range" min="0" max="1000" value="1000" step="1" aria-label="Replay position in stored time range">
+            <div id="time-ticks" class="time-ticks" aria-hidden="true"></div>
+          </div>
           <button id="play" type="button" aria-label="Play replay">Play</button>
           <button id="live" type="button" aria-label="Jump to latest stored data">Latest</button>
           <span id="time-label" class="time-label">—</span>
         </div>
 
+        <div id="filter-menu" class="menu filter-menu" hidden>
+          <div class="menu-title">Filter vessels</div>
+          <label>Name / MMSI <input id="filter-query" type="search" placeholder="Search"></label>
+          <div class="filter-grid">
+            <label>Flag <select id="filter-flag"><option value="">All flags</option></select></label>
+            <label>Ship type <select id="filter-type"><option value="">All types</option></select></label>
+          </div>
+          <div class="filter-grid">
+            <label>Min speed (kn) <input id="filter-speed" type="number" min="0" step="0.5" placeholder="0"></label>
+            <label class="check"><input id="filter-stale" type="checkbox"> Stale only</label>
+          </div>
+          <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>
+          <div class="menu-actions">
+            <button id="filter-reset" type="button">Reset filters</button>
+            <button id="filter-close" type="button">Done</button>
+          </div>
+        </div>
+
         <div class="map-stage">
-          <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="none" tabindex="0"
+          <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid meet" tabindex="0"
                role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll to zoom.">
             <defs>
               <marker id="track-arrow" viewBox="0 0 10 10" refX="7" refY="5"
@@ -37,6 +62,7 @@
             </defs>
             <g id="grid"></g>
             <g id="land"></g>
+            <g id="cities"></g>
             <g id="flagged"></g>
             <g id="tracks"></g>
             <g id="track-hits"></g>
@@ -53,6 +79,7 @@
             <div><span class="key key-vessel"></span> vessel</div>
             <div><span class="key key-stale"></span> stale position</div>
             <div><span class="key key-flag-track"></span> flagged track</div>
+            <div><span class="key key-reviewed"></span> reviewed track</div>
             <div><span class="key key-flag-event"></span> review flag</div>
             <div><span class="key key-selected"></span> selected track</div>
           </div>
@@ -100,6 +127,26 @@
       </aside>
     </section>
   </main>
+
+  <div id="admin-menu" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-title">
+      <h2 id="admin-title">Database settings</h2>
+      <p class="muted">Changes are stored in this database and survive restarts.</p>
+      <div class="filter-grid">
+        <label>Size limit (MiB) <input id="admin-max-mb" type="number" min="1" max="1000" step="1"></label>
+        <label>Keep unflagged history (hours) <input id="admin-unflagged-hours" type="number" min="1" step="1"></label>
+      </div>
+      <label>Keep flagged history (hours) <input id="admin-flagged-hours" type="number" min="1" step="1"></label>
+      <p class="muted">Flagged tracks default to one year and keep all positions until that limit is reached.</p>
+      <div id="admin-status" class="admin-status" role="status" aria-live="polite"></div>
+      <div class="menu-actions">
+        <button id="admin-save" type="button">Save settings</button>
+        <button id="admin-prune" type="button">Prune now</button>
+        <button id="admin-clear" type="button" class="danger">Clear database</button>
+        <button id="admin-close" type="button">Close</button>
+      </div>
+    </div>
+  </div>
 
   <footer>
     <span>AIS Scope POC · offline basemap · data capped locally at 50 MiB by default · map view saved in this browser</span>

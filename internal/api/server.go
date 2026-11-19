@@ -3,7 +3,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -40,6 +42,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.track)
 	mux.HandleFunc("GET /api/v1/anomalies", s.anomalies)
 	mux.HandleFunc("GET /api/v1/map/flags", s.flags)
+	mux.HandleFunc("POST /api/v1/flags/{mmsi}/review", s.markReviewed)
+	mux.HandleFunc("GET /api/v1/admin/settings", s.getAdminSettings)
+	mux.HandleFunc("PUT /api/v1/admin/settings", s.putAdminSettings)
+	mux.HandleFunc("POST /api/v1/admin/db/prune", s.adminPrune)
+	mux.HandleFunc("POST /api/v1/admin/db/clear", s.adminClear)
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -69,14 +76,15 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			"rows_total":      ingest.RowsTotal,
 		},
 		"store": map[string]any{
-			"positions":       stats.Positions,
-			"vessels":         stats.Vessels,
-			"anomalies":       stats.Anomalies,
-			"db_bytes":        stats.DBBytes,
-			"max_db_bytes":    stats.MaxDBBytes,
-			"retention_hours": stats.RetentionH,
-			"first_fix":       nullTime(stats.FirstFix),
-			"last_fix":        nullTime(stats.LastFix),
+			"positions":               stats.Positions,
+			"vessels":                 stats.Vessels,
+			"anomalies":               stats.Anomalies,
+			"db_bytes":                stats.DBBytes,
+			"max_db_bytes":            stats.MaxDBBytes,
+			"retention_hours":         stats.RetentionH,
+			"flagged_retention_hours": stats.FlaggedRetentionH,
+			"first_fix":               nullTime(stats.FirstFix),
+			"last_fix":                nullTime(stats.LastFix),
 		},
 		"caveat": "Coverage is limited to the Digitraffic Finnish AIS network. A missing report is not proof that a vessel switched off AIS.",
 	})
@@ -206,18 +214,7 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, a := range rows {
-		items = append(items, map[string]any{
-			"mmsi":             a.MMSI,
-			"code":             a.Code,
-			"detector_version": a.DetectorVersion,
-			"started_at":       a.StartedAt,
-			"ended_at":         a.EndedAt,
-			"severity":         a.Severity,
-			"confidence":       a.Confidence,
-			"summary":          a.Summary,
-			"evidence":         json.RawMessage(a.Evidence),
-			"caveat":           "Flagged for review from AIS positions only. Not a determination of wrongdoing or contact.",
-		})
+		items = append(items, anomalyJSON(a))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count": len(items), "items": items, "attribution": Attribution,
@@ -266,6 +263,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 	}
 
 	items := make([]map[string]any, 0, len(order))
+	pendingTotal := 0
 	for _, mmsi := range order {
 		vessel, _, err := s.store.Vessel(ctx, mmsi)
 		if err != nil {
@@ -283,13 +281,12 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		}
 		flags := make([]map[string]any, 0, len(byMMSI[mmsi]))
 		maxSeverity := 0.0
+		pendingCount := 0
 		for _, a := range byMMSI[mmsi] {
-			flags = append(flags, map[string]any{
-				"code": a.Code, "detector_version": a.DetectorVersion,
-				"started_at": a.StartedAt, "ended_at": a.EndedAt,
-				"severity": a.Severity, "confidence": a.Confidence,
-				"summary": a.Summary, "evidence": json.RawMessage(a.Evidence),
-			})
+			flags = append(flags, anomalyJSON(a))
+			if a.ReviewedAt.IsZero() {
+				pendingCount++
+			}
 			if a.Severity > maxSeverity {
 				maxSeverity = a.Severity
 			}
@@ -299,17 +296,152 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		if vessel != nil {
 			name = vessel.Name
 		}
+		pendingTotal += pendingCount
 		items = append(items, map[string]any{
 			"mmsi": mmsi, "name": name, "flag": country.ISO2,
 			"flag_emoji": country.Emoji(), "country_name": country.Name,
 			"ship_type":    vesselShipType(vessel),
 			"max_severity": maxSeverity, "anomalies": flags, "points": points,
+			"reviewed": pendingCount == 0, "pending_count": pendingCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(items), "items": items, "attribution": Attribution,
+		"count": len(items), "pending_count": pendingTotal,
+		"items": items, "attribution": Attribution,
 		"caveat": "Review flags are evidence for human review, not a determination of wrongdoing or contact.",
 	})
+}
+
+// markReviewed flips every finding for a vessel to the given review state.
+// Omitting the body marks it reviewed; a new anomaly will start pending again.
+func (s *Server) markReviewed(w http.ResponseWriter, r *http.Request) {
+	mmsi, err := strconv.ParseInt(r.PathValue("mmsi"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid mmsi"))
+		return
+	}
+	var body struct {
+		Reviewed *bool `json:"reviewed"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	reviewed := true
+	if body.Reviewed != nil {
+		reviewed = *body.Reviewed
+	}
+	updated, err := s.store.SetAnomaliesReviewed(r.Context(), mmsi, reviewed)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mmsi": mmsi, "reviewed": reviewed, "updated": updated,
+	})
+}
+
+func (s *Server) getAdminSettings(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.Settings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	stats, err := s.store.Stats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	payload := adminSettingsJSON(cfg)
+	payload["db_bytes"] = stats.DBBytes
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) putAdminSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MaxDBMB                 float64 `json:"max_db_mb"`
+		UnflaggedRetentionHours float64 `json:"unflagged_retention_hours"`
+		FlaggedRetentionHours   float64 `json:"flagged_retention_hours"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.MaxDBMB <= 0 || body.MaxDBMB > 1000 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("max_db_mb must be between 1 and 1000"))
+		return
+	}
+	if body.UnflaggedRetentionHours <= 0 || body.FlaggedRetentionHours <= 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("retention hours must be positive"))
+		return
+	}
+	cfg := store.Settings{
+		MaxDBBytes:         int64(body.MaxDBMB * float64(1<<20)),
+		UnflaggedRetention: time.Duration(body.UnflaggedRetentionHours * float64(time.Hour)),
+		FlaggedRetention:   time.Duration(body.FlaggedRetentionHours * float64(time.Hour)),
+	}
+	saved, err := s.store.UpdateSettings(r.Context(), cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, adminSettingsJSON(saved))
+}
+
+func (s *Server) adminPrune(w http.ResponseWriter, r *http.Request) {
+	removed, err := s.store.Prune(r.Context(), s.now())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed_positions": removed})
+}
+
+func (s *Server) adminClear(w http.ResponseWriter, r *http.Request) {
+	result, err := s.store.Clear(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"positions": result.Positions, "vessels": result.Vessels, "anomalies": result.Anomalies,
+	})
+}
+
+func adminSettingsJSON(cfg store.Settings) map[string]any {
+	return map[string]any{
+		"max_db_bytes":              cfg.MaxDBBytes,
+		"max_db_mb":                 float64(cfg.MaxDBBytes) / float64(1<<20),
+		"unflagged_retention_hours": cfg.UnflaggedRetention.Hours(),
+		"flagged_retention_hours":   cfg.FlaggedRetention.Hours(),
+	}
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
+}
+
+func anomalyJSON(a core.Anomaly) map[string]any {
+	reviewed := !a.ReviewedAt.IsZero()
+	return map[string]any{
+		"mmsi":             a.MMSI,
+		"code":             a.Code,
+		"detector_version": a.DetectorVersion,
+		"started_at":       a.StartedAt,
+		"ended_at":         a.EndedAt,
+		"severity":         a.Severity,
+		"confidence":       a.Confidence,
+		"summary":          a.Summary,
+		"evidence":         json.RawMessage(a.Evidence),
+		"reviewed":         reviewed,
+		"reviewed_at":      nullTime(a.ReviewedAt),
+		"caveat":           "Flagged for review from AIS positions only. Not a determination of wrongdoing or contact.",
+	}
 }
 
 func vesselShipType(v *core.Vessel) map[string]any {

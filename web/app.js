@@ -2,6 +2,14 @@
   "use strict";
 
   const BBOX = { minLon: 8.5, minLat: 52.5, maxLon: 31.0, maxLat: 66.5 };
+  // Small offline place-name set for orientation; no external map dependency.
+  const CITIES = [
+    ["Stockholm", 59.33, 18.07], ["Gothenburg", 57.71, 11.97], ["Helsinki", 60.17, 24.94],
+    ["Turku", 60.45, 22.27], ["Tallinn", 59.44, 24.75], ["Riga", 56.95, 24.11],
+    ["Vilnius", 54.69, 25.28], ["Gdańsk", 54.35, 18.65], ["Szczecin", 53.43, 14.55],
+    ["Copenhagen", 55.68, 12.57], ["Klaipėda", 55.71, 21.14], ["Kaliningrad", 54.71, 20.51],
+    ["Oulu", 65.01, 25.47], ["Luleå", 65.58, 22.15], ["Visby", 57.64, 18.30],
+  ];
   const W = 800;
   const H = 600;
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -11,6 +19,7 @@
     health: document.getElementById("health"),
     map: document.getElementById("map"),
     land: document.getElementById("land"),
+    cities: document.getElementById("cities"),
     grid: document.getElementById("grid"),
     flagged: document.getElementById("flagged"),
     tracks: document.getElementById("tracks"),
@@ -18,6 +27,7 @@
     vessels: document.getElementById("vessels"),
     slider: document.getElementById("time-slider"),
     timeLabel: document.getElementById("time-label"),
+    timeTicks: document.getElementById("time-ticks"),
     play: document.getElementById("play"),
     latest: document.getElementById("live"),
     zoomIn: document.getElementById("zoom-in"),
@@ -34,6 +44,26 @@
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
     anomalyList: document.getElementById("anomaly-list"),
+    filterToggle: document.getElementById("filter-toggle"),
+    filterMenu: document.getElementById("filter-menu"),
+    filterQuery: document.getElementById("filter-query"),
+    filterFlag: document.getElementById("filter-flag"),
+    filterType: document.getElementById("filter-type"),
+    filterSpeed: document.getElementById("filter-speed"),
+    filterStale: document.getElementById("filter-stale"),
+    filterFlagged: document.getElementById("filter-flagged"),
+    filterReset: document.getElementById("filter-reset"),
+    filterClose: document.getElementById("filter-close"),
+    adminToggle: document.getElementById("admin-toggle"),
+    adminMenu: document.getElementById("admin-menu"),
+    adminMaxMB: document.getElementById("admin-max-mb"),
+    adminUnflaggedHours: document.getElementById("admin-unflagged-hours"),
+    adminFlaggedHours: document.getElementById("admin-flagged-hours"),
+    adminStatus: document.getElementById("admin-status"),
+    adminSave: document.getElementById("admin-save"),
+    adminPrune: document.getElementById("admin-prune"),
+    adminClear: document.getElementById("admin-clear"),
+    adminClose: document.getElementById("admin-close"),
   };
 
   const state = {
@@ -46,6 +76,7 @@
     flagged: [],
     highlighted: null,
     activeTab: "vessels",
+    filters: { query: "", flag: "", type: "", minSog: null, staleOnly: false, flaggedOnly: false },
     timer: null,
     debounce: null,
     viewDebounce: null,
@@ -119,24 +150,35 @@
     overlayTimer = setTimeout(() => {
       const s = markerScale();
       drawGrid(s);
+      renderCities(s);
       renderVessels();
       renderFlagged();
       renderTrack();
     }, 40);
   }
 
+  // Convert a screen point into viewBox coordinates. getScreenCTM accounts for
+  // preserveAspectRatio letterboxing, which a plain bounding-box ratio does not.
+  function clientToView(clientX, clientY) {
+    const point = el.map.createSVGPoint();
+    point.x = clientX;
+    point.y = clientY;
+    return point.matrixTransform(el.map.getScreenCTM().inverse());
+  }
+
   function zoomAt(factor, clientX, clientY) {
-    const rect = el.map.getBoundingClientRect();
-    const px = clientX === undefined ? 0.5 : Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const py = clientY === undefined ? 0.5 : Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
     const v = state.view;
-    const anchorX = v.x + px * v.w;
-    const anchorY = v.y + py * v.h;
+    const anchor = clientX === undefined
+      ? { x: v.x + v.w / 2, y: v.y + v.h / 2 }
+      : clientToView(clientX, clientY);
     const newW = Math.max(20, Math.min(W * 2, v.w * factor));
-    v.x = anchorX - px * newW;
-    v.y = anchorY - py * (newW * H / W);
+    const newH = newW * H / W;
+    const fx = (anchor.x - v.x) / v.w;
+    const fy = (anchor.y - v.y) / v.h;
+    v.x = anchor.x - fx * newW;
+    v.y = anchor.y - fy * newH;
     v.w = newW;
-    v.h = newW * H / W;
+    v.h = newH;
     applyView();
     refreshOverlays();
   }
@@ -154,6 +196,37 @@
     state.view.h = H * scale;
     state.view.x = p.x - state.view.w / 2;
     state.view.y = p.y - state.view.h / 2;
+    applyView();
+    saveState();
+    refreshOverlays();
+  }
+
+  // Fit the whole selected track in view, with padding. Reused by clicks on an
+  // already-selected track on the map or in either list.
+  function fitTrack() {
+    if (!state.track.length) return;
+    const points = state.track.map((p) => project(Number(p[0]), Number(p[1])));
+    const xs = points.map((p) => p.x);
+    const ys = points.map((p) => p.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (spanX < 1 && spanY < 1) {
+      focusOn(Number(state.track[0][1]), Number(state.track[0][0]), 0.25);
+      return;
+    }
+    const padX = Math.max(spanX * 0.15, W * 0.015);
+    const padY = Math.max(spanY * 0.15, H * 0.015);
+    const widthX = spanX + 2 * padX;
+    const widthY = (spanY + 2 * padY) * W / H;
+    const w = Math.max(W * 0.08, Math.min(W, Math.max(widthX, widthY)));
+    const h = w * H / W;
+    state.view = {
+      x: (minX + maxX) / 2 - w / 2,
+      y: (minY + maxY) / 2 - h / 2,
+      w, h,
+    };
     applyView();
     saveState();
     refreshOverlays();
@@ -188,9 +261,15 @@
     return value === null || value === undefined ? "—" : Number(value).toFixed(digits);
   }
 
-  async function api(path) {
-    const resp = await fetch(path, { headers: { Accept: "application/json" } });
-    if (!resp.ok) throw new Error(`${path}: ${resp.status}`);
+  async function api(path, options = {}) {
+    const headers = { Accept: "application/json", ...(options.headers || {}) };
+    if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+    const resp = await fetch(path, { ...options, headers });
+    if (!resp.ok) {
+      let detail = "";
+      try { detail = (await resp.json()).error || ""; } catch (err) { /* non-JSON error */ }
+      throw new Error(`${path}: ${resp.status}${detail ? ` — ${detail}` : ""}`);
+    }
     return resp.json();
   }
 
@@ -237,20 +316,39 @@
     }
   }
 
+  function renderCities(s = markerScale()) {
+    el.cities.replaceChildren();
+    for (const [name, lat, lon] of CITIES) {
+      const p = project(lon, lat);
+      const group = svg("g", {
+        class: "city",
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)}) scale(${s.toFixed(4)})`,
+      });
+      group.append(svg("circle", { cx: 0, cy: 0, r: 1.6, class: "city-dot" }));
+      group.append(svg("text", { x: 4, y: -3, class: "city-label" }, name));
+      el.cities.append(group);
+    }
+  }
+
   // --- data loading ---------------------------------------------------------
   async function loadHealth() {
     const health = await api("/api/v1/health");
     const s = health.store;
-    const mb = (s.db_bytes / (1024 * 1024)).toFixed(1);
-    const cap = (s.max_db_bytes / (1024 * 1024)).toFixed(0);
+    const mb = s.db_bytes / (1024 * 1024);
+    const cap = s.max_db_bytes / (1024 * 1024);
+    const pct = cap > 0 ? Math.min(100, (mb / cap) * 100) : 0;
+    const barClass = pct >= 90 ? "full" : pct >= 70 ? "warn" : "";
     el.health.innerHTML =
       `<strong>${h(health.source)}</strong> · ${h(s.positions)} positions · ` +
       `${h(s.vessels)} vessels · ${h(s.anomalies)} flags<br>` +
-      `DB ${h(mb)}/${h(cap)} MiB · last ingest ${h(fmtTime(health.ingest.last_success_at))}` +
-      (health.ingest.last_error ? `<br><span class="code">source error: ${h(health.ingest.last_error)}</span>` : "");
+      `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · last ingest ${h(fmtTime(health.ingest.last_success_at))}` +
+      (health.ingest.last_error ? `<br><span class="code">source error: ${h(health.ingest.last_error)}</span>` : "") +
+      `<div class="db-meter" title="Database ${pct.toFixed(0)}% of limit">` +
+      `<div class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></div></div>`;
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
+    renderTimeTicks();
   }
 
   function selectedTime() {
@@ -262,6 +360,43 @@
 
   function updateTimeLabel() {
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
+  }
+
+  function fmtClock(value) {
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return "—";
+    return d.toISOString().slice(11, 16);
+  }
+
+  function renderTimeTicks() {
+    el.timeTicks.replaceChildren();
+    const { first, last } = state.range;
+    if (!first || !last || last <= first) return;
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const tick = document.createElement("span");
+      tick.className = "time-tick";
+      tick.style.left = `${frac * 100}%`;
+      tick.textContent = fmtClock(first + (last - first) * frac);
+      el.timeTicks.append(tick);
+    }
+    // Red ticks mark the start of each stored review flag, making the useful
+    // parts of the timeline easy to seek to.
+    const seen = new Set();
+    for (const item of state.flagged) {
+      for (const flag of item.anomalies || []) {
+        const ts = Date.parse(flag.started_at);
+        if (!Number.isFinite(ts) || ts < first || ts > last) continue;
+        const pct = Math.round(((ts - first) / (last - first)) * 100);
+        if (seen.has(pct)) continue;
+        seen.add(pct);
+        const tick = document.createElement("span");
+        tick.className = "time-event";
+        tick.style.left = `${pct}%`;
+        tick.title = `${fmtTime(ts)} · MMSI ${item.mmsi}`;
+        el.timeTicks.append(tick);
+      }
+    }
   }
 
   async function loadVessels() {
@@ -278,6 +413,7 @@
     });
     const data = await api(`/api/v1/vessels?${query}`);
     state.vessels = data.items || [];
+    refreshFilterOptions();
     renderVessels();
   }
 
@@ -286,18 +422,89 @@
     state.flagged = data.items || [];
     renderFlagged();
     renderFlaggedList();
+    renderTimeTicks();
+    refreshFilterOptions();
   }
 
   // --- rendering ------------------------------------------------------------
+  function flaggedMMSIs() {
+    return new Set(state.flagged.map((item) => item.mmsi));
+  }
+
+  function filteredVessels() {
+    const f = state.filters;
+    const query = f.query.trim().toLowerCase();
+    const flagged = flaggedMMSIs();
+    return state.vessels.filter((v) => {
+      if (query && !`${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query)) return false;
+      if (f.flag && v.flag !== f.flag) return false;
+      if (f.type && (v.ship_type_group || "unknown") !== f.type) return false;
+      if (f.minSog !== null && !(v.sog_kn >= f.minSog)) return false;
+      if (f.staleOnly && !(v.stale_s > 600)) return false;
+      if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
+      return true;
+    });
+  }
+
+  // The flag list shares the text/flag/type filters. Speed and staleness do not
+  // apply because a historic flag is deliberately kept with its old fix.
+  function filteredFlagged() {
+    const f = state.filters;
+    const query = f.query.trim().toLowerCase();
+    return state.flagged.filter((item) => {
+      if (query && !`${item.name || ""} ${item.mmsi}`.toLowerCase().includes(query)) return false;
+      if (f.flag && item.flag !== f.flag) return false;
+      if (f.type && (item.ship_type?.group || "unknown") !== f.type) return false;
+      return true;
+    });
+  }
+
+  function fillFilterOptions(select, options, current) {
+    select.replaceChildren();
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = select === el.filterFlag ? "All flags" : "All types";
+    select.append(all);
+    for (const [value, label] of options) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      select.append(option);
+    }
+    select.value = options.some(([value]) => value === current) ? current : "";
+  }
+
+  function refreshFilterOptions() {
+    const flags = new Set();
+    const types = new Map();
+    for (const v of state.vessels) {
+      if (v.flag) flags.add(v.flag);
+      const group = v.ship_type_group || "unknown";
+      if (!types.has(group)) types.set(group, v.ship_type_label || group);
+    }
+    for (const item of state.flagged) {
+      if (item.flag) flags.add(item.flag);
+      if (item.ship_type && !types.has(item.ship_type.group || "unknown")) {
+        types.set(item.ship_type.group || "unknown", item.ship_type.label || "Unknown");
+      }
+    }
+    fillFilterOptions(el.filterFlag, [...flags].sort().map((v) => [v, v]), state.filters.flag);
+    fillFilterOptions(el.filterType, [...types].sort(), state.filters.type);
+    if (el.filterFlag.value !== state.filters.flag) state.filters.flag = el.filterFlag.value;
+    if (el.filterType.value !== state.filters.type) state.filters.type = el.filterType.value;
+  }
+
   function renderVessels() {
     el.vessels.replaceChildren();
     const s = markerScale();
-    el.vesselCount.textContent = String(state.vessels.length);
-    el.vesselList.innerHTML = state.vessels.length
+    const vessels = filteredVessels();
+    el.vesselCount.textContent = String(vessels.length);
+    el.vesselCount.title = `${vessels.length} of ${state.vessels.length} vessels shown`;
+    el.vesselList.innerHTML = vessels.length
       ? ""
-      : `<li>No stored positions in this window. Run <code>go run ./cmd/ais-scope ingest</code>.</li>`;
+      : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
 
-    for (const v of state.vessels) {
+    for (const v of vessels) {
       const { x, y } = project(v.lon, v.lat);
       const stale = v.stale_s > 600;
       const group = v.ship_type_group || "unknown";
@@ -309,7 +516,8 @@
       marker.append(svg("title", {}, `${v.flag_emoji || "🏳"} ${v.name || "Unknown"} (${v.mmsi}) · ${v.ship_type_label} · ${fmtNum(v.sog_kn)} kn`));
       marker.addEventListener("click", () => {
         if (ignoreClick) return;
-        selectVessel(v.mmsi);
+        if (v.mmsi === state.selected && state.track.length) fitTrack();
+        else selectVessel(v.mmsi);
       });
       el.vessels.append(marker);
 
@@ -322,11 +530,15 @@
         `<strong>${h(v.name || "(unnamed)")}</strong> ` +
         `<span class="mmsi">${h(v.mmsi)} · ${h(v.country_name || v.flag)}</span><br>` +
         `<span class="type">${h(v.ship_type_label)}</span>`;
-      li.addEventListener("click", () => selectVessel(v.mmsi));
+      const choose = () => {
+        if (v.mmsi === state.selected && state.track.length) fitTrack();
+        else selectVessel(v.mmsi);
+      };
+      li.addEventListener("click", choose);
       li.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          selectVessel(v.mmsi);
+          choose();
         }
       });
       el.vesselList.append(li);
@@ -345,17 +557,22 @@
   function renderFlagged() {
     el.flagged.replaceChildren();
     const s = markerScale();
-    for (const item of state.flagged) {
+    for (const item of filteredFlagged()) {
       if (item.points && item.points.length > 1) {
         const points = item.points.map((p) => {
           const q = project(Number(p[0]), Number(p[1]));
           return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
         }).join(" ");
-        const line = svg("polyline", { points, class: "flagged-track" });
-        line.append(svg("title", {}, `${item.flag_emoji} ${item.name || item.mmsi} — ${item.anomalies.length} review flag(s)`));
+        const line = svg("polyline", {
+          points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
+        });
+        line.append(svg("title", {},
+          `${item.flag_emoji} ${item.name || item.mmsi} — ${item.anomalies.length} review flag(s)` +
+          (item.reviewed ? " · reviewed" : " · pending review")));
         line.addEventListener("click", () => {
           if (ignoreClick) return;
-          selectVessel(item.mmsi);
+          if (item.mmsi === state.selected && state.track.length) fitTrack();
+          else selectVessel(item.mmsi);
         });
         el.flagged.append(line);
       }
@@ -363,7 +580,7 @@
         const pts = anomalyPoints(anomaly);
         if (!pts) continue;
         const radius = (3 + 7 * Number(anomaly.severity || 0)) * s;
-        const group = svg("g", { class: "flag-event" });
+        const group = svg("g", { class: `flag-event${anomaly.reviewed ? " reviewed" : ""}` });
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
         }));
@@ -377,7 +594,7 @@
           await selectVessel(item.mmsi, false);
           state.highlighted = { ...anomaly, mmsi: item.mmsi };
           renderTrack();
-          focusOn(Number(anomaly.evidence.to_lat), Number(anomaly.evidence.to_lon));
+          fitTrack();
         });
         el.flagged.append(group);
       }
@@ -397,25 +614,52 @@
   }
 
   function renderFlaggedList() {
-    el.flaggedCount.textContent = String(state.flagged.length);
-    el.flaggedCount.parentElement.classList.toggle("empty", state.flagged.length === 0);
-    el.flaggedList.innerHTML = state.flagged.length
+    const pending = state.flagged.filter((item) => !item.reviewed).length;
+    el.flaggedCount.textContent = String(pending);
+    el.flaggedCount.parentElement.classList.toggle("empty", pending === 0);
+    const visible = filteredFlagged();
+    el.flaggedList.innerHTML = visible.length
       ? ""
-      : `<li>No flagged tracks in the stored window.</li>`;
+      : state.flagged.length
+        ? `<li>No flagged tracks match the current filters.</li>`
+        : `<li>No flagged tracks in the stored window.</li>`;
 
-    for (const item of state.flagged) {
+    const ordered = visible.sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
+    for (const item of ordered) {
       const flags = item.anomalies || [];
       const latest = flags[0];
       const li = document.createElement("li");
       li.tabIndex = 0;
-      li.className = item.mmsi === state.selected ? "selected" : "";
+      li.className = `${item.reviewed ? "reviewed" : "pending"}${item.mmsi === state.selected ? " selected" : ""}`;
       li.innerHTML =
-        `<span class="severity">sev ${h(item.max_severity ?? "—")}</span><br>` +
+        `<span class="severity">sev ${h(item.max_severity ?? "—")}</span> · ` +
+        (item.reviewed
+          ? `<span class="reviewed-label">✓ reviewed</span>`
+          : `<span class="severity">pending review</span>`) + `<br>` +
         `<span class="flag">${h(item.flag_emoji)}</span> ` +
         `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
         `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
         `<span class="flags">${flags.length} review flag(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
+      if (!item.reviewed) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "review-button";
+        button.textContent = "Mark reviewed";
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          markReviewed(item.mmsi).catch((err) => console.warn("review update failed", err));
+        });
+        li.append(button);
+      }
       const choose = () => {
+        if (item.mmsi === state.selected && state.track.length) {
+          if (latest) {
+            state.highlighted = { ...latest, mmsi: item.mmsi };
+            renderTrack();
+          }
+          fitTrack();
+          return;
+        }
         selectFlagged(item, latest).catch((err) => console.warn("flagged track selection failed", err));
       };
       li.addEventListener("click", choose);
@@ -429,19 +673,25 @@
     }
   }
 
-  async function selectFlagged(item, anomaly) {
-    await selectVessel(item.mmsi, false);
-    const flag = anomaly || (item.anomalies || [])[0];
-    if (!flag) return;
-    state.highlighted = { ...flag, mmsi: item.mmsi };
-    renderTrack();
-    const ev = flag.evidence || {};
-    if (Number.isFinite(Number(ev.to_lat)) && Number.isFinite(Number(ev.to_lon))) {
-      focusOn(Number(ev.to_lat), Number(ev.to_lon));
+  async function markReviewed(mmsi) {
+    await api(`/api/v1/flags/${mmsi}/review`, { method: "POST", body: "{}" });
+    await loadFlags();
+    if (state.selected === mmsi) {
+      await selectVessel(mmsi, false);
     }
   }
 
-  async function selectVessel(mmsi, keepFocus = true) {
+  async function selectFlagged(item, anomaly) {
+    await selectVessel(item.mmsi, false);
+    const flag = anomaly || (item.anomalies || [])[0];
+    if (flag) {
+      state.highlighted = { ...flag, mmsi: item.mmsi };
+      renderTrack();
+    }
+    fitTrack();
+  }
+
+  async function selectVessel(mmsi, focus = true) {
     state.selected = mmsi;
     state.highlighted = null;
     saveState();
@@ -455,19 +705,17 @@
       ]);
       const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi);
       renderDetail(detail.vessel, detail.fix, track, relevant);
-      if (keepFocus && detail.fix && !isWithinView(detail.fix.lat, detail.fix.lon)) {
-        focusOn(detail.fix.lat, detail.fix.lon, 0.5);
+      // A selected track is always centred and fitted, even if its last fix is
+      // already inside the current viewport. Clicking it again has the same
+      // effect (handled by the callers) after the track has been loaded here.
+      if (focus) {
+        if (state.track.length) fitTrack();
+        else if (detail.fix) focusOn(detail.fix.lat, detail.fix.lon, 0.5);
       }
     } catch (err) {
       el.detail.hidden = false;
       el.detailFields.innerHTML = `<dt>Error</dt><dd>${h(err.message)}</dd>`;
     }
-  }
-
-  function isWithinView(lat, lon) {
-    const p = project(lon, lat);
-    const v = state.view;
-    return p.x >= v.x && p.x <= v.x + v.w && p.y >= v.y && p.y <= v.y + v.h;
   }
 
   function renderDetail(vessel, fix, track, anomalies) {
@@ -499,8 +747,10 @@
       const ev = a.evidence || {};
       const li = document.createElement("li");
       li.tabIndex = 0;
+      if (a.reviewed) li.className = "reviewed";
       li.innerHTML =
-        `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}<br>` +
+        `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
+        (a.reviewed ? ` · <span class="reviewed-label">✓ reviewed</span>` : ` · <span class="severity">pending</span>`) + `<br>` +
         `${h(a.summary)}<br>` +
         `<span class="evidence">${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)} · ` +
         `${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
@@ -528,14 +778,13 @@
   function renderTrack() {
     el.tracks.replaceChildren();
     const s = markerScale();
-    // userSpaceOnUse markers need their size re-applied in inverse zoom units
-    // so direction arrows stay the same size as the rest of the overlay.
+    // userSpaceOnUse markers need only their viewport size re-applied in
+    // inverse zoom units. refX/refY stay in the marker's 0..10 viewBox; scaling
+    // them too would move the arrow's anchor off the path vertex.
     const arrow = document.getElementById("track-arrow");
     if (arrow) {
       arrow.setAttribute("markerWidth", (10 * s).toFixed(2));
       arrow.setAttribute("markerHeight", (10 * s).toFixed(2));
-      arrow.setAttribute("refX", (7 * s).toFixed(2));
-      arrow.setAttribute("refY", (5 * s).toFixed(2));
     }
     if (state.track.length > 1) {
       const points = state.track
@@ -598,16 +847,18 @@
     if (state.selected !== null && state.track.length > 1) {
       el.trackHits.append(trackHit(
         state.track,
-        `Selected track · MMSI ${state.selected}`,
-        () => selectVessel(state.selected),
+        `Selected track · MMSI ${state.selected} · click to fit`,
+        () => { fitTrack(); return Promise.resolve(); },
       ));
     }
-    for (const item of state.flagged) {
+    for (const item of filteredFlagged()) {
       if (!item.points || item.points.length < 2) continue;
       el.trackHits.append(trackHit(
         item.points,
         `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`,
-        () => selectFlagged(item),
+        () => item.mmsi === state.selected && state.track.length
+          ? Promise.resolve(fitTrack())
+          : selectFlagged(item),
       ));
     }
   }
@@ -638,9 +889,10 @@
       el.map.setPointerCapture(event.pointerId);
       el.map.classList.add("dragging");
     }
-    const rect = el.map.getBoundingClientRect();
-    state.view.x = drag.vx - ((event.clientX - drag.x) / rect.width) * state.view.w;
-    state.view.y = drag.vy - ((event.clientY - drag.y) / rect.height) * state.view.h;
+    const ctm = el.map.getScreenCTM();
+    if (!ctm || ctm.a === 0 || ctm.d === 0) return;
+    state.view.x = drag.vx - (event.clientX - drag.x) / ctm.a;
+    state.view.y = drag.vy - (event.clientY - drag.y) / ctm.d;
     applyView();
   });
   const endPress = (event) => {
@@ -738,10 +990,169 @@
     loadVessels().catch((err) => console.error(err));
   });
 
+  // --- filters --------------------------------------------------------------
+  function applyFilters() {
+    renderVessels();
+    renderFlagged();
+    renderFlaggedList();
+  }
+
+  function toggleFilterMenu(open, returnFocus = false) {
+    el.filterMenu.hidden = !open;
+    el.filterToggle.setAttribute("aria-expanded", String(open));
+    if (open) el.filterQuery.focus();
+    else if (returnFocus) el.filterToggle.focus();
+  }
+
+  el.filterToggle.addEventListener("click", () => {
+    toggleFilterMenu(el.filterMenu.hidden);
+  });
+  el.filterClose.addEventListener("click", () => toggleFilterMenu(false, true));
+  el.filterReset.addEventListener("click", () => {
+    state.filters = { query: "", flag: "", type: "", minSog: null, staleOnly: false, flaggedOnly: false };
+    el.filterQuery.value = "";
+    el.filterSpeed.value = "";
+    el.filterStale.checked = false;
+    el.filterFlagged.checked = false;
+    refreshFilterOptions();
+    applyFilters();
+  });
+  el.filterQuery.addEventListener("input", () => {
+    state.filters.query = el.filterQuery.value;
+    applyFilters();
+  });
+  el.filterFlag.addEventListener("change", () => {
+    state.filters.flag = el.filterFlag.value;
+    applyFilters();
+  });
+  el.filterType.addEventListener("change", () => {
+    state.filters.type = el.filterType.value;
+    applyFilters();
+  });
+  el.filterSpeed.addEventListener("input", () => {
+    const value = Number(el.filterSpeed.value);
+    state.filters.minSog = el.filterSpeed.value === "" || !Number.isFinite(value) ? null : value;
+    applyFilters();
+  });
+  el.filterStale.addEventListener("change", () => {
+    state.filters.staleOnly = el.filterStale.checked;
+    applyFilters();
+  });
+  el.filterFlagged.addEventListener("change", () => {
+    state.filters.flaggedOnly = el.filterFlagged.checked;
+    applyFilters();
+  });
+
+  // --- admin settings -------------------------------------------------------
+  function fillAdminForm(settings) {
+    el.adminMaxMB.value = String(Math.round(settings.max_db_mb));
+    el.adminUnflaggedHours.value = String(Math.round(settings.unflagged_retention_hours));
+    el.adminFlaggedHours.value = String(Math.round(settings.flagged_retention_hours));
+  }
+
+  function adminBody() {
+    const body = {
+      max_db_mb: Number(el.adminMaxMB.value),
+      unflagged_retention_hours: Number(el.adminUnflaggedHours.value),
+      flagged_retention_hours: Number(el.adminFlaggedHours.value),
+    };
+    if (Object.values(body).some((value) => !Number.isFinite(value) || value <= 0)) {
+      throw new Error("All values must be positive numbers.");
+    }
+    if (body.max_db_mb > 1000) throw new Error("Size limit cannot exceed 1000 MiB.");
+    return body;
+  }
+
+  async function refreshData() {
+    await loadHealth();
+    await Promise.all([loadFlags(), loadVessels()]);
+    if (state.selected !== null) await selectVessel(state.selected, false);
+  }
+
+  function closeAdmin(returnFocus = true) {
+    el.adminMenu.hidden = true;
+    if (returnFocus) el.adminToggle.focus();
+  }
+
+  async function openAdmin() {
+    el.adminMenu.hidden = false;
+    el.adminStatus.textContent = "Loading settings…";
+    try {
+      fillAdminForm(await api("/api/v1/admin/settings"));
+      el.adminStatus.textContent = "";
+    } catch (err) {
+      el.adminStatus.textContent = err.message;
+    }
+    el.adminClose.focus();
+  }
+
+  el.adminToggle.addEventListener("click", () => {
+    if (el.adminMenu.hidden) openAdmin().catch((err) => { el.adminStatus.textContent = err.message; });
+    else closeAdmin();
+  });
+  el.adminClose.addEventListener("click", () => closeAdmin());
+  el.adminMenu.addEventListener("pointerdown", (event) => {
+    if (event.target === el.adminMenu) closeAdmin();
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (!el.filterMenu.hidden && !el.filterMenu.contains(event.target) && !el.filterToggle.contains(event.target)) {
+      toggleFilterMenu(false);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!el.adminMenu.hidden) closeAdmin();
+    else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
+  });
+
+  el.adminSave.addEventListener("click", async () => {
+    el.adminStatus.textContent = "Saving…";
+    try {
+      const saved = await api("/api/v1/admin/settings", {
+        method: "PUT", body: JSON.stringify(adminBody()),
+      });
+      fillAdminForm(saved);
+      await refreshData();
+      el.adminStatus.textContent = "Settings saved. New limits apply on the next ingest or prune.";
+    } catch (err) {
+      el.adminStatus.textContent = err.message;
+    }
+  });
+  el.adminPrune.addEventListener("click", async () => {
+    el.adminStatus.textContent = "Pruning…";
+    try {
+      const result = await api("/api/v1/admin/db/prune", { method: "POST" });
+      await refreshData();
+      el.adminStatus.textContent = `Removed ${result.removed_positions} old positions.`;
+    } catch (err) {
+      el.adminStatus.textContent = err.message;
+    }
+  });
+  el.adminClear.addEventListener("click", async () => {
+    if (!window.confirm("Clear all stored positions, vessels and flags? Admin settings are kept.")) return;
+    el.adminStatus.textContent = "Clearing…";
+    try {
+      const result = await api("/api/v1/admin/db/clear", { method: "POST" });
+      state.selected = null;
+      state.track = [];
+      state.anomalies = [];
+      state.highlighted = null;
+      el.detail.hidden = true;
+      saveState();
+      renderTrack();
+      await refreshData();
+      el.adminStatus.textContent =
+        `Cleared ${result.positions} positions, ${result.vessels} vessels, ${result.anomalies} flags.`;
+    } catch (err) {
+      el.adminStatus.textContent = err.message;
+    }
+  });
+
   // --- boot -----------------------------------------------------------------
   restoreState();
   applyView();
   drawGrid();
+  renderCities();
   Promise.all([
     loadHealth(),
     loadLand("/data/baltic_land.geojson").catch((err) => console.warn("shoreline load failed", err)),

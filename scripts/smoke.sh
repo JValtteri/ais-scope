@@ -54,12 +54,22 @@ fi
 
 echo "==> checking API responses"
 jq -e '.status == "ok" and .source == "digitraffic" and .store.positions > 0 and .store.vessels > 0' "$TMP/health.json" >/dev/null
+jq -e '.store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
 jq -e 'has("count") and has("items")' "$TMP/anomalies.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/map/flags" >"$TMP/flags.json"
-jq -e 'has("count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
+jq -e 'has("count") and has("pending_count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
+jq -e 'all(.items[]; has("reviewed") and has("pending_count"))' "$TMP/flags.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/v1/admin/settings" >"$TMP/settings.json"
+jq -e '.max_db_mb == 50 and .unflagged_retention_hours == 72 and .flagged_retention_hours == 8760' "$TMP/settings.json" >/dev/null
+if curl -fsS -X PUT -H 'Content-Type: application/json' \
+    -d '{"max_db_mb":0}' \
+    "http://127.0.0.1:$PORT/api/v1/admin/settings" >/dev/null 2>&1; then
+  echo "invalid admin settings were accepted" >&2
+  exit 1
+fi
 curl -fsS "http://127.0.0.1:$PORT/data/baltic_land.geojson" >"$TMP/land.json"
 jq -e '(.features | length) > 0' "$TMP/land.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" >"$TMP/index.html"
@@ -68,11 +78,21 @@ grep -q "zoom-in" "$TMP/index.html"
 grep -q "Natural Earth" "$TMP/index.html"
 grep -q "tab-flagged" "$TMP/index.html"
 grep -q "track-hits" "$TMP/index.html"
+grep -q "xMidYMid meet" "$TMP/index.html"
+grep -q "time-ticks" "$TMP/index.html"
+grep -q "filter-menu" "$TMP/index.html"
+grep -q "admin-menu" "$TMP/index.html"
+grep -q "Mark reviewed" web/app.js
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
+grep -q "db-meter" web/styles.css
 grep -q "markerScale" web/app.js
 grep -q "renderTrackHits" web/app.js
 grep -q "renderFlaggedList" web/app.js
+grep -q "fitTrack" web/app.js
+grep -q "clientToView" web/app.js
+grep -q "renderCities" web/app.js
+grep -q "/api/v1/admin/settings" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"
