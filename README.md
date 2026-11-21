@@ -105,8 +105,15 @@ The UI has no build step, CDN, or external tiles:
   preserved across refreshes.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it. Stale tracks are dimmed
-  relative to fresh ones. Direction arrows, start/current-position indicators
-  and flag evidence remain aligned at every zoom level.
+  relative to fresh ones, and stale ship markers keep their ship-type colour at
+  reduced opacity instead of switching to a separate warning colour. Direction
+  arrows, start/current-position indicators and flag evidence remain aligned at
+  every zoom level.
+- Every fix on the selected track has a small clickable marker. Clicking one
+  shows the vessel's position report at that time, with a warning that the fix is
+  historical; the Prev/Next buttons step through the track and **Back to latest**
+  returns to the current position. Details are grouped into Identity, Vessel,
+  Voyage and Position report sections.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Use
   **Dismiss** in the vessel's incident list to review them. Review decisions are
@@ -120,7 +127,8 @@ The UI has no build step, CDN, or external tiles:
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
   MMSI, flag, ship type (checkboxes with the same colour icons as the markers),
-  speed, staleness (> 20 min), and flagged status. Displayed times use the
+  speed, maximum location age (minutes), staleness (> 20 min), and flagged status.
+  Displayed times use the
   browser's local timezone; today's date and seconds are omitted and playhead
   ticks show only the clock time. API payloads remain UTC.
 - The compact header shows labelled database and RAM usage bars with their

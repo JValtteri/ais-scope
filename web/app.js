@@ -44,6 +44,7 @@
     flagged: document.getElementById("flagged"),
     tracks: document.getElementById("tracks"),
     trackHits: document.getElementById("track-hits"),
+    trackPoints: document.getElementById("track-points"),
     vessels: document.getElementById("vessels"),
     slider: document.getElementById("time-slider"),
     timeLabel: document.getElementById("time-label"),
@@ -66,6 +67,11 @@
     detectorCatalog: document.getElementById("detector-catalog"),
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
+    pointControls: document.getElementById("point-controls"),
+    pointPrev: document.getElementById("point-prev"),
+    pointNext: document.getElementById("point-next"),
+    pointLatest: document.getElementById("point-latest"),
+    pastWarning: document.getElementById("past-position-warning"),
     anomalyList: document.getElementById("anomaly-list"),
     dismissIncidents: document.getElementById("dismiss-incidents"),
     filterToggle: document.getElementById("filter-toggle"),
@@ -74,6 +80,7 @@
     filterFlag: document.getElementById("filter-flag"),
     filterTypeList: document.getElementById("filter-type-list"),
     filterSpeed: document.getElementById("filter-speed"),
+    filterMaxAge: document.getElementById("filter-max-age"),
     filterStale: document.getElementById("filter-stale"),
     filterFlagged: document.getElementById("filter-flagged"),
     filterReset: document.getElementById("filter-reset"),
@@ -89,12 +96,18 @@
     vessels: [],
     selected: null,
     track: [],
+    // null means the newest fix; otherwise an index into state.track.
+    selectedPoint: null,
+    detail: { vessel: null, fix: null, anomalies: [] },
     anomalies: [],
     flagged: [],
     catalog: null,
     highlighted: null,
     activeTab: "vessels",
-    filters: { query: "", flag: "", types: [], minSog: null, staleOnly: false, flaggedOnly: false },
+    filters: {
+      query: "", flag: "", types: [], minSog: null, maxAgeMin: null,
+      staleOnly: false, flaggedOnly: false,
+    },
     timer: null,
     debounce: null,
     viewDebounce: null,
@@ -559,6 +572,8 @@
       if (f.flag && v.flag !== f.flag) return false;
       if (f.types.length && !f.types.includes(v.ship_type_group || "unknown")) return false;
       if (f.minSog !== null && !(v.sog_kn >= f.minSog)) return false;
+      if (f.maxAgeMin !== null &&
+          !(Number.isFinite(v.stale_s) && v.stale_s <= f.maxAgeMin * 60)) return false;
       if (f.staleOnly && !(v.stale_s > STALE_SECONDS)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
       return true;
@@ -854,6 +869,7 @@
 
   async function selectVessel(mmsi, focus = true) {
     state.selected = mmsi;
+    state.selectedPoint = null;
     state.highlighted = null;
     saveState();
     renderVessels();
@@ -869,15 +885,91 @@
       }
     } catch (err) {
       el.detail.hidden = false;
-      el.detailFields.innerHTML = `<dt>Error</dt><dd>${h(err.message)}</dd>`;
+      state.selectedPoint = null;
+      el.pointControls.hidden = true;
+      el.pastWarning.hidden = true;
+      el.detailFields.innerHTML = `<dl><dt>Error</dt><dd>${h(err.message)}</dd></dl>`;
     }
   }
 
   let lastDetailMMSI = null;
 
+  function fmtAge(value) {
+    const ts = typeof value === "number" ? value : Date.parse(value);
+    if (!Number.isFinite(ts)) return "—";
+    return `${fmtNum(Math.max(0, (Date.now() - ts) / 60000), 0)} min`;
+  }
+
+  function selectedPoint() {
+    return state.selectedPoint === null ? null : state.track[state.selectedPoint] || null;
+  }
+
+  function positionFields() {
+    const point = selectedPoint();
+    if (point) {
+      const ts = Number(point[2]);
+      return [
+        ["Time", fmtTime(ts)],
+        ["Position age", fmtAge(ts)],
+        ["Speed / course", `${fmtNum(point[3])} kn / ${fmtNum(point[4])}°`],
+        ["Coordinates", `${fmtNum(Number(point[1]), 5)}, ${fmtNum(Number(point[0]), 5)}`],
+        ["Track point", `${state.selectedPoint + 1} of ${state.track.length}`],
+      ];
+    }
+    const fix = state.detail.fix;
+    return [
+      ["Time", fmtTime(fix?.event_ts)],
+      ["Position age", fmtAge(fix?.event_ts)],
+      ["Speed / course", `${fmtNum(fix?.sog_kn)} kn / ${fmtNum(fix?.cog_deg)}°`],
+      ["Coordinates", fix ? `${fmtNum(fix.lat, 5)}, ${fmtNum(fix.lon, 5)}` : "—"],
+    ];
+  }
+
+  function renderDetailFields() {
+    const vessel = state.detail.vessel;
+    if (!vessel) return;
+    const historical = selectedPoint() !== null;
+    const groups = [
+      ["Identity", [
+        ["Name", vessel.name || "(unnamed)"],
+        ["Flag", `${vessel.flag_emoji || "🏳"} ${vessel.country_name || vessel.flag || "Unknown"}`],
+        ["MMSI", vessel.mmsi],
+        ["IMO", vessel.imo ?? "—"],
+        ["Callsign", vessel.call_sign || "—"],
+      ]],
+      ["Vessel", [
+        ["Ship type", `${vessel.ship_type_label} (${vessel.ship_type ?? "—"})`],
+        ["Length / beam (m)", `${fmtNum(vessel.length_m)} / ${fmtNum(vessel.beam_m)}`],
+        ["Draught (m)", fmtNum(vessel.draught_m)],
+      ]],
+      ["Voyage", [
+        ["Destination", vessel.destination || "—"],
+        ["Track points", state.track.length],
+      ]],
+      [historical ? "Historical position report" : "Latest position report", positionFields()],
+    ];
+    el.detailFields.innerHTML = groups
+      .map(([title, fields]) =>
+        `<section class="detail-group"><h3>${h(title)}</h3><dl>` +
+        fields.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join("") +
+        `</dl></section>`)
+      .join("");
+    el.pastWarning.hidden = !historical;
+    const hasTrack = state.track.length > 1;
+    el.pointControls.hidden = !hasTrack;
+    el.pointLatest.hidden = !historical;
+    el.pointPrev.disabled = !hasTrack || (historical && state.selectedPoint === 0);
+    el.pointNext.disabled = !historical;
+  }
+
   function renderDetail(vessel, fix, track, anomalies) {
     state.track = track.points || [];
+    if (state.selectedPoint !== null &&
+        (state.selectedPoint < 0 || state.selectedPoint >= state.track.length - 1)) {
+      state.selectedPoint = null;
+    }
     state.anomalies = anomalies;
+    state.detail = { vessel, fix, anomalies };
     el.detail.hidden = false;
     // The sidebar scrolls independently; bring the detail panel into view when
     // the selection changes, but leave it alone on refreshes of the same ship.
@@ -885,23 +977,7 @@
       lastDetailMMSI = vessel.mmsi;
       el.detail.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-    const fields = [
-      ["Name", vessel.name || "(unnamed)"],
-      ["Flag", `${vessel.flag_emoji || "🏳"} ${vessel.country_name || vessel.flag || "Unknown"}`],
-      ["MMSI", vessel.mmsi],
-      ["IMO", vessel.imo ?? "—"],
-      ["Callsign", vessel.call_sign || "—"],
-      ["Ship type", `${vessel.ship_type_label} (${vessel.ship_type ?? "—"})`],
-      ["Length / beam (m)", `${fmtNum(vessel.length_m)} / ${fmtNum(vessel.beam_m)}`],
-      ["Draught (m)", fmtNum(vessel.draught_m)],
-      ["Destination", vessel.destination || "—"],
-      ["Last position", fmtTime(fix?.event_ts)],
-      ["Speed / course", `${fmtNum(fix?.sog_kn)} kn / ${fmtNum(fix?.cog_deg)}°`],
-      ["Track points", state.track.length],
-    ];
-    el.detailFields.innerHTML = fields
-      .map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`)
-      .join("");
+    renderDetailFields();
 
     // Every flagged point is drawn on the track, but the review list shows
     // only the first flag of each incident.
@@ -941,11 +1017,35 @@
     renderTrack();
   }
 
+  // The newest fix is represented by null so a live refresh can keep an older
+  // point selected without it silently becoming the newest one.
+  function selectTrackPoint(index) {
+    const last = state.track.length - 1;
+    if (last < 0 || !Number.isInteger(index) || index < 0 || index > last) return;
+    state.selectedPoint = index === last ? null : index;
+    renderDetailFields();
+    renderTrack();
+  }
+
+  function stepTrackPoint(delta) {
+    const last = state.track.length - 1;
+    if (last < 1) return;
+    const current = state.selectedPoint === null ? last : state.selectedPoint;
+    selectTrackPoint(Math.min(last, Math.max(0, current + delta)));
+  }
+
+  function showLatestPoint() {
+    if (state.selectedPoint === null) return;
+    state.selectedPoint = null;
+    renderDetailFields();
+    renderTrack();
+  }
+
   function selectedTrackStale() {
     const vessel = state.vessels.find((v) => v.mmsi === state.selected);
     if (vessel && Number.isFinite(vessel.stale_s)) return vessel.stale_s > STALE_SECONDS;
     const last = state.track[state.track.length - 1];
-    const ts = last ? Date.parse(last[2]) : NaN;
+    const ts = last ? Number(last[2]) : NaN;
     return Number.isFinite(ts) && (Date.now() - ts) / 1000 > STALE_SECONDS;
   }
 
@@ -997,7 +1097,36 @@
       const b = project(Number(ev.to_lon), Number(ev.to_lat));
       el.tracks.append(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "flag-segment" }));
     }
+    renderTrackPoints();
     renderTrackHits();
+  }
+
+  // Small clickable dots for every fix in the selected track. They sit above
+  // the invisible track hit strokes, so clicking a dot selects that fix instead
+  // of just fitting the map to the track.
+  function renderTrackPoints() {
+    el.trackPoints.replaceChildren();
+    if (state.selected === null || state.track.length < 2) return;
+    const s = markerScale();
+    const last = state.track.length - 1;
+    const current = state.selectedPoint === null ? last : state.selectedPoint;
+    state.track.forEach((point, index) => {
+      const lon = Number(point[0]);
+      const lat = Number(point[1]);
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+      const p = project(lon, lat);
+      const circle = svg("circle", {
+        cx: p.x.toFixed(1), cy: p.y.toFixed(1),
+        r: ((index === last ? 5 : index === current ? 4.2 : 3.2) * s).toFixed(2),
+        "data-index": index,
+        class: `track-point${index === current ? " selected" : ""}${index === last ? " latest" : ""}`,
+      });
+      if (state.track.length <= 200) {
+        circle.append(svg("title", {},
+          `${fmtTime(Number(point[2]), false)} · ${fmtNum(point[3])} kn · click for details`));
+      }
+      el.trackPoints.append(circle);
+    });
   }
 
   function trackHit(points, label, onClick) {
@@ -1105,6 +1234,16 @@
   el.zoomIn.addEventListener("click", () => zoomAt(1 / 1.3));
   el.zoomOut.addEventListener("click", () => zoomAt(1.3));
   el.resetView.addEventListener("click", resetView);
+  el.trackPoints.addEventListener("click", (event) => {
+    if (!(event.target instanceof Element)) return;
+    const circle = event.target.closest(".track-point");
+    if (!circle || ignoreClick) return;
+    event.stopPropagation();
+    selectTrackPoint(Number(circle.getAttribute("data-index")));
+  });
+  el.pointPrev.addEventListener("click", () => stepTrackPoint(-1));
+  el.pointNext.addEventListener("click", () => stepTrackPoint(1));
+  el.pointLatest.addEventListener("click", showLatestPoint);
   window.addEventListener("resize", () => refreshOverlays());
 
   const tabs = [
@@ -1188,9 +1327,13 @@
   });
   el.filterClose.addEventListener("click", () => toggleFilterMenu(false, true));
   el.filterReset.addEventListener("click", () => {
-    state.filters = { query: "", flag: "", types: [], minSog: null, staleOnly: false, flaggedOnly: false };
+    state.filters = {
+      query: "", flag: "", types: [], minSog: null, maxAgeMin: null,
+      staleOnly: false, flaggedOnly: false,
+    };
     el.filterQuery.value = "";
     el.filterSpeed.value = "";
+    el.filterMaxAge.value = "";
     el.filterStale.checked = false;
     el.filterFlagged.checked = false;
     refreshFilterOptions();
@@ -1212,6 +1355,12 @@
   el.filterSpeed.addEventListener("input", () => {
     const value = Number(el.filterSpeed.value);
     state.filters.minSog = el.filterSpeed.value === "" || !Number.isFinite(value) ? null : value;
+    applyFilters();
+  });
+  el.filterMaxAge.addEventListener("input", () => {
+    const value = Number(el.filterMaxAge.value);
+    state.filters.maxAgeMin =
+      el.filterMaxAge.value === "" || !Number.isFinite(value) || value < 0 ? null : value;
     applyFilters();
   });
   el.filterStale.addEventListener("change", () => {

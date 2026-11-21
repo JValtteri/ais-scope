@@ -169,7 +169,14 @@ svg#map.dragging { cursor: grabbing; }
   background: linear-gradient(90deg, var(--type-cargo) 0 33%, var(--type-tanker) 33% 66%, var(--type-passenger) 66%);
   clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%);
 }
-.key-stale { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
+.key-stale {
+  background: var(--type-cargo); opacity: .4;
+  clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%);
+}
+.key-point {
+  width: .55rem; height: .55rem; border-radius: 50%;
+  background: var(--accent-bright); box-shadow: 0 0 0 1px #0a121a;
+}
 .key-flag-track { border-top: 2px dashed var(--danger); }
 .key-reviewed { border-top: 2px dashed #799a91; }
 .key-flag-event { border: 2px solid var(--warning); border-radius: 50%; height: .7rem; background: rgba(242, 179, 102, .15); }
@@ -237,6 +244,17 @@ svg#map.dragging { cursor: grabbing; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .75rem; margin: 0; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
+.detail-groups { display: grid; gap: .1rem; }
+.detail-group { padding: .1rem 0 .5rem; border-top: 1px solid var(--line); }
+.detail-group:first-child { border-top: 0; }
+.detail-group h3 { margin: .45rem 0 .35rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; }
+.point-controls { display: flex; gap: .3rem; align-items: center; }
+.point-controls button { padding: .2rem .5rem; font-size: .78rem; }
+.point-controls button:disabled { opacity: .4; cursor: default; }
+.past-warning {
+  margin: 0 0 .6rem; padding: .4rem .55rem; border: 1px solid var(--warning);
+  border-radius: 6px; background: rgba(242, 179, 102, .1); color: var(--warning); font-size: .78rem;
+}
 .anomaly-list li { padding: .5rem 0; border-top: 1px solid var(--line); cursor: pointer; }
 .anomaly-list li:hover { background: var(--panel-2); }
 .anomaly-list .code { color: var(--warning); font-weight: 600; }
@@ -276,6 +294,14 @@ svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
 .current-dot { fill: #fff; stroke: #0a121a; stroke-width: 1.5; }
 .current-label { fill: var(--accent-bright); font-size: 11px; paint-order: stroke; stroke: #0a121a; stroke-width: 3; }
 .current-cross { stroke: var(--accent-bright); stroke-width: 1.5; }
+/* Point markers live above the invisible track hits so they stay clickable. */
+.track-point {
+  fill: var(--accent-bright); stroke: #06131b; stroke-width: 1;
+  opacity: .8; cursor: pointer; pointer-events: all;
+}
+.track-point:hover { fill: #fff; opacity: 1; }
+.track-point.selected { fill: #fff; stroke: var(--accent); stroke-width: 2; opacity: 1; }
+.track-point.latest { fill: transparent; stroke: none; opacity: 1; }
 .vessel-marker { cursor: pointer; }
 .vessel-marker .vessel-shape { fill: var(--type-cargo); stroke: #06131b; stroke-width: 1; }
 .vessel-marker.cargo .vessel-shape { fill: var(--type-cargo); }
@@ -286,7 +312,8 @@ svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
 .vessel-marker.military .vessel-shape { fill: var(--type-military); }
 .vessel-marker.leisure .vessel-shape { fill: var(--type-leisure); }
 .vessel-marker.other .vessel-shape, .vessel-marker.unknown .vessel-shape { fill: var(--type-other); }
-.vessel-marker.stale .vessel-shape { fill: var(--warning); }
+/* Stale fixes keep their ship-type hue but fade into the background. */
+.vessel-marker.stale .vessel-shape { fill-opacity: .38; stroke-opacity: .55; }
 .vessel-marker.active .vessel-shape { stroke: #fff; stroke-width: 2; }
 .type-icon.cargo { background: var(--type-cargo); }
 .type-icon.tanker { background: var(--type-tanker); }

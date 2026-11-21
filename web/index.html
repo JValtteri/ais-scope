@@ -53,6 +53,7 @@
           </div>
           <div class="filter-grid">
             <label>Min speed (kn) <input id="filter-speed" type="number" min="0" step="0.5" placeholder="0"></label>
+            <label>Max location age (min) <input id="filter-max-age" type="number" min="0" step="1" placeholder="Any"></label>
             <label class="check"><input id="filter-stale" type="checkbox"> Stale only</label>
           </div>
           <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>
@@ -77,6 +78,7 @@
             <g id="flagged"></g>
             <g id="tracks"></g>
             <g id="track-hits"></g>
+            <g id="track-points"></g>
             <g id="vessels"></g>
           </svg>
 
@@ -88,8 +90,9 @@
 
           <div class="legend" aria-label="Map legend">
             <div><span class="key key-vessel"></span> vessel (colour = type)</div>
-            <div><span class="key key-stale"></span> stale position</div>
+            <div><span class="key key-stale"></span> stale position (dimmed type colour)</div>
             <div><span class="key key-selected"></span> AIS track (selected)</div>
+            <div><span class="key key-point"></span> track point (click for historic fix)</div>
             <div><span class="key key-flag-track"></span> track with incident</div>
             <div><span class="key key-reviewed"></span> reviewed track</div>
             <div><span class="key key-flag-event"></span> anomalous fix</div>
@@ -101,8 +104,18 @@
 
       <aside class="sidebar">
         <section class="card detail" id="detail" hidden>
-          <h2>Vessel detail</h2>
-          <dl id="detail-fields"></dl>
+          <div class="section-head">
+            <h2>Vessel detail</h2>
+            <div id="point-controls" class="point-controls" hidden>
+              <button id="point-prev" type="button" title="Previous track point" aria-label="Previous track point">←</button>
+              <button id="point-next" type="button" title="Next track point" aria-label="Next track point">→</button>
+              <button id="point-latest" type="button" hidden>Back to latest</button>
+            </div>
+          </div>
+          <div id="past-position-warning" class="past-warning" role="status" hidden>
+            ⚠ Historical position selected — these position details are not the vessel's current location.
+          </div>
+          <div id="detail-fields" class="detail-groups"></div>
           <div class="section-head">
             <h3>Incidents for review</h3>
             <button id="dismiss-incidents" type="button" class="dismiss-button" hidden>Dismiss</button>
