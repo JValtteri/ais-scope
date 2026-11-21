@@ -4,9 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -57,7 +55,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.track)
 	mux.HandleFunc("GET /api/v1/anomalies", s.anomalies)
 	mux.HandleFunc("GET /api/v1/map/flags", s.flags)
-	mux.HandleFunc("POST /api/v1/flags/{mmsi}/review", s.markReviewed)
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -312,7 +309,6 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 	}
 
 	items := make([]map[string]any, 0, len(order))
-	pendingTotal := 0
 	for _, mmsi := range order {
 		vessel, _, err := s.vesselInfo(ctx, mmsi)
 		if err != nil {
@@ -331,7 +327,6 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		flags := make([]map[string]any, 0, len(byMMSI[mmsi]))
 		firstByIncident := map[string]core.Anomaly{}
 		maxSeverity := 0.0
-		pendingCount := 0
 		for _, a := range byMMSI[mmsi] {
 			flags = append(flags, anomalyJSON(a, firsts[anomalyKey(a)]))
 			key := incidentKey(a)
@@ -339,9 +334,6 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			if !ok || a.StartedAt.Before(current.StartedAt) ||
 				(a.StartedAt.Equal(current.StartedAt) && a.EndedAt.Before(current.EndedAt)) {
 				firstByIncident[key] = a
-			}
-			if a.ReviewedAt.IsZero() {
-				pendingCount++
 			}
 			if a.Severity > maxSeverity {
 				maxSeverity = a.Severity
@@ -368,50 +360,19 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		if vessel != nil {
 			name = vessel.Name
 		}
-		pendingTotal += pendingCount
 		items = append(items, map[string]any{
 			"mmsi": mmsi, "name": name, "flag": country.ISO2,
 			"flag_emoji": country.Emoji(), "country_name": country.Name,
 			"ship_type":    vesselShipType(vessel),
 			"max_severity": maxSeverity, "anomalies": flags,
 			"incidents": incidentJSON, "incident_count": len(incidentJSON),
-			"points":   points,
-			"reviewed": pendingCount == 0, "pending_count": pendingCount,
+			"points": points,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(items), "pending_count": pendingTotal,
+		"count": len(items),
 		"items": items, "attribution": Attribution,
 		"caveat": "Review flags are evidence for human review, not a determination of wrongdoing or contact.",
-	})
-}
-
-// markReviewed flips every finding for a vessel to the given review state.
-// Omitting the body marks it reviewed; a new anomaly will start pending again.
-func (s *Server) markReviewed(w http.ResponseWriter, r *http.Request) {
-	mmsi, err := strconv.ParseInt(r.PathValue("mmsi"), 10, 64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid mmsi"))
-		return
-	}
-	var body struct {
-		Reviewed *bool `json:"reviewed"`
-	}
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	reviewed := true
-	if body.Reviewed != nil {
-		reviewed = *body.Reviewed
-	}
-	updated, err := s.applyReview(r.Context(), mmsi, reviewed)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"mmsi": mmsi, "reviewed": reviewed, "updated": updated,
 	})
 }
 
@@ -458,13 +419,6 @@ func (s *Server) flagsInWindow(ctx context.Context, from, to time.Time, limit in
 	return s.store.Anomalies(ctx, from, to, limit)
 }
 
-func (s *Server) applyReview(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
-	if s.traffic != nil {
-		return s.traffic.MarkReviewed(ctx, mmsi, reviewed)
-	}
-	return s.store.SetAnomaliesReviewed(ctx, mmsi, reviewed)
-}
-
 func incidentKey(a core.Anomaly) string {
 	if a.IncidentID > 0 {
 		return fmt.Sprintf("i-%d", a.IncidentID)
@@ -499,17 +453,7 @@ func firstIncidents(anomalies []core.Anomaly) map[string]bool {
 	return out
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("invalid JSON body: %w", err)
-	}
-	return nil
-}
-
 func anomalyJSON(a core.Anomaly, first bool) map[string]any {
-	reviewed := !a.ReviewedAt.IsZero()
 	return map[string]any{
 		"mmsi":              a.MMSI,
 		"code":              a.Code,
@@ -523,8 +467,6 @@ func anomalyJSON(a core.Anomaly, first bool) map[string]any {
 		"incident_id":       a.IncidentID,
 		"incident_key":      incidentKey(a),
 		"first_in_incident": first,
-		"reviewed":          reviewed,
-		"reviewed_at":       nullTime(a.ReviewedAt),
 		"caveat":            "Flagged for review from AIS positions only. Not a determination of wrongdoing or contact.",
 	}
 }

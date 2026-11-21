@@ -86,8 +86,8 @@ budget counts the database and its WAL/shared-memory files. The one-shot
 API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response). The only write endpoint is
-`POST /api/v1/flags/{mmsi}/review`. It has no auth layer in this offline POC.
+geometry for the map, in one bounded response). The API is read-only: a client
+cannot modify the database, so no auth layer is needed in this offline POC.
 
 ### POC map UI
 
@@ -109,10 +109,11 @@ The UI has no build step, CDN, or external tiles:
   and flag evidence remain aligned at every zoom level.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Use
-  **Dismiss** in the vessel's incident list to review them. Dismissing does not
-  hide old flags, but a new flag makes the vessel pending again. Every flagged
-  point is drawn so geographic clustering can be inspected, while the review
-  list and timeline show one entry per incident.
+  **Dismiss** in the vessel's incident list to review them. Review decisions are
+  saved only in this browser's `localStorage`; they are never written to the
+  database. Dismissing does not hide old flags, but a new incident starts
+  pending again. Every flagged point is drawn so geographic clustering can be
+  inspected, while the review list and timeline show one entry per incident.
 - The **Thresholds** tab lists every documented anomaly category, its codes,
   and its threshold values. The active POC values come from the detector config;
   the other rows are marked as planned rather than presented as live rules.

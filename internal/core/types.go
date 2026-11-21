@@ -70,9 +70,6 @@ type Anomaly struct {
 	// separated by a clean fix. The UI lists only the first finding per
 	// incident but still highlights every flagged point on the map.
 	IncidentID int64
-	// ReviewedAt is zero while the finding is pending review. A newly stored
-	// anomaly starts pending, so a new event re-opens a reviewed track.
-	ReviewedAt time.Time
 }
 
 // BBox is [minLon, minLat, maxLon, maxLat].

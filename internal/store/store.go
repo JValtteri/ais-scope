@@ -73,7 +73,6 @@ CREATE TABLE IF NOT EXISTS anomaly (
     summary          TEXT NOT NULL,
     evidence         TEXT NOT NULL,
     incident_id      INTEGER NOT NULL DEFAULT 0,
-    reviewed_at      INTEGER,
     UNIQUE (mmsi, code, detector_version, started_at, ended_at)
 );
 CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
@@ -162,7 +161,7 @@ func journalLimit(maxBytes int64) int64 {
 func (s *Store) migrate() error {
 	for table, columns := range map[string][]string{
 		"position": {"flag_code"},
-		"anomaly":  {"incident_id", "reviewed_at"},
+		"anomaly":  {"incident_id"},
 	} {
 		names, err := s.tableColumns(table)
 		if err != nil {
@@ -504,7 +503,7 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		limit = 500
 	}
 	query := `SELECT id, mmsi, code, detector_version, started_at, ended_at,
-	                 severity, confidence, summary, evidence, incident_id, reviewed_at
+	                 severity, confidence, summary, evidence, incident_id
 	          FROM anomaly WHERE 1 = 1`
 	args := []any{}
 	if !from.IsZero() {
@@ -527,17 +526,13 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		var a core.Anomaly
 		var started, ended int64
 		var evidence string
-		var reviewed sql.NullInt64
 		if err := rows.Scan(&a.ID, &a.MMSI, &a.Code, &a.DetectorVersion, &started,
-			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &a.IncidentID, &reviewed); err != nil {
+			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &a.IncidentID); err != nil {
 			return nil, err
 		}
 		a.StartedAt = time.UnixMilli(started).UTC()
 		a.EndedAt = time.UnixMilli(ended).UTC()
 		a.Evidence = json.RawMessage(evidence)
-		if reviewed.Valid {
-			a.ReviewedAt = time.UnixMilli(reviewed.Int64).UTC()
-		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -573,22 +568,6 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 		state.LastSuccessAt = time.UnixMilli(success.Int64).UTC()
 	}
 	return state, nil
-}
-
-// SetAnomaliesReviewed marks every finding for an MMSI reviewed or pending.
-// Newly stored anomalies have a NULL reviewed_at, so a fresh event reopens the
-// track without any extra bookkeeping.
-func (s *Store) SetAnomaliesReviewed(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
-	var reviewedAt any
-	if reviewed {
-		reviewedAt = time.Now().UTC().UnixMilli()
-	}
-	res, err := s.db.ExecContext(ctx, "UPDATE anomaly SET reviewed_at = ? WHERE mmsi = ?", reviewedAt, mmsi)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
 }
 
 // Prune enforces retention and the byte cap. Tracks with a review flag keep
@@ -670,7 +649,7 @@ func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
 	if err == nil && size <= target {
 		return nil
 	}
-	// Last resort: drop the oldest findings, not every review decision.
+	// Last resort: drop the oldest findings.
 	if _, err := s.db.ExecContext(ctx, `
 DELETE FROM anomaly WHERE id IN (
   SELECT id FROM anomaly ORDER BY started_at

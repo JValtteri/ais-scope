@@ -22,6 +22,7 @@
   ];
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STATE_KEY = "ais-scope.view.v1";
+  const REVIEW_KEY = "ais-scope.review.v1";
   // Storage and API timestamps stay UTC; displayed times are converted to the
   // browser's local zone. Today's date is redundant, and the compact playhead
   // ticks omit the zone to keep the timeline readable.
@@ -98,6 +99,28 @@
     debounce: null,
     viewDebounce: null,
   };
+
+  // Review decisions live only in this browser. Each key identifies one
+  // incident, so a new incident starts pending again without any server write.
+  function loadReviewedIncidents() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(REVIEW_KEY) || "[]");
+      return new Set(Array.isArray(saved) ? saved.filter((key) => typeof key === "string") : []);
+    } catch (err) {
+      console.warn("could not restore review state", err);
+      return new Set();
+    }
+  }
+
+  const reviewedIncidents = loadReviewedIncidents();
+
+  function saveReviewedIncidents() {
+    try {
+      localStorage.setItem(REVIEW_KEY, JSON.stringify([...reviewedIncidents]));
+    } catch (err) {
+      console.warn("could not save review state", err);
+    }
+  }
 
   // --- persistence ----------------------------------------------------------
   function restoreState() {
@@ -298,10 +321,8 @@
     return value === null || value === undefined ? "—" : Number(value).toFixed(digits);
   }
 
-  async function api(path, options = {}) {
-    const headers = { Accept: "application/json", ...(options.headers || {}) };
-    if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    const resp = await fetch(path, { cache: "no-store", ...options, headers });
+  async function api(path) {
+    const resp = await fetch(path, { cache: "no-store", headers: { Accept: "application/json" } });
     if (!resp.ok) {
       let detail = "";
       try { detail = (await resp.json()).error || ""; } catch (err) { /* non-JSON error */ }
@@ -494,7 +515,7 @@
 
   async function loadFlags() {
     const data = await api("/api/v1/map/flags?limit=100");
-    state.flagged = data.items || [];
+    state.flagged = applyReviewStateToFlags(data).items || [];
     renderFlagged();
     renderFlaggedList();
     renderTimeTicks();
@@ -511,6 +532,22 @@
   function incidentsOf(item) {
     if (item.incidents && item.incidents.length) return item.incidents;
     return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
+  }
+
+  function applyReviewState(a) {
+    a.reviewed = reviewedIncidents.has(a.incident_key);
+    return a;
+  }
+
+  // The API is read-only, so every review flag shown in the UI is derived from
+  // the browser's saved decisions rather than from stored anomaly metadata.
+  function applyReviewStateToFlags(data) {
+    for (const item of data.items || []) {
+      for (const a of [...(item.anomalies || []), ...(item.incidents || [])]) applyReviewState(a);
+      const incidents = item.incidents || item.anomalies || [];
+      item.reviewed = incidents.length > 0 && incidents.every((a) => a.reviewed);
+    }
+    return data;
   }
 
   function filteredVessels() {
@@ -770,9 +807,21 @@
     }
   }
 
-  async function markReviewed(mmsi) {
-    await api(`/api/v1/flags/${mmsi}/review`, { method: "POST", body: "{}" });
-    await refreshData();
+  function markReviewed(mmsi) {
+    const keys = new Set();
+    const collect = (a) => {
+      if (a && a.incident_key) keys.add(a.incident_key);
+    };
+    state.anomalies.filter((a) => a.mmsi === mmsi).forEach(collect);
+    for (const item of state.flagged) {
+      if (item.mmsi !== mmsi) continue;
+      (item.incidents || []).forEach(collect);
+      (item.anomalies || []).forEach(collect);
+    }
+    if (!keys.size) return;
+    for (const key of keys) reviewedIncidents.add(key);
+    saveReviewedIncidents();
+    refreshData(true).catch((err) => console.warn("review refresh failed", err));
   }
 
   el.dismissIncidents.addEventListener("click", () => {
@@ -798,7 +847,7 @@
       api(`/api/v1/vessels/${mmsi}/track?limit=5000`),
       api("/api/v1/anomalies?limit=500"),
     ]);
-    const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi);
+    const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
     renderDetail(detail.vessel, detail.fix, track, relevant);
     return detail;
   }
@@ -1201,8 +1250,8 @@
 
   // --- live refresh ---------------------------------------------------------
   let refreshing = false;
-  async function refreshData() {
-    if (refreshing) return;
+  async function refreshData(force = false) {
+    if (refreshing && !force) return;
     refreshing = true;
     try {
       await loadHealth();

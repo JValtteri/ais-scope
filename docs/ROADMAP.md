@@ -58,11 +58,13 @@ review ergonomics: clicking a selected track fits it in the map using
 aspect-correct screen-to-viewBox geometry; the playhead has time and flag ticks;
 the map has offline city labels and a filter menu; flagged tracks have distinct
 pending/reviewed styling and a Mark reviewed action; and the database health
-indicator is a bar. Storage limits are supplied through CLI flags (size limit,
-unflagged retention, and a one-year default for flagged history); no runtime
-settings or admin endpoints are exposed. Tracks with a flag keep their
-positions until their flagged retention expires; a new flag reopens a reviewed
-track as pending. All of this is still offline and has no auth layer.
+indicator is a bar. Review decisions live in browser `localStorage`, so a new
+incident starts pending again without any server write. Storage limits are
+supplied through CLI flags (size limit, unflagged retention, and a one-year
+default for flagged history); no runtime settings or admin endpoints are
+exposed. Tracks with a flag keep their positions until their flagged retention
+expires. All of this is still offline, read-only from the API, and has no auth
+layer.
 
 A small follow-up restores the original ship marker size in wide letterboxed
 map containers, changes the default serve polling interval to one minute, logs

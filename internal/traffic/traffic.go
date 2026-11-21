@@ -548,26 +548,6 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 	return written, nil
 }
 
-// MarkReviewed updates stored and pending findings together.
-func (b *Buffer) MarkReviewed(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
-	n, err := b.store.SetAnomaliesReviewed(ctx, mmsi, reviewed)
-	if err != nil {
-		return n, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	when := time.Time{}
-	if reviewed {
-		when = b.now().UTC()
-	}
-	for i := range b.anomalies {
-		if b.anomalies[i].MMSI == mmsi {
-			b.anomalies[i].ReviewedAt = when
-		}
-	}
-	return n, nil
-}
-
 // Fixes returns the merged stored/RAM track for one MMSI. RAM wins on a
 // duplicate key because it holds the freshest version of a fix.
 func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limit int) ([]core.Fix, error) {
@@ -710,7 +690,7 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	byKey := map[anomalyKey]core.Anomaly{}
 	for _, a := range append(stored, pending...) {
 		key := anomalyKey{a.MMSI, a.Code, a.DetectorVersion, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
-		if old, ok := byKey[key]; !ok || a.ReviewedAt.After(old.ReviewedAt) {
+		if _, ok := byKey[key]; !ok {
 			byKey[key] = a
 		}
 	}

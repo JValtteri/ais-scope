@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -64,19 +63,6 @@ func get(t *testing.T, s *Server, path string) (int, map[string]any) {
 		t.Fatalf("invalid JSON for %s: %v (%s)", path, err, rec.Body.String())
 	}
 	return rec.Code, body
-}
-
-func request(t *testing.T, s *Server, method, path, body string) (int, map[string]any) {
-	t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, req)
-	var out map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatalf("invalid JSON for %s %s: %v (%s)", method, path, err, rec.Body.String())
-	}
-	return rec.Code, out
 }
 
 func TestHealth(t *testing.T) {
@@ -221,30 +207,7 @@ func TestMapFlagsEndpoint(t *testing.T) {
 	}
 }
 
-func TestReviewEndpoint(t *testing.T) {
-	s, _ := testServer(t)
-	_, flags := get(t, s, "/api/v1/map/flags")
-	if flags["pending_count"] != float64(1) {
-		t.Fatalf("pending_count = %v", flags["pending_count"])
-	}
-	item := flags["items"].([]any)[0].(map[string]any)
-	if item["reviewed"] != false || item["pending_count"] != float64(1) {
-		t.Fatalf("new flag should be pending: %+v", item)
-	}
-
-	code, body := request(t, s, http.MethodPost, "/api/v1/flags/230000001/review", "")
-	if code != http.StatusOK || body["reviewed"] != true || body["updated"] != float64(1) {
-		t.Fatalf("review = %d %+v", code, body)
-	}
-	_, flags = get(t, s, "/api/v1/map/flags")
-	item = flags["items"].([]any)[0].(map[string]any)
-	if flags["pending_count"] != float64(0) || item["reviewed"] != true {
-		t.Fatalf("reviewed flag state = %+v / %+v", flags, item)
-	}
-
-}
-
-func TestAdminEndpointsRemoved(t *testing.T) {
+func TestWriteEndpointsRemoved(t *testing.T) {
 	s, _ := testServer(t)
 	for _, tc := range []struct {
 		method, path string
@@ -253,12 +216,13 @@ func TestAdminEndpointsRemoved(t *testing.T) {
 		{http.MethodPut, "/api/v1/admin/settings"},
 		{http.MethodPost, "/api/v1/admin/db/prune"},
 		{http.MethodPost, "/api/v1/admin/db/clear"},
+		{http.MethodPost, "/api/v1/flags/230000001/review"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("%s %s: code=%d body=%s; admin endpoints must stay unavailable",
+			t.Errorf("%s %s: code=%d body=%s; write endpoints must stay unavailable",
 				tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
@@ -278,17 +242,6 @@ func TestInvalidRequests(t *testing.T) {
 		code, body := get(t, s, path)
 		if code != http.StatusBadRequest || body["error"] == nil {
 			t.Errorf("%s: code=%d body=%+v", path, code, body)
-		}
-	}
-	writes := []struct {
-		method, path, body string
-	}{
-		{http.MethodPost, "/api/v1/flags/not-a-number/review", "{}"},
-	}
-	for _, tc := range writes {
-		code, body := request(t, s, tc.method, tc.path, tc.body)
-		if code != http.StatusBadRequest || body["error"] == nil {
-			t.Errorf("%s %s: code=%d body=%+v", tc.method, tc.path, code, body)
 		}
 	}
 }

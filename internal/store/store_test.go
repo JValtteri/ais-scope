@@ -227,43 +227,6 @@ func testAnomaly(mmsi int64, at time.Time, code string) core.Anomaly {
 	}
 }
 
-func TestReviewStateAndNewEventReopensTrack(t *testing.T) {
-	st := newTestStore(t, 10<<20, 24*time.Hour)
-	ctx := context.Background()
-	first := testAnomaly(230000001, time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), "A")
-	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{first}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
-	if err != nil || len(rows) != 1 || !rows[0].ReviewedAt.IsZero() {
-		t.Fatalf("new anomaly should be pending: %+v, err = %v", rows, err)
-	}
-	if _, err := st.SetAnomaliesReviewed(ctx, first.MMSI, true); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
-	if err != nil || len(rows) != 1 || rows[0].ReviewedAt.IsZero() {
-		t.Fatalf("reviewed anomaly: %+v, err = %v", rows, err)
-	}
-	second := testAnomaly(first.MMSI, first.StartedAt.Add(time.Hour), "B")
-	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{second}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
-	if err != nil || len(rows) != 2 {
-		t.Fatalf("anomalies = %+v, err = %v", rows, err)
-	}
-	pending := 0
-	for _, a := range rows {
-		if a.ReviewedAt.IsZero() {
-			pending++
-		}
-	}
-	if pending != 1 {
-		t.Fatalf("new event should leave one pending finding, got %d", pending)
-	}
-}
-
 func TestPruneKeepsFlaggedHistory(t *testing.T) {
 	st := newTestStore(t, 10<<20, time.Hour)
 	ctx := context.Background()

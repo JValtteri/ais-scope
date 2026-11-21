@@ -64,10 +64,10 @@ jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vess
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
 jq -e 'has("count") and has("items")' "$TMP/anomalies.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/map/flags" >"$TMP/flags.json"
-jq -e 'has("count") and has("pending_count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
-jq -e 'all(.items[]; has("reviewed") and has("pending_count") and has("incidents"))' "$TMP/flags.json" >/dev/null
+jq -e 'has("count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
+jq -e 'all(.items[]; has("incidents") and has("points"))' "$TMP/flags.json" >/dev/null
 jq -e 'all(.items[].anomalies[]?; has("first_in_incident") and has("incident_key"))' "$TMP/flags.json" >/dev/null
-for path in /api/v1/admin/settings /api/v1/admin/db/prune /api/v1/admin/db/clear; do
+for path in /api/v1/admin/settings /api/v1/admin/db/prune /api/v1/admin/db/clear /api/v1/flags/230000001/review; do
   if curl -fsS "http://127.0.0.1:$PORT$path" >/dev/null 2>&1; then
     echo "admin endpoint $path is still exposed" >&2
     exit 1
