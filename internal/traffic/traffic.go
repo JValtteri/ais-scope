@@ -621,7 +621,14 @@ func (b *Buffer) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit
 	if at.IsZero() {
 		at = b.now().UTC()
 	}
-	stored, err := b.store.Latest(ctx, core.BBox{MinLon: -180, MinLat: -90, MaxLon: 180, MaxLat: 90}, at, loadLimit)
+	// The final bbox filter runs after this query, so the store must receive
+	// the caller's bbox. The limit must be bounded too: store.Latest sizes its
+	// result slices from it, and loadLimit would allocate ~176 MiB per poll.
+	sqlLimit := limit
+	if sqlLimit <= 0 {
+		sqlLimit = 1000
+	}
+	stored, err := b.store.Latest(ctx, bbox, at, sqlLimit)
 	if err != nil {
 		return nil, err
 	}

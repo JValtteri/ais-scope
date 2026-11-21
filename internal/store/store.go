@@ -427,8 +427,14 @@ ORDER BY event_ts DESC LIMIT ?`,
 	}
 	defer rows.Close()
 
-	fixes := make([]core.Fix, 0, limit)
-	ids := make([]any, 0, limit)
+	// The limit is a row cap, not a sizing hint for a huge buffer. Keep a
+	// modest initial capacity and let append grow it if needed.
+	prealloc := limit
+	if prealloc > 1024 {
+		prealloc = 1024
+	}
+	fixes := make([]core.Fix, 0, prealloc)
+	ids := make([]any, 0, prealloc)
 	for rows.Next() {
 		fix, err := scanFix(rows)
 		if err != nil {
