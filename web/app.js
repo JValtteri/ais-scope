@@ -80,16 +80,6 @@
     aboutToggle: document.getElementById("about-toggle"),
     aboutMenu: document.getElementById("about-menu"),
     aboutClose: document.getElementById("about-close"),
-    adminToggle: document.getElementById("admin-toggle"),
-    adminMenu: document.getElementById("admin-menu"),
-    adminMaxMB: document.getElementById("admin-max-mb"),
-    adminUnflaggedHours: document.getElementById("admin-unflagged-hours"),
-    adminFlaggedHours: document.getElementById("admin-flagged-hours"),
-    adminStatus: document.getElementById("admin-status"),
-    adminSave: document.getElementById("admin-save"),
-    adminPrune: document.getElementById("admin-prune"),
-    adminClear: document.getElementById("admin-clear"),
-    adminClose: document.getElementById("admin-close"),
   };
 
   const state = {
@@ -1195,26 +1185,21 @@
   el.aboutToggle.addEventListener("click", () => toggleAboutMenu(el.aboutMenu.hidden));
   el.aboutClose.addEventListener("click", () => toggleAboutMenu(false, true));
 
-  // --- admin settings -------------------------------------------------------
-  function fillAdminForm(settings) {
-    el.adminMaxMB.value = String(Math.round(settings.max_db_mb));
-    el.adminUnflaggedHours.value = String(Math.round(settings.unflagged_retention_hours));
-    el.adminFlaggedHours.value = String(Math.round(settings.flagged_retention_hours));
-  }
-
-  function adminBody() {
-    const body = {
-      max_db_mb: Number(el.adminMaxMB.value),
-      unflagged_retention_hours: Number(el.adminUnflaggedHours.value),
-      flagged_retention_hours: Number(el.adminFlaggedHours.value),
-    };
-    if (Object.values(body).some((value) => !Number.isFinite(value) || value <= 0)) {
-      throw new Error("All values must be positive numbers.");
+  document.addEventListener("pointerdown", (event) => {
+    if (!el.filterMenu.hidden && !el.filterMenu.contains(event.target) && !el.filterToggle.contains(event.target)) {
+      toggleFilterMenu(false);
     }
-    if (body.max_db_mb > 1000) throw new Error("Size limit cannot exceed 1000 MiB.");
-    return body;
-  }
+    if (!el.aboutMenu.hidden && !el.aboutMenu.contains(event.target) && !el.aboutToggle.contains(event.target)) {
+      toggleAboutMenu(false);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
+    else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
+  });
 
+  // --- live refresh ---------------------------------------------------------
   let refreshing = false;
   async function refreshData() {
     if (refreshing) return;
@@ -1236,90 +1221,6 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       refreshData().catch((err) => console.warn("live refresh failed", err));
-    }
-  });
-
-  function closeAdmin(returnFocus = true) {
-    el.adminMenu.hidden = true;
-    if (returnFocus) el.adminToggle.focus();
-  }
-
-  async function openAdmin() {
-    el.adminMenu.hidden = false;
-    el.adminStatus.textContent = "Loading settings…";
-    try {
-      fillAdminForm(await api("/api/v1/admin/settings"));
-      el.adminStatus.textContent = "";
-    } catch (err) {
-      el.adminStatus.textContent = err.message;
-    }
-    el.adminClose.focus();
-  }
-
-  el.adminToggle.addEventListener("click", () => {
-    if (el.adminMenu.hidden) openAdmin().catch((err) => { el.adminStatus.textContent = err.message; });
-    else closeAdmin();
-  });
-  el.adminClose.addEventListener("click", () => closeAdmin());
-  el.adminMenu.addEventListener("pointerdown", (event) => {
-    if (event.target === el.adminMenu) closeAdmin();
-  });
-  document.addEventListener("pointerdown", (event) => {
-    if (!el.filterMenu.hidden && !el.filterMenu.contains(event.target) && !el.filterToggle.contains(event.target)) {
-      toggleFilterMenu(false);
-    }
-    if (!el.aboutMenu.hidden && !el.aboutMenu.contains(event.target) && !el.aboutToggle.contains(event.target)) {
-      toggleAboutMenu(false);
-    }
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    if (!el.adminMenu.hidden) closeAdmin();
-    else if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
-    else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
-  });
-
-  el.adminSave.addEventListener("click", async () => {
-    el.adminStatus.textContent = "Saving…";
-    try {
-      const saved = await api("/api/v1/admin/settings", {
-        method: "PUT", body: JSON.stringify(adminBody()),
-      });
-      fillAdminForm(saved);
-      await refreshData();
-      el.adminStatus.textContent = "Settings saved. New limits apply on the next ingest or prune.";
-    } catch (err) {
-      el.adminStatus.textContent = err.message;
-    }
-  });
-  el.adminPrune.addEventListener("click", async () => {
-    el.adminStatus.textContent = "Pruning…";
-    try {
-      const result = await api("/api/v1/admin/db/prune", { method: "POST" });
-      await refreshData();
-      el.adminStatus.textContent = `Removed ${result.removed_positions} old positions.`;
-    } catch (err) {
-      el.adminStatus.textContent = err.message;
-    }
-  });
-  el.adminClear.addEventListener("click", async () => {
-    if (!window.confirm("Clear all stored positions, vessels and flags? Admin settings are kept.")) return;
-    el.adminStatus.textContent = "Clearing…";
-    try {
-      const result = await api("/api/v1/admin/db/clear", { method: "POST" });
-      state.selected = null;
-      state.track = [];
-      state.anomalies = [];
-      state.highlighted = null;
-      el.detail.hidden = true;
-      lastDetailMMSI = null;
-      saveState();
-      renderTrack();
-      await refreshData();
-      el.adminStatus.textContent =
-        `Cleared ${result.positions} positions, ${result.vessels} vessels, ${result.anomalies} flags.`;
-    } catch (err) {
-      el.adminStatus.textContent = err.message;
     }
   });
 

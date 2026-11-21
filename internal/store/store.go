@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -79,30 +78,11 @@ CREATE TABLE IF NOT EXISTS anomaly (
 );
 CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
 CREATE INDEX IF NOT EXISTS anomaly_mmsi_idx ON anomaly(mmsi);
-
-CREATE TABLE IF NOT EXISTS setting (
-    key         TEXT PRIMARY KEY,
-    value       TEXT NOT NULL,
-    updated_at  INTEGER NOT NULL
-);
 `
 
-const (
-	// DefaultFlaggedRetention keeps tracks with review flags for a year. It is
-	// only reached through the admin settings; unflagged history is shorter.
-	DefaultFlaggedRetention = 365 * 24 * time.Hour
-
-	settingMaxDBBytes         = "max_db_bytes"
-	settingUnflaggedRetention = "unflagged_retention_seconds"
-	settingFlaggedRetention   = "flagged_retention_seconds"
-)
-
-// Settings are the runtime-adjustable storage policies exposed to the admin UI.
-type Settings struct {
-	MaxDBBytes         int64
-	UnflaggedRetention time.Duration
-	FlaggedRetention   time.Duration
-}
+// DefaultFlaggedRetention keeps tracks with review flags for a year; unflagged
+// history uses the shorter retention supplied to Open.
+const DefaultFlaggedRetention = 365 * 24 * time.Hour
 
 // Store is a single-file, size-bounded store.
 type Store struct {
@@ -158,22 +138,15 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
-	if err := s.seedSettings(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("seed settings: %w", err)
-	}
-	// Admin settings can lower the cap below the CLI default; use the persisted
-	// value after reopening so the WAL budget matches the enforced limit.
-	cfg, err := s.Settings(context.Background())
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("load settings: %w", err)
-	}
-	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA journal_size_limit = %d", journalLimit(cfg.MaxDBBytes))); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("PRAGMA journal_size_limit: %w", err)
-	}
 	return s, nil
+}
+
+// unflaggedRetention is the retention supplied at open time, with a POC default.
+func (s *Store) unflaggedRetention() time.Duration {
+	if s.retention > 0 {
+		return s.retention
+	}
+	return 24 * time.Hour
 }
 
 func journalLimit(maxBytes int64) int64 {
@@ -230,21 +203,6 @@ func (s *Store) tableColumns(table string) (map[string]bool, error) {
 		out[name] = true
 	}
 	return out, rows.Err()
-}
-
-// seedSettings persists the CLI defaults once. Admin changes survive restarts
-// because INSERT OR IGNORE leaves an existing setting untouched.
-func (s *Store) seedSettings() error {
-	unflagged := s.retention
-	if unflagged <= 0 {
-		unflagged = 24 * time.Hour
-	}
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO setting (key, value, updated_at) VALUES
-		(?, ?, ?), (?, ?, ?), (?, ?, ?)`,
-		settingMaxDBBytes, strconv.FormatInt(s.maxBytes, 10), time.Now().UnixMilli(),
-		settingUnflaggedRetention, strconv.FormatInt(int64(unflagged.Seconds()), 10), time.Now().UnixMilli(),
-		settingFlaggedRetention, strconv.FormatInt(int64(DefaultFlaggedRetention.Seconds()), 10), time.Now().UnixMilli())
-	return err
 }
 
 // Close checkpoints the WAL into the main file so a clean shutdown leaves a
@@ -617,94 +575,6 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 	return state, nil
 }
 
-// Settings returns the persisted admin settings, falling back to the values
-// supplied when the store was opened for keys that have never been written.
-func (s *Store) Settings(ctx context.Context) (Settings, error) {
-	cfg := Settings{
-		MaxDBBytes:         s.maxBytes,
-		UnflaggedRetention: s.retention,
-		FlaggedRetention:   DefaultFlaggedRetention,
-	}
-	if cfg.UnflaggedRetention <= 0 {
-		cfg.UnflaggedRetention = 24 * time.Hour
-	}
-	for _, key := range []string{settingMaxDBBytes, settingUnflaggedRetention, settingFlaggedRetention} {
-		raw, ok, err := s.settingValue(ctx, key)
-		if err != nil {
-			return cfg, err
-		}
-		if !ok {
-			continue
-		}
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			return cfg, fmt.Errorf("invalid setting %s: %w", key, err)
-		}
-		switch key {
-		case settingMaxDBBytes:
-			cfg.MaxDBBytes = n
-		case settingUnflaggedRetention:
-			cfg.UnflaggedRetention = time.Duration(n) * time.Second
-		case settingFlaggedRetention:
-			cfg.FlaggedRetention = time.Duration(n) * time.Second
-		}
-	}
-	return cfg, nil
-}
-
-func (s *Store) settingValue(ctx context.Context, key string) (string, bool, error) {
-	var value string
-	err := s.db.QueryRowContext(ctx, "SELECT value FROM setting WHERE key = ?", key).Scan(&value)
-	if err == sql.ErrNoRows {
-		return "", false, nil
-	}
-	return value, err == nil, err
-}
-
-// UpdateSettings validates and persists admin changes. The byte ceiling is
-// capped at the same 1 GiB absolute maximum as the CLI flag.
-func (s *Store) UpdateSettings(ctx context.Context, cfg Settings) (Settings, error) {
-	if cfg.MaxDBBytes < 1<<20 || cfg.MaxDBBytes > 1000<<20 {
-		return Settings{}, fmt.Errorf("max_db_bytes must be between 1 and 1000 MiB")
-	}
-	if cfg.UnflaggedRetention <= 0 || cfg.FlaggedRetention <= 0 {
-		return Settings{}, fmt.Errorf("retention values must be positive")
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Settings{}, err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)
-ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
-	if err != nil {
-		return Settings{}, err
-	}
-	defer stmt.Close()
-	now := time.Now().UnixMilli()
-	rows := []struct {
-		key   string
-		value string
-	}{
-		{settingMaxDBBytes, strconv.FormatInt(cfg.MaxDBBytes, 10)},
-		{settingUnflaggedRetention, strconv.FormatInt(int64(cfg.UnflaggedRetention.Seconds()), 10)},
-		{settingFlaggedRetention, strconv.FormatInt(int64(cfg.FlaggedRetention.Seconds()), 10)},
-	}
-	for _, row := range rows {
-		if _, err := stmt.ExecContext(ctx, row.key, row.value, now); err != nil {
-			return Settings{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Settings{}, err
-	}
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d", journalLimit(cfg.MaxDBBytes))); err != nil {
-		return Settings{}, err
-	}
-	return cfg, nil
-}
-
 // SetAnomaliesReviewed marks every finding for an MMSI reviewed or pending.
 // Newly stored anomalies have a NULL reviewed_at, so a fresh event reopens the
 // track without any extra bookkeeping.
@@ -721,54 +591,13 @@ func (s *Store) SetAnomaliesReviewed(ctx context.Context, mmsi int64, reviewed b
 	return int(n), nil
 }
 
-// ClearResult reports how much data an admin cleared.
-type ClearResult struct {
-	Positions int64
-	Vessels   int64
-	Anomalies int64
-}
-
-// Clear removes all operational data but keeps the admin settings.
-func (s *Store) Clear(ctx context.Context) (ClearResult, error) {
-	var result ClearResult
-	counts := []struct {
-		query string
-		dest  *int64
-	}{
-		{"SELECT COUNT(*) FROM position", &result.Positions},
-		{"SELECT COUNT(*) FROM vessel", &result.Vessels},
-		{"SELECT COUNT(*) FROM anomaly", &result.Anomalies},
-	}
-	for _, c := range counts {
-		if err := s.db.QueryRowContext(ctx, c.query).Scan(c.dest); err != nil {
-			return result, err
-		}
-	}
-	for _, table := range []string{"position", "anomaly", "vessel", "ingest_state"} {
-		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table); err != nil {
-			return result, err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		return result, err
-	}
-	if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
 // Prune enforces retention and the byte cap. Tracks with a review flag keep
-// their full history until they pass the (admin-adjustable, one-year default)
-// flagged retention. Unflagged tracks use the shorter retention.
+// their full history for one year. Unflagged tracks use the shorter retention
+// supplied to Open.
 func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
-	cfg, err := s.Settings(ctx)
-	if err != nil {
-		return 0, err
-	}
 	now = now.UTC()
-	unflaggedCutoff := now.Add(-cfg.UnflaggedRetention).UnixMilli()
-	flaggedCutoff := now.Add(-cfg.FlaggedRetention).UnixMilli()
+	unflaggedCutoff := now.Add(-s.unflaggedRetention()).UnixMilli()
+	flaggedCutoff := now.Add(-DefaultFlaggedRetention).UnixMilli()
 
 	// Once a finding is older than the flagged retention it no longer protects
 	// the vessel's history.
@@ -785,10 +614,10 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 	}
 	removed, _ := res.RowsAffected()
 
-	target := int64(float64(cfg.MaxDBBytes) * 0.8)
+	target := int64(float64(s.maxBytes) * 0.8)
 	for {
 		size, err := s.fileSize()
-		if err != nil || size <= cfg.MaxDBBytes {
+		if err != nil || size <= s.maxBytes {
 			return int(removed), err
 		}
 		// Prefer unflagged history when the hard cap forces an early deletion.
@@ -822,10 +651,10 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 				return int(removed), err
 			}
 			size, err := s.fileSize()
-			if err != nil || size <= cfg.MaxDBBytes {
+			if err != nil || size <= s.maxBytes {
 				return int(removed), err
 			}
-			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, cfg.MaxDBBytes)
+			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
 		}
 		if err := s.incrementalVacuum(ctx); err != nil {
 			return int(removed), err
@@ -867,14 +696,10 @@ func (s *Store) incrementalVacuum(ctx context.Context) error {
 
 // Stats reports bounded counters for /health.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
-	cfg, err := s.Settings(ctx)
-	if err != nil {
-		return Stats{}, err
-	}
 	stats := Stats{
-		MaxDBBytes:        cfg.MaxDBBytes,
-		RetentionH:        cfg.UnflaggedRetention.Hours(),
-		FlaggedRetentionH: cfg.FlaggedRetention.Hours(),
+		MaxDBBytes:        s.maxBytes,
+		RetentionH:        s.unflaggedRetention().Hours(),
+		FlaggedRetentionH: DefaultFlaggedRetention.Hours(),
 	}
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
 		return stats, err

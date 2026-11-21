@@ -221,7 +221,7 @@ func TestMapFlagsEndpoint(t *testing.T) {
 	}
 }
 
-func TestReviewAndAdminEndpoints(t *testing.T) {
+func TestReviewEndpoint(t *testing.T) {
 	s, _ := testServer(t)
 	_, flags := get(t, s, "/api/v1/map/flags")
 	if flags["pending_count"] != float64(1) {
@@ -242,34 +242,25 @@ func TestReviewAndAdminEndpoints(t *testing.T) {
 		t.Fatalf("reviewed flag state = %+v / %+v", flags, item)
 	}
 
-	code, settings := get(t, s, "/api/v1/admin/settings")
-	if code != http.StatusOK || settings["max_db_mb"] != float64(10) {
-		t.Fatalf("settings = %d %+v", code, settings)
-	}
-	if settings["flagged_retention_hours"] != float64(8760) {
-		t.Fatalf("flagged retention = %v", settings["flagged_retention_hours"])
-	}
-	code, settings = request(t, s, http.MethodPut, "/api/v1/admin/settings",
-		`{"max_db_mb":20,"unflagged_retention_hours":48,"flagged_retention_hours":8760}`)
-	if code != http.StatusOK || settings["max_db_mb"] != float64(20) {
-		t.Fatalf("update settings = %d %+v", code, settings)
-	}
-	_, health := get(t, s, "/api/v1/health")
-	if health["store"].(map[string]any)["max_db_bytes"] != float64(20<<20) {
-		t.Fatalf("health did not reflect new cap: %+v", health["store"])
-	}
+}
 
-	code, pruned := request(t, s, http.MethodPost, "/api/v1/admin/db/prune", "")
-	if code != http.StatusOK || pruned["removed_positions"] == nil {
-		t.Fatalf("prune = %d %+v", code, pruned)
-	}
-	code, cleared := request(t, s, http.MethodPost, "/api/v1/admin/db/clear", "")
-	if code != http.StatusOK || cleared["positions"] != float64(3) {
-		t.Fatalf("clear = %d %+v", code, cleared)
-	}
-	_, health = get(t, s, "/api/v1/health")
-	if health["store"].(map[string]any)["positions"] != float64(0) {
-		t.Fatalf("clear did not remove positions: %+v", health["store"])
+func TestAdminEndpointsRemoved(t *testing.T) {
+	s, _ := testServer(t)
+	for _, tc := range []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/api/v1/admin/settings"},
+		{http.MethodPut, "/api/v1/admin/settings"},
+		{http.MethodPost, "/api/v1/admin/db/prune"},
+		{http.MethodPost, "/api/v1/admin/db/clear"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s: code=%d body=%s; admin endpoints must stay unavailable",
+				tc.method, tc.path, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -293,9 +284,6 @@ func TestInvalidRequests(t *testing.T) {
 		method, path, body string
 	}{
 		{http.MethodPost, "/api/v1/flags/not-a-number/review", "{}"},
-		{http.MethodPut, "/api/v1/admin/settings", `{"max_db_mb":0}`},
-		{http.MethodPut, "/api/v1/admin/settings", `{"max_db_mb":10,"unflagged_retention_hours":1,"flagged_retention_hours":0}`},
-		{http.MethodPut, "/api/v1/admin/settings", `not json`},
 	}
 	for _, tc := range writes {
 		code, body := request(t, s, tc.method, tc.path, tc.body)

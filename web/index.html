@@ -16,7 +16,6 @@
       <div id="health" class="health">Loading health…</div>
       <button id="about-toggle" class="icon-button" type="button" title="About this data"
               aria-label="About this data" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
-      <button id="admin-toggle" type="button" aria-haspopup="dialog">DB settings</button>
       <div id="about-menu" class="menu about-menu" hidden>
         <div class="menu-title">About this data</div>
         <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
@@ -138,26 +137,6 @@
       </aside>
     </section>
   </main>
-
-  <div id="admin-menu" class="modal" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-title">
-      <h2 id="admin-title">Database settings</h2>
-      <p class="muted">Changes are stored in this database and survive restarts.</p>
-      <div class="filter-grid">
-        <label>Size limit (MiB) <input id="admin-max-mb" type="number" min="1" max="1000" step="1"></label>
-        <label>Keep unflagged history (hours) <input id="admin-unflagged-hours" type="number" min="1" step="1"></label>
-      </div>
-      <label>Keep flagged history (hours) <input id="admin-flagged-hours" type="number" min="1" step="1"></label>
-      <p class="muted">Flagged tracks default to one year and keep all positions until that limit is reached.</p>
-      <div id="admin-status" class="admin-status" role="status" aria-live="polite"></div>
-      <div class="menu-actions">
-        <button id="admin-save" type="button">Save settings</button>
-        <button id="admin-prune" type="button">Prune now</button>
-        <button id="admin-clear" type="button" class="danger">Clear database</button>
-        <button id="admin-close" type="button">Close</button>
-      </div>
-    </div>
-  </div>
 
   <footer>
     <span>AIS Scope POC · offline basemap · database and RAM capped locally at 100 MiB by default · map view saved in this browser</span>

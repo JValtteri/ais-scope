@@ -67,14 +67,13 @@ curl -fsS "http://127.0.0.1:$PORT/api/v1/map/flags" >"$TMP/flags.json"
 jq -e 'has("count") and has("pending_count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
 jq -e 'all(.items[]; has("reviewed") and has("pending_count") and has("incidents"))' "$TMP/flags.json" >/dev/null
 jq -e 'all(.items[].anomalies[]?; has("first_in_incident") and has("incident_key"))' "$TMP/flags.json" >/dev/null
-curl -fsS "http://127.0.0.1:$PORT/api/v1/admin/settings" >"$TMP/settings.json"
-jq -e '.max_db_mb == 50 and .unflagged_retention_hours == 72 and .flagged_retention_hours == 8760' "$TMP/settings.json" >/dev/null
-if curl -fsS -X PUT -H 'Content-Type: application/json' \
-    -d '{"max_db_mb":0}' \
-    "http://127.0.0.1:$PORT/api/v1/admin/settings" >/dev/null 2>&1; then
-  echo "invalid admin settings were accepted" >&2
-  exit 1
-fi
+for path in /api/v1/admin/settings /api/v1/admin/db/prune /api/v1/admin/db/clear; do
+  if curl -fsS "http://127.0.0.1:$PORT$path" >/dev/null 2>&1; then
+    echo "admin endpoint $path is still exposed" >&2
+    exit 1
+  fi
+done
+jq -e '.store.max_db_bytes == 52428800 and .store.retention_hours == 72 and .store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/data/baltic_land.geojson" >"$TMP/land.json"
 jq -e '(.features | length) > 0' "$TMP/land.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" >"$TMP/index.html"
@@ -88,7 +87,6 @@ grep -q "track-hits" "$TMP/index.html"
 grep -q "xMidYMid meet" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
 grep -q "filter-menu" "$TMP/index.html"
-grep -q "admin-menu" "$TMP/index.html"
 grep -q "about-toggle" "$TMP/index.html"
 grep -q "about-menu" "$TMP/index.html"
 grep -q "dismiss-incidents" "$TMP/index.html"
@@ -115,7 +113,6 @@ grep -q "renderCities" web/app.js
 grep -q "timeZoneName" web/app.js
 grep -q "STALE_SECONDS" web/app.js
 grep -q "scrollIntoView" web/app.js
-grep -q "/api/v1/admin/settings" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"

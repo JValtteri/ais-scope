@@ -242,22 +242,6 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .anomaly-list .code { color: var(--warning); font-weight: 600; }
 .anomaly-list .evidence { color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .attribution { color: var(--muted); font-size: .78rem; }
-.admin-status { min-height: 1.2rem; font-size: .8rem; color: var(--accent-bright); }
-button.danger { border-color: var(--danger); color: var(--danger); }
-.modal {
-  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center;
-  background: rgba(3, 9, 14, .7); padding: 1rem;
-}
-.modal[hidden] { display: none; }
-.modal-card {
-  width: min(30rem, 100%); background: var(--panel); border: 1px solid var(--line);
-  border-radius: 10px; padding: 1.1rem; box-shadow: 0 20px 60px rgba(0, 0, 0, .6);
-}
-.modal-card label { display: block; font-size: .8rem; color: var(--muted); margin-bottom: .7rem; }
-.modal-card input {
-  display: block; width: 100%; margin-top: .2rem; padding: .35rem .45rem;
-  background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 5px;
-}
 footer { padding: .75rem 1.25rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
 
 /* A zoomed viewBox must not magnify strokes or marker outlines. */

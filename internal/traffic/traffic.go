@@ -548,30 +548,6 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 	return written, nil
 }
 
-// Clear removes both disk and RAM data.
-func (b *Buffer) Clear(ctx context.Context) (store.ClearResult, error) {
-	result, err := b.store.Clear(ctx)
-	if err != nil {
-		return result, err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.latest = map[int64]core.Fix{}
-	b.history = map[int64][]core.Fix{}
-	b.recent = map[int64][]core.Fix{}
-	b.lastRecorded = map[int64]time.Time{}
-	b.savedCode = map[int64]string{}
-	b.savedAt = map[int64]time.Time{}
-	b.pendingCode = map[int64]string{}
-	b.currentIncident = map[int64]int64{}
-	b.cleanSince = map[int64]bool{}
-	b.flagged = map[int64]bool{}
-	b.anomalies = nil
-	b.incidentSeq = 0
-	b.ramBytes = 0
-	return result, nil
-}
-
 // MarkReviewed updates stored and pending findings together.
 func (b *Buffer) MarkReviewed(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
 	n, err := b.store.SetAnomaliesReviewed(ctx, mmsi, reviewed)

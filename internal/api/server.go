@@ -58,10 +58,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/anomalies", s.anomalies)
 	mux.HandleFunc("GET /api/v1/map/flags", s.flags)
 	mux.HandleFunc("POST /api/v1/flags/{mmsi}/review", s.markReviewed)
-	mux.HandleFunc("GET /api/v1/admin/settings", s.getAdminSettings)
-	mux.HandleFunc("PUT /api/v1/admin/settings", s.putAdminSettings)
-	mux.HandleFunc("POST /api/v1/admin/db/prune", s.adminPrune)
-	mux.HandleFunc("POST /api/v1/admin/db/clear", s.adminClear)
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -419,82 +415,6 @@ func (s *Server) markReviewed(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) getAdminSettings(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.Settings(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	stats, err := s.store.Stats(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	payload := adminSettingsJSON(cfg)
-	payload["db_bytes"] = stats.DBBytes
-	writeJSON(w, http.StatusOK, payload)
-}
-
-func (s *Server) putAdminSettings(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		MaxDBMB                 float64 `json:"max_db_mb"`
-		UnflaggedRetentionHours float64 `json:"unflagged_retention_hours"`
-		FlaggedRetentionHours   float64 `json:"flagged_retention_hours"`
-	}
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if body.MaxDBMB <= 0 || body.MaxDBMB > 1000 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("max_db_mb must be between 1 and 1000"))
-		return
-	}
-	if body.UnflaggedRetentionHours <= 0 || body.FlaggedRetentionHours <= 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("retention hours must be positive"))
-		return
-	}
-	cfg := store.Settings{
-		MaxDBBytes:         int64(body.MaxDBMB * float64(1<<20)),
-		UnflaggedRetention: time.Duration(body.UnflaggedRetentionHours * float64(time.Hour)),
-		FlaggedRetention:   time.Duration(body.FlaggedRetentionHours * float64(time.Hour)),
-	}
-	saved, err := s.store.UpdateSettings(r.Context(), cfg)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, adminSettingsJSON(saved))
-}
-
-func (s *Server) adminPrune(w http.ResponseWriter, r *http.Request) {
-	removed, err := s.store.Prune(r.Context(), s.now())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"removed_positions": removed})
-}
-
-func (s *Server) adminClear(w http.ResponseWriter, r *http.Request) {
-	result, err := s.clearData(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"positions": result.Positions, "vessels": result.Vessels, "anomalies": result.Anomalies,
-	})
-}
-
-func adminSettingsJSON(cfg store.Settings) map[string]any {
-	return map[string]any{
-		"max_db_bytes":              cfg.MaxDBBytes,
-		"max_db_mb":                 float64(cfg.MaxDBBytes) / float64(1<<20),
-		"unflagged_retention_hours": cfg.UnflaggedRetention.Hours(),
-		"flagged_retention_hours":   cfg.FlaggedRetention.Hours(),
-	}
-}
-
 // --- live view helpers ------------------------------------------------------
 // Each helper falls back to disk when no traffic buffer is attached, which
 // keeps the handlers usable in tests that seed the store directly.
@@ -543,13 +463,6 @@ func (s *Server) applyReview(ctx context.Context, mmsi int64, reviewed bool) (in
 		return s.traffic.MarkReviewed(ctx, mmsi, reviewed)
 	}
 	return s.store.SetAnomaliesReviewed(ctx, mmsi, reviewed)
-}
-
-func (s *Server) clearData(ctx context.Context) (store.ClearResult, error) {
-	if s.traffic != nil {
-		return s.traffic.Clear(ctx)
-	}
-	return s.store.Clear(ctx)
 }
 
 func incidentKey(a core.Anomaly) string {

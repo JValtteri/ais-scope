@@ -77,19 +77,17 @@ review list under vessel details shows only the first flag of each incident.
 
 The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
 for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
-their history for one year by default. Data is pruned after each ingest batch,
-and the admin UI can change the limits, prune immediately, or clear the database.
-WAL journaling keeps committed data durable across restarts; the byte budget
-counts the database and its WAL/shared-memory files. The one-shot `ingest`
-command flushes before exiting because it has no long-running shutdown.
+their history for one year. These limits are set with CLI flags only; there is
+no runtime settings endpoint or admin UI. Data is pruned after each ingest
+batch. WAL journaling keeps committed data durable across restarts; the byte
+budget counts the database and its WAL/shared-memory files. The one-shot
+`ingest` command flushes before exiting because it has no long-running shutdown.
 
 API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response). Review/admin endpoints are
-`POST /api/v1/flags/{mmsi}/review`, `GET`/`PUT /api/v1/admin/settings`,
-`POST /api/v1/admin/db/prune`, and `POST /api/v1/admin/db/clear`. They have no
-auth layer in this offline POC.
+geometry for the map, in one bounded response). The only write endpoint is
+`POST /api/v1/flags/{mmsi}/review`. It has no auth layer in this offline POC.
 
 ### POC map UI
 
@@ -125,10 +123,9 @@ The UI has no build step, CDN, or external tiles:
   browser's local timezone; today's date and seconds are omitted and playhead
   ticks show only the clock time. API payloads remain UTC.
 - The compact header shows labelled database and RAM usage bars with their
-  current size and cap beside the DB settings button; data-source details live
-  behind the ⓘ button. DB settings are stored in the database and survive
-  restarts; flagged history defaults to one year, while unflagged history uses
-  the shorter retention.
+  current size and cap; data-source details live behind the ⓘ button. Storage
+  limits come from CLI flags; flagged history defaults to one year, while
+  unflagged history uses the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 

@@ -289,58 +289,21 @@ func TestPruneKeepsFlaggedHistory(t *testing.T) {
 		t.Fatalf("unflagged track should be pruned: %+v, err = %v", tracks, err)
 	}
 
-	cfg, err := st.Settings(ctx)
-	if err != nil {
+	// History older than the one-year flagged retention is pruned even when it
+	// carries a flag; the recent flagged fix is kept.
+	ancient := now.Add(-400 * 24 * time.Hour)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000001, -400*24*time.Hour, 60, 24)}); err != nil {
 		t.Fatal(err)
 	}
-	cfg.FlaggedRetention = time.Hour
-	if _, err := st.UpdateSettings(ctx, cfg); err != nil {
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{testAnomaly(230000001, ancient, "TELEPORT")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Prune(ctx, now); err != nil {
 		t.Fatal(err)
 	}
 	tracks, err = st.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 10)
-	if err != nil || len(tracks) != 0 {
-		t.Fatalf("flagged track should expire after admin retention: %+v, err = %v", tracks, err)
-	}
-}
-
-func TestAdminSettingsPersistAndClearKeepsThem(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "settings.db")
-	st, err := Open(path, 10<<20, 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	want := Settings{
-		MaxDBBytes:         20 << 20,
-		UnflaggedRetention: 48 * time.Hour,
-		FlaggedRetention:   30 * 24 * time.Hour,
-	}
-	if _, err := st.UpdateSettings(ctx, want); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000001, 0, 60, 24)}); err != nil {
-		t.Fatal(err)
-	}
-	cleared, err := st.Clear(ctx)
-	if err != nil || cleared.Positions != 1 {
-		t.Fatalf("clear = %+v, err = %v", cleared, err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Different CLI defaults on reopen must not overwrite persisted admin values.
-	reopened, err := Open(path, 10<<20, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	got, err := reopened.Settings(ctx)
-	if err != nil || got != want {
-		t.Fatalf("settings after reopen = %+v, err = %v; want %+v", got, err, want)
+	if err != nil || len(tracks) != 1 {
+		t.Fatalf("only the recent flagged track should be kept: %+v, err = %v", tracks, err)
 	}
 }
 

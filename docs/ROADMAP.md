@@ -58,12 +58,11 @@ review ergonomics: clicking a selected track fits it in the map using
 aspect-correct screen-to-viewBox geometry; the playhead has time and flag ticks;
 the map has offline city labels and a filter menu; flagged tracks have distinct
 pending/reviewed styling and a Mark reviewed action; and the database health
-indicator is a bar. Admin settings are persisted in SQLite (size limit,
-unflagged retention, and flagged retention, with a one-year default for flagged
-history) and exposed through read/update/prune/clear endpoints. Tracks with a
-flag keep their positions until their flagged retention expires or an admin
-clears them; a new flag reopens a reviewed track as pending. All of this is
-still offline and has no auth layer — admin endpoints are POC tools only.
+indicator is a bar. Storage limits are supplied through CLI flags (size limit,
+unflagged retention, and a one-year default for flagged history); no runtime
+settings or admin endpoints are exposed. Tracks with a flag keep their
+positions until their flagged retention expires; a new flag reopens a reviewed
+track as pending. All of this is still offline and has no auth layer.
 
 A small follow-up restores the original ship marker size in wide letterboxed
 map containers, changes the default serve polling interval to one minute, logs
@@ -73,8 +72,8 @@ API timestamps remain UTC.
 
 A further UI pass drops today's date from displayed timestamps, removes zone
 labels from playhead ticks, shortens the stale-marker threshold from 10 minutes
-to 5 minutes, compresses the header into one row with the DB settings button
-beside the health summary, moves data-source notes behind an ⓘ popover, and
+to 5 minutes, compresses the header into one row with the health summary and
+ⓘ popover, and
 scrolls the sidebar to Vessel detail when a new track is selected.
 
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
