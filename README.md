@@ -94,7 +94,8 @@ cannot modify the database, so no auth layer is needed in this offline POC.
 The UI has no build step, CDN, or external tiles:
 
 - Pan by dragging, zoom with the wheel, `+`/`−` buttons, or keyboard arrows;
-  `0` resets the view. Vessel markers, flags and labels keep a constant screen
+  `0` resets the view. Manual zoom goes roughly five button steps closer than
+  the track-fit limit. Vessel markers, flags and labels keep a constant screen
   size while zooming, so dense traffic stays readable. The view, selected
   vessel, and playhead position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
@@ -113,8 +114,9 @@ The UI has no build step, CDN, or external tiles:
   shows the vessel's position report at that time, with a warning that the fix is
   historical; the Prev/Next buttons step through the track and **Back to latest**
   returns to the current position. Details are grouped into Identity, Vessel,
-  Voyage and Position report sections. Clicking empty map space or pressing Esc
-  clears the current selection.
+  Position report and Voyage sections, laid out in two columns when the sidebar
+  has room. Speed/course and coordinates lead each position report. Clicking empty
+  map space or pressing Esc clears the current selection.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Use
   **Dismiss** in the vessel's incident list to review them. Review decisions are
@@ -228,7 +230,7 @@ This is documented in detail in [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md).
 - **Photos**: only images with recorded license and attribution (Wikimedia
   Commons, public domain, or explicitly licensed community uploads).
 
-Attribution strings are shown in the map footer and in an "About data" panel.
+Attribution strings are shown in the "About data" panel.
 
 ## Non-goals for v1
 

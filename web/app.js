@@ -12,6 +12,10 @@
   ];
   const W = 800;
   const H = 600;
+  // Manual zoom can go roughly five 1.3x button steps closer than the old floor.
+  const MIN_VIEW_W = 5;
+  // Auto-fitting a track keeps a little context instead of zooming to the manual limit.
+  const TRACK_FIT_MIN_W = 20;
   // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
   const LIVE_REFRESH_MS = 5000;
@@ -190,7 +194,7 @@
 
   function clampView() {
     const v = state.view;
-    v.w = Math.max(20, Math.min(W * 2, v.w));
+    v.w = Math.max(MIN_VIEW_W, Math.min(W * 2, v.w));
     v.h = v.w * (H / W);
     v.x = Math.max(-40, Math.min(W - v.w + 40, v.x));
     v.y = Math.max(-40, Math.min(H - v.h + 40, v.y));
@@ -233,7 +237,7 @@
     const anchor = clientX === undefined
       ? { x: v.x + v.w / 2, y: v.y + v.h / 2 }
       : clientToView(clientX, clientY);
-    const newW = Math.max(20, Math.min(W * 2, v.w * factor));
+    const newW = Math.max(MIN_VIEW_W, Math.min(W * 2, v.w * factor));
     const newH = newW * H / W;
     const fx = (anchor.x - v.x) / v.w;
     const fy = (anchor.y - v.y) / v.h;
@@ -265,7 +269,7 @@
 
   // Zoom as far in as possible while keeping the whole selected track visible.
   // The only padding is a small margin so markers at the ends stay on screen;
-  // the lower width bound matches clampView's maximum zoom level.
+  // the lower width bound keeps auto-fit wider than the manual zoom limit.
   function fitTrack() {
     if (!state.track.length) return;
     const points = state.track.map((p) => project(Number(p[0]), Number(p[1])));
@@ -279,7 +283,7 @@
     const padY = Math.max(spanY * 0.06, H * 0.004);
     const widthX = spanX + 2 * padX;
     const widthY = (spanY + 2 * padY) * W / H;
-    const w = Math.max(20, Math.min(W, Math.max(widthX, widthY)));
+    const w = Math.max(TRACK_FIT_MIN_W, Math.min(W, Math.max(widthX, widthY)));
     const h = w * H / W;
     state.view = {
       x: (minX + maxX) / 2 - w / 2,
@@ -922,19 +926,19 @@
     if (point) {
       const ts = Number(point[2]);
       return [
-        ["Time", fmtTime(ts)],
-        ["Position age", fmtAge(ts)],
         ["Speed / course", `${fmtNum(point[3])} kn / ${fmtNum(point[4])}°`],
         ["Coordinates", `${fmtNum(Number(point[1]), 5)}, ${fmtNum(Number(point[0]), 5)}`],
+        ["Time", fmtTime(ts)],
+        ["Position age", fmtAge(ts)],
         ["Track point", `${state.selectedPoint + 1} of ${state.track.length}`],
       ];
     }
     const fix = state.detail.fix;
     return [
-      ["Time", fmtTime(fix?.event_ts)],
-      ["Position age", fmtAge(fix?.event_ts)],
       ["Speed / course", `${fmtNum(fix?.sog_kn)} kn / ${fmtNum(fix?.cog_deg)}°`],
       ["Coordinates", fix ? `${fmtNum(fix.lat, 5)}, ${fmtNum(fix.lon, 5)}` : "—"],
+      ["Time", fmtTime(fix?.event_ts)],
+      ["Position age", fmtAge(fix?.event_ts)],
     ];
   }
 
@@ -950,6 +954,7 @@
         ["IMO", vessel.imo ?? "—"],
         ["Callsign", vessel.call_sign || "—"],
       ]],
+      [historical ? "Historical position report" : "Latest position report", positionFields()],
       ["Vessel", [
         ["Ship type", `${vessel.ship_type_label} (${vessel.ship_type ?? "—"})`],
         ["Length / beam (m)", `${fmtNum(vessel.length_m)} / ${fmtNum(vessel.beam_m)}`],
@@ -959,7 +964,6 @@
         ["Destination", vessel.destination || "—"],
         ["Track points", state.track.length],
       ]],
-      [historical ? "Historical position report" : "Latest position report", positionFields()],
     ];
     el.detailFields.innerHTML = groups
       .map(([title, fields]) =>
@@ -1120,11 +1124,11 @@
         class: "current-position",
         transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)}) scale(${s.toFixed(4)})`,
       });
-      group.append(svg("circle", { cx: 0, cy: 0, r: 5, class: "current-ring" }));
-      group.append(svg("circle", { cx: 0, cy: 0, r: 3.5, class: "current-dot" }));
-      group.append(svg("line", { x1: -10, y1: 0, x2: -5, y2: 0, class: "current-cross" }));
-      group.append(svg("line", { x1: 5, y1: 0, x2: 10, y2: 0, class: "current-cross" }));
-      group.append(svg("text", { x: 10, y: -8, class: "current-label" }, `MMSI ${state.selected}`));
+      group.append(svg("circle", { cx: 0, cy: 0, r: 10, class: "current-ring" }));
+      group.append(svg("circle", { cx: 0, cy: 0, r: 6, class: "current-dot" }));
+      group.append(svg("line", { x1: -18, y1: 0, x2: -12, y2: 0, class: "current-cross" }));
+      group.append(svg("line", { x1: 12, y1: 0, x2: 18, y2: 0, class: "current-cross" }));
+      group.append(svg("text", { x: 16, y: -12, class: "current-label" }, `MMSI ${state.selected}`));
       group.addEventListener("click", (event) => {
         event.stopPropagation();
         if (!ignoreClick) showLatestPoint();

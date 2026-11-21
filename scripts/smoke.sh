@@ -86,6 +86,10 @@ grep -q "detector-catalog" "$TMP/index.html"
 grep -q "track-hits" "$TMP/index.html"
 grep -q "track-points" "$TMP/index.html"
 grep -q "filter-max-age" "$TMP/index.html"
+if grep -q "<footer>" "$TMP/index.html"; then
+  echo "footer should be removed" >&2
+  exit 1
+fi
 grep -q "point-latest" "$TMP/index.html"
 grep -q "past-position-warning" "$TMP/index.html"
 grep -q "xMidYMid meet" "$TMP/index.html"
@@ -99,6 +103,7 @@ grep -q "loadDetectorCatalog" web/app.js
 grep -q "LIVE_REFRESH_MS" web/app.js
 grep -q "filter-type-list" "$TMP/index.html"
 grep -q "meter-value" web/styles.css
+grep -q "height: calc(100vh - 3rem)" web/styles.css
 grep -q "selected-track.stale" web/styles.css
 grep -q "vessel-marker.stale .vessel-shape { fill-opacity" web/styles.css
 grep -q "non-scaling-stroke" web/styles.css
@@ -119,6 +124,7 @@ grep -q "timeZoneName" web/app.js
 grep -q "STALE_SECONDS" web/app.js
 grep -q "selectTrackPoint" web/app.js
 grep -q "function deselect" web/app.js
+grep -q "MIN_VIEW_W" web/app.js
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
