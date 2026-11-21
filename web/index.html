@@ -47,9 +47,10 @@
         <div id="filter-menu" class="menu filter-menu" hidden>
           <div class="menu-title">Filter vessels</div>
           <label>Name / MMSI <input id="filter-query" type="search" placeholder="Search"></label>
-          <div class="filter-grid">
-            <label>Flag <select id="filter-flag"><option value="">All flags</option></select></label>
-            <label>Ship type <select id="filter-type"><option value="">All types</option></select></label>
+          <label>Flag <select id="filter-flag"><option value="">All flags</option></select></label>
+          <div class="filter-types">
+            <span class="filter-label">Ship types (any)</span>
+            <div id="filter-type-list" class="type-options"></div>
           </div>
           <div class="filter-grid">
             <label>Min speed (kn) <input id="filter-speed" type="number" min="0" step="0.5" placeholder="0"></label>
@@ -103,7 +104,10 @@
         <section class="card detail" id="detail" hidden>
           <h2>Vessel detail</h2>
           <dl id="detail-fields"></dl>
-          <h3>Incidents for review</h3>
+          <div class="section-head">
+            <h3>Incidents for review</h3>
+            <button id="dismiss-incidents" type="button" class="dismiss-button" hidden>Dismiss</button>
+          </div>
           <ul id="anomaly-list" class="anomaly-list"></ul>
         </section>
 

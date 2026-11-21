@@ -251,6 +251,13 @@ func (b *Buffer) Load(ctx context.Context) error {
 		b.savedAt[mmsi] = last.EventTS
 	}
 	b.enforceLimitLocked()
+
+	positions := 0
+	for _, fixes := range byMMSI {
+		positions += len(fixes)
+	}
+	b.log.Printf("loaded previous session data from database: %d positions, %d tracks, %d flags",
+		positions, len(byMMSI), len(anomalies))
 	return nil
 }
 
@@ -504,6 +511,7 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	flagCount := len(b.anomalies)
 	byKey := map[fixKey]core.Fix{}
 	for _, fixes := range b.history {
 		for _, f := range fixes {
@@ -536,6 +544,7 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 	b.history = map[int64][]core.Fix{}
 	b.anomalies = nil
 	b.ramBytes = 0
+	b.log.Printf("saved live traffic to database: %d positions, %d flags", written, flagCount)
 	return written, nil
 }
 

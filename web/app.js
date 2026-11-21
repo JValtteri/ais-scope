@@ -12,8 +12,14 @@
   ];
   const W = 800;
   const H = 600;
-  // A vessel marker is stale once its last fix is older than five minutes.
+  // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
+  const LIVE_REFRESH_MS = 5000;
+  const SHIP_TYPES = [
+    ["cargo", "Cargo"], ["tanker", "Tanker"], ["passenger", "Passenger"],
+    ["fishing", "Fishing"], ["tug", "Tug"], ["military", "Military"],
+    ["leisure", "Leisure"], ["other", "Other"], ["unknown", "Unknown"],
+  ];
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STATE_KEY = "ais-scope.view.v1";
   // Storage and API timestamps stay UTC; displayed times are converted to the
@@ -57,11 +63,12 @@
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
     anomalyList: document.getElementById("anomaly-list"),
+    dismissIncidents: document.getElementById("dismiss-incidents"),
     filterToggle: document.getElementById("filter-toggle"),
     filterMenu: document.getElementById("filter-menu"),
     filterQuery: document.getElementById("filter-query"),
     filterFlag: document.getElementById("filter-flag"),
-    filterType: document.getElementById("filter-type"),
+    filterTypeList: document.getElementById("filter-type-list"),
     filterSpeed: document.getElementById("filter-speed"),
     filterStale: document.getElementById("filter-stale"),
     filterFlagged: document.getElementById("filter-flagged"),
@@ -92,7 +99,7 @@
     flagged: [],
     highlighted: null,
     activeTab: "vessels",
-    filters: { query: "", flag: "", type: "", minSog: null, staleOnly: false, flaggedOnly: false },
+    filters: { query: "", flag: "", types: [], minSog: null, staleOnly: false, flaggedOnly: false },
     timer: null,
     debounce: null,
     viewDebounce: null,
@@ -224,8 +231,9 @@
     refreshOverlays();
   }
 
-  // Fit the whole selected track in view, with padding. Reused by clicks on an
-  // already-selected track on the map or in either list.
+  // Zoom as far in as possible while keeping the whole selected track visible.
+  // The only padding is a small margin so markers at the ends stay on screen;
+  // the lower width bound matches clampView's maximum zoom level.
   function fitTrack() {
     if (!state.track.length) return;
     const points = state.track.map((p) => project(Number(p[0]), Number(p[1])));
@@ -235,15 +243,11 @@
     const minY = Math.min(...ys), maxY = Math.max(...ys);
     const spanX = maxX - minX;
     const spanY = maxY - minY;
-    if (spanX < 1 && spanY < 1) {
-      focusOn(Number(state.track[0][1]), Number(state.track[0][0]), 0.25);
-      return;
-    }
-    const padX = Math.max(spanX * 0.15, W * 0.015);
-    const padY = Math.max(spanY * 0.15, H * 0.015);
+    const padX = Math.max(spanX * 0.06, W * 0.004);
+    const padY = Math.max(spanY * 0.06, H * 0.004);
     const widthX = spanX + 2 * padX;
     const widthY = (spanY + 2 * padY) * W / H;
-    const w = Math.max(W * 0.08, Math.min(W, Math.max(widthX, widthY)));
+    const w = Math.max(20, Math.min(W, Math.max(widthX, widthY)));
     const h = w * H / W;
     state.view = {
       x: (minX + maxX) / 2 - w / 2,
@@ -303,7 +307,7 @@
   async function api(path, options = {}) {
     const headers = { Accept: "application/json", ...(options.headers || {}) };
     if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    const resp = await fetch(path, { ...options, headers });
+    const resp = await fetch(path, { cache: "no-store", ...options, headers });
     if (!resp.ok) {
       let detail = "";
       try { detail = (await resp.json()).error || ""; } catch (err) { /* non-JSON error */ }
@@ -388,15 +392,15 @@
     el.health.innerHTML =
       `<strong>${h(health.source)}</strong> · ${h(s.positions)} stored · ` +
       `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
-      `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · ` +
-      `RAM ${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB (${ramPct.toFixed(0)}%) · ` +
       `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
       `<span class="usage-meter" title="Database ${pct.toFixed(0)}% of limit">` +
       `<span class="meter-label">DB</span>` +
-      `<span class="db-meter"><span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span></span>` +
+      `<span class="db-meter"><span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>` +
+      `<span class="meter-value">${mb.toFixed(1)}/${cap.toFixed(0)} MiB</span></span>` +
       `<span class="usage-meter" title="RAM buffer ${ramPct.toFixed(0)}% of limit">` +
       `<span class="meter-label">RAM</span>` +
-      `<span class="db-meter"><span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span></span>`;
+      `<span class="db-meter"><span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span>` +
+      `<span class="meter-value">${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB</span></span>`;
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
@@ -496,7 +500,7 @@
     return state.vessels.filter((v) => {
       if (query && !`${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query)) return false;
       if (f.flag && v.flag !== f.flag) return false;
-      if (f.type && (v.ship_type_group || "unknown") !== f.type) return false;
+      if (f.types.length && !f.types.includes(v.ship_type_group || "unknown")) return false;
       if (f.minSog !== null && !(v.sog_kn >= f.minSog)) return false;
       if (f.staleOnly && !(v.stale_s > STALE_SECONDS)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
@@ -512,7 +516,7 @@
     return state.flagged.filter((item) => {
       if (query && !`${item.name || ""} ${item.mmsi}`.toLowerCase().includes(query)) return false;
       if (f.flag && item.flag !== f.flag) return false;
-      if (f.type && (item.ship_type?.group || "unknown") !== f.type) return false;
+      if (f.types.length && !f.types.includes(item.ship_type?.group || "unknown")) return false;
       return true;
     });
   }
@@ -532,6 +536,29 @@
     select.value = options.some(([value]) => value === current) ? current : "";
   }
 
+  function fillTypeOptions(labels) {
+    el.filterTypeList.replaceChildren();
+    const known = new Set(SHIP_TYPES.map(([value]) => value));
+    const entries = SHIP_TYPES.map(([value, fallback]) => [value, labels.get(value) || fallback]);
+    for (const [value, label] of labels) {
+      if (!known.has(value)) entries.push([value, label || value]);
+    }
+    for (const [value, label] of entries) {
+      const row = document.createElement("label");
+      row.className = "type-option";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = value;
+      box.checked = state.filters.types.includes(value);
+      const icon = document.createElement("span");
+      icon.className = `type-icon ${known.has(value) ? value : "other"}`;
+      const text = document.createElement("span");
+      text.textContent = label;
+      row.append(box, icon, text);
+      el.filterTypeList.append(row);
+    }
+  }
+
   function refreshFilterOptions() {
     const flags = new Set();
     const types = new Map();
@@ -547,9 +574,8 @@
       }
     }
     fillFilterOptions(el.filterFlag, [...flags].sort().map((v) => [v, v]), state.filters.flag);
-    fillFilterOptions(el.filterType, [...types].sort(), state.filters.type);
+    fillTypeOptions(types);
     if (el.filterFlag.value !== state.filters.flag) state.filters.flag = el.filterFlag.value;
-    if (el.filterType.value !== state.filters.type) state.filters.type = el.filterType.value;
   }
 
   function renderVessels() {
@@ -699,17 +725,6 @@
         `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
         `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
         `<span class="flags">${flags.length} incident(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
-      if (!item.reviewed) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "review-button";
-        button.textContent = "Mark reviewed";
-        button.addEventListener("click", (event) => {
-          event.stopPropagation();
-          markReviewed(item.mmsi).catch((err) => console.warn("review update failed", err));
-        });
-        li.append(button);
-      }
       const choose = () => {
         if (item.mmsi === state.selected && state.track.length) {
           if (latest) {
@@ -734,11 +749,13 @@
 
   async function markReviewed(mmsi) {
     await api(`/api/v1/flags/${mmsi}/review`, { method: "POST", body: "{}" });
-    await loadFlags();
-    if (state.selected === mmsi) {
-      await selectVessel(mmsi, false);
-    }
+    await refreshData();
   }
+
+  el.dismissIncidents.addEventListener("click", () => {
+    if (state.selected === null) return;
+    markReviewed(state.selected).catch((err) => console.warn("dismiss failed", err));
+  });
 
   async function selectFlagged(item, anomaly) {
     await selectVessel(item.mmsi, false);
@@ -750,6 +767,19 @@
     fitTrack();
   }
 
+  // Reload the selected vessel's detail without changing the view or clearing a
+  // highlighted incident; used by periodic live refreshes.
+  async function loadSelection(mmsi) {
+    const [detail, track, anomalies] = await Promise.all([
+      api(`/api/v1/vessels/${mmsi}`),
+      api(`/api/v1/vessels/${mmsi}/track?limit=5000`),
+      api("/api/v1/anomalies?limit=500"),
+    ]);
+    const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi);
+    renderDetail(detail.vessel, detail.fix, track, relevant);
+    return detail;
+  }
+
   async function selectVessel(mmsi, focus = true) {
     state.selected = mmsi;
     state.highlighted = null;
@@ -757,13 +787,7 @@
     renderVessels();
     renderFlaggedList();
     try {
-      const [detail, track, anomalies] = await Promise.all([
-        api(`/api/v1/vessels/${mmsi}`),
-        api(`/api/v1/vessels/${mmsi}/track?limit=5000`),
-        api("/api/v1/anomalies?limit=500"),
-      ]);
-      const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi);
-      renderDetail(detail.vessel, detail.fix, track, relevant);
+      const detail = await loadSelection(mmsi);
       // A selected track is always centred and fitted, even if its last fix is
       // already inside the current viewport. Clicking it again has the same
       // effect (handled by the callers) after the track has been loaded here.
@@ -810,6 +834,7 @@
     // Every flagged point is drawn on the track, but the review list shows
     // only the first flag of each incident.
     const incidents = anomalies.filter((a) => a.first_in_incident !== false);
+    el.dismissIncidents.hidden = !incidents.some((a) => !a.reviewed);
     el.anomalyList.innerHTML = incidents.length
       ? ""
       : `<li>No incidents for this vessel in the stored window.</li>`;
@@ -824,8 +849,7 @@
         `${h(a.summary)}<br>` +
         `<span class="evidence">${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)} · ` +
         `${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
-        `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span><br>` +
-        `<span class="evidence">Not a determination of wrongdoing.</span>`;
+        `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span>`;
       const focus = () => {
         state.highlighted = a;
         if (Number.isFinite(Number(ev.to_lat))) {
@@ -845,9 +869,18 @@
     renderTrack();
   }
 
+  function selectedTrackStale() {
+    const vessel = state.vessels.find((v) => v.mmsi === state.selected);
+    if (vessel && Number.isFinite(vessel.stale_s)) return vessel.stale_s > STALE_SECONDS;
+    const last = state.track[state.track.length - 1];
+    const ts = last ? Date.parse(last[2]) : NaN;
+    return Number.isFinite(ts) && (Date.now() - ts) / 1000 > STALE_SECONDS;
+  }
+
   function renderTrack() {
     el.tracks.replaceChildren();
     const s = markerScale();
+    const staleClass = selectedTrackStale() ? " stale" : "";
     // userSpaceOnUse markers need only their viewport size re-applied in
     // inverse zoom units. refX/refY stay in the marker's 0..10 viewBox; scaling
     // them too would move the arrow's anchor off the path vertex.
@@ -861,11 +894,11 @@
         .map((p) => project(Number(p[0]), Number(p[1])))
         .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
         .join(" ");
-      el.tracks.append(svg("polyline", { points, class: "selected-track" }));
+      el.tracks.append(svg("polyline", { points, class: `selected-track${staleClass}` }));
 
       const firstPoint = project(Number(state.track[0][0]), Number(state.track[0][1]));
       el.tracks.append(svg("circle", {
-        cx: firstPoint.x, cy: firstPoint.y, r: (3.5 * s).toFixed(2), class: "track-start",
+        cx: firstPoint.x, cy: firstPoint.y, r: (3.5 * s).toFixed(2), class: `track-start${staleClass}`,
       }));
     }
 
@@ -1080,7 +1113,7 @@
   });
   el.filterClose.addEventListener("click", () => toggleFilterMenu(false, true));
   el.filterReset.addEventListener("click", () => {
-    state.filters = { query: "", flag: "", type: "", minSog: null, staleOnly: false, flaggedOnly: false };
+    state.filters = { query: "", flag: "", types: [], minSog: null, staleOnly: false, flaggedOnly: false };
     el.filterQuery.value = "";
     el.filterSpeed.value = "";
     el.filterStale.checked = false;
@@ -1096,8 +1129,9 @@
     state.filters.flag = el.filterFlag.value;
     applyFilters();
   });
-  el.filterType.addEventListener("change", () => {
-    state.filters.type = el.filterType.value;
+  el.filterTypeList.addEventListener("change", () => {
+    state.filters.types = [...el.filterTypeList.querySelectorAll("input:checked")]
+      .map((box) => box.value);
     applyFilters();
   });
   el.filterSpeed.addEventListener("input", () => {
@@ -1145,11 +1179,29 @@
     return body;
   }
 
+  let refreshing = false;
   async function refreshData() {
-    await loadHealth();
-    await Promise.all([loadFlags(), loadVessels()]);
-    if (state.selected !== null) await selectVessel(state.selected, false);
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await loadHealth();
+      await Promise.all([loadFlags(), loadVessels()]);
+      if (state.selected !== null) await loadSelection(state.selected);
+    } finally {
+      refreshing = false;
+    }
   }
+
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      refreshData().catch((err) => console.warn("live refresh failed", err));
+    }
+  }, LIVE_REFRESH_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      refreshData().catch((err) => console.warn("live refresh failed", err));
+    }
+  });
 
   function closeAdmin(returnFocus = true) {
     el.adminMenu.hidden = true;

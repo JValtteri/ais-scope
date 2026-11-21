@@ -102,6 +102,7 @@ func serve(args []string) error {
 	// Defers run in reverse order: flush RAM before closing the database, even
 	// when the server is stopped with SIGTERM.
 	defer func() {
+		log.Printf("shutting down: saving live traffic to database")
 		if _, err := buf.Flush(context.Background()); err != nil {
 			log.Printf("flush live traffic: %v", err)
 		}

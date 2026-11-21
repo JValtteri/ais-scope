@@ -56,6 +56,7 @@ echo "==> checking API responses"
 jq -e '.status == "ok" and .source == "digitraffic" and .store.positions > 0 and .store.vessels > 0' "$TMP/health.json" >/dev/null
 jq -e '.store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 jq -e '.ram.max_bytes == 104857600 and .ram.positions > 0' "$TMP/health.json" >/dev/null
+grep -q "loaded previous session data from database" "$TMP/server.log"
 curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
@@ -86,7 +87,12 @@ grep -q "filter-menu" "$TMP/index.html"
 grep -q "admin-menu" "$TMP/index.html"
 grep -q "about-toggle" "$TMP/index.html"
 grep -q "about-menu" "$TMP/index.html"
-grep -q "Mark reviewed" web/app.js
+grep -q "dismiss-incidents" "$TMP/index.html"
+grep -q "dismissIncidents" web/app.js
+grep -q "LIVE_REFRESH_MS" web/app.js
+grep -q "filter-type-list" "$TMP/index.html"
+grep -q "meter-value" web/styles.css
+grep -q "selected-track.stale" web/styles.css
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
 grep -q "db-meter" web/styles.css

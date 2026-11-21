@@ -101,23 +101,31 @@ The UI has no build step, CDN, or external tiles:
   vessel, and playhead position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
-- Selecting a vessel on the map or in either list fits its whole track in view
-  and centres it. Direction arrows, start/current-position indicators and flag
-  evidence remain aligned at every zoom level.
+- The UI polls the read API every five seconds and whenever the browser tab
+  becomes visible again, so new RAM positions and incidents appear without a
+  manual refresh. Playback, the selected vessel, and the current map view are
+  preserved across refreshes.
+- Selecting a vessel on the map or in either list zooms to the tightest level
+  that still shows its entire track, then centres it. Stale tracks are dimmed
+  relative to fresh ones. Direction arrows, start/current-position indicators
+  and flag evidence remain aligned at every zoom level.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
-  list with muted styling and are excluded from the tab's pending count. Marking
-  a track reviewed does not hide old flags, but a new flag makes it pending
-  again. Every flagged point is drawn so geographic clustering can be inspected,
-  while the review list and timeline show one entry per incident.
+  list with muted styling and are excluded from the tab's pending count. Use
+  **Dismiss** in the vessel's incident list to review them. Dismissing does not
+  hide old flags, but a new flag makes the vessel pending again. Every flagged
+  point is drawn so geographic clustering can be inspected, while the review
+  list and timeline show one entry per incident.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
-  MMSI, flag, ship type, speed, staleness (> 5 min), and flagged status.
-  Displayed times use the browser's local timezone; today's date is omitted and
-  playhead ticks show only the clock time. API payloads remain UTC.
-- The compact header shows visual database and RAM usage bars beside the DB
-  settings button; data-source details live behind the ⓘ button. DB settings are stored
-  in the database and survive restarts; flagged history defaults to one year,
-  while unflagged history uses the shorter retention.
+  MMSI, flag, ship type (checkboxes with the same colour icons as the markers),
+  speed, staleness (> 20 min), and flagged status. Displayed times use the
+  browser's local timezone; today's date and seconds are omitted and playhead
+  ticks show only the clock time. API payloads remain UTC.
+- The compact header shows labelled database and RAM usage bars with their
+  current size and cap beside the DB settings button; data-source details live
+  behind the ⓘ button. DB settings are stored in the database and survive
+  restarts; flagged history defaults to one year, while unflagged history uses
+  the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 
