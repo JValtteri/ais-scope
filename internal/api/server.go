@@ -2,11 +2,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"ais-scope/internal/ais"
 	"ais-scope/internal/core"
 	"ais-scope/internal/store"
+	"ais-scope/internal/traffic"
 )
 
 const (
@@ -25,13 +28,23 @@ const (
 )
 
 type Server struct {
-	store  *store.Store
-	webDir string
-	now    func() time.Time
+	store   *store.Store
+	traffic *traffic.Buffer
+	webDir  string
+	now     func() time.Time
 }
 
-func New(st *store.Store, webDir string) *Server {
-	return &Server{store: st, webDir: webDir, now: time.Now}
+type Option func(*Server)
+
+// WithTraffic makes the API serve the in-memory live view on top of disk.
+func WithTraffic(b *traffic.Buffer) Option { return func(s *Server) { s.traffic = b } }
+
+func New(st *store.Store, webDir string, opts ...Option) *Server {
+	s := &Server{store: st, webDir: webDir, now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -60,6 +73,17 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	live, err := s.trafficStats(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !live.FirstFix.IsZero() {
+		stats.FirstFix = live.FirstFix
+	}
+	if !live.LastFix.IsZero() {
+		stats.LastFix = live.LastFix
+	}
 	ingest, err := s.store.IngestState(ctx, ais.SourceName)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -86,6 +110,14 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			"first_fix":               nullTime(stats.FirstFix),
 			"last_fix":                nullTime(stats.LastFix),
 		},
+		"ram": map[string]any{
+			"bytes":             live.RAMBytes,
+			"max_bytes":         live.MaxRAMBytes,
+			"positions":         live.RAMPositions,
+			"pending_flags":     live.PendingAnomalies,
+			"normal_interval_s": int(traffic.DefaultNormalInterval.Seconds()),
+			"flag_interval_s":   int(traffic.DefaultFlagInterval.Seconds()),
+		},
 		"caveat": "Coverage is limited to the Digitraffic Finnish AIS network. A missing report is not proof that a vessel switched off AIS.",
 	})
 }
@@ -106,7 +138,7 @@ func (s *Server) vessels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	rows, err := s.store.Latest(r.Context(), bbox, at, limit)
+	rows, err := s.latest(r.Context(), bbox, at, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -126,7 +158,7 @@ func (s *Server) vessel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid mmsi"))
 		return
 	}
-	v, fix, err := s.store.Vessel(r.Context(), mmsi)
+	v, fix, err := s.vesselInfo(r.Context(), mmsi)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -166,7 +198,7 @@ func (s *Server) track(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	fixes, err := s.store.Fixes(r.Context(), mmsi, from, to, limit)
+	fixes, err := s.trackFixes(r.Context(), mmsi, from, to, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -207,14 +239,15 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	rows, err := s.store.Anomalies(r.Context(), from, to, limit)
+	rows, err := s.flagsInWindow(r.Context(), from, to, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	firsts := firstIncidents(rows)
 	items := make([]map[string]any, 0, len(rows))
 	for _, a := range rows {
-		items = append(items, anomalyJSON(a))
+		items = append(items, anomalyJSON(a, firsts[anomalyKey(a)]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count": len(items), "items": items, "attribution": Attribution,
@@ -245,11 +278,12 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		limit = maxFlagMMSIs
 	}
 
-	anomalies, err := s.store.Anomalies(ctx, from, to, maxLimit)
+	anomalies, err := s.flagsInWindow(ctx, from, to, maxLimit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	firsts := firstIncidents(anomalies)
 	byMMSI := make(map[int64][]core.Anomaly)
 	order := make([]int64, 0)
 	for _, a := range anomalies {
@@ -265,12 +299,12 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 	items := make([]map[string]any, 0, len(order))
 	pendingTotal := 0
 	for _, mmsi := range order {
-		vessel, _, err := s.store.Vessel(ctx, mmsi)
+		vessel, _, err := s.vesselInfo(ctx, mmsi)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		fixes, err := s.store.Fixes(ctx, mmsi, from, to, flagTrackRows)
+		fixes, err := s.trackFixes(ctx, mmsi, from, to, flagTrackRows)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -280,16 +314,39 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			points = append(points, []any{round7(f.Lon), round7(f.Lat), f.EventTS.UnixMilli()})
 		}
 		flags := make([]map[string]any, 0, len(byMMSI[mmsi]))
+		firstByIncident := map[string]core.Anomaly{}
 		maxSeverity := 0.0
 		pendingCount := 0
 		for _, a := range byMMSI[mmsi] {
-			flags = append(flags, anomalyJSON(a))
+			flags = append(flags, anomalyJSON(a, firsts[anomalyKey(a)]))
+			key := incidentKey(a)
+			current, ok := firstByIncident[key]
+			if !ok || a.StartedAt.Before(current.StartedAt) ||
+				(a.StartedAt.Equal(current.StartedAt) && a.EndedAt.Before(current.EndedAt)) {
+				firstByIncident[key] = a
+			}
 			if a.ReviewedAt.IsZero() {
 				pendingCount++
 			}
 			if a.Severity > maxSeverity {
 				maxSeverity = a.Severity
 			}
+		}
+		// Every flagged point stays in "anomalies" for map highlighting;
+		// "incidents" is the de-duplicated list shown to the reviewer.
+		incidents := make([]core.Anomaly, 0, len(firstByIncident))
+		for _, a := range firstByIncident {
+			incidents = append(incidents, a)
+		}
+		sort.Slice(incidents, func(i, j int) bool {
+			if incidents[i].StartedAt.Equal(incidents[j].StartedAt) {
+				return incidents[i].Code < incidents[j].Code
+			}
+			return incidents[i].StartedAt.After(incidents[j].StartedAt)
+		})
+		incidentJSON := make([]map[string]any, 0, len(incidents))
+		for _, a := range incidents {
+			incidentJSON = append(incidentJSON, anomalyJSON(a, true))
 		}
 		country := core.CountryFromMMSI(mmsi)
 		name := ""
@@ -301,7 +358,9 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			"mmsi": mmsi, "name": name, "flag": country.ISO2,
 			"flag_emoji": country.Emoji(), "country_name": country.Name,
 			"ship_type":    vesselShipType(vessel),
-			"max_severity": maxSeverity, "anomalies": flags, "points": points,
+			"max_severity": maxSeverity, "anomalies": flags,
+			"incidents": incidentJSON, "incident_count": len(incidentJSON),
+			"points":   points,
 			"reviewed": pendingCount == 0, "pending_count": pendingCount,
 		})
 	}
@@ -331,7 +390,7 @@ func (s *Server) markReviewed(w http.ResponseWriter, r *http.Request) {
 	if body.Reviewed != nil {
 		reviewed = *body.Reviewed
 	}
-	updated, err := s.store.SetAnomaliesReviewed(r.Context(), mmsi, reviewed)
+	updated, err := s.applyReview(r.Context(), mmsi, reviewed)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -398,7 +457,7 @@ func (s *Server) adminPrune(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminClear(w http.ResponseWriter, r *http.Request) {
-	result, err := s.store.Clear(r.Context())
+	result, err := s.clearData(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -417,6 +476,97 @@ func adminSettingsJSON(cfg store.Settings) map[string]any {
 	}
 }
 
+// --- live view helpers ------------------------------------------------------
+// Each helper falls back to disk when no traffic buffer is attached, which
+// keeps the handlers usable in tests that seed the store directly.
+
+func (s *Server) trafficStats(ctx context.Context) (traffic.Stats, error) {
+	if s.traffic != nil {
+		return s.traffic.Stats(ctx)
+	}
+	stats, err := s.store.Stats(ctx)
+	if err != nil {
+		return traffic.Stats{}, err
+	}
+	return traffic.Stats{FirstFix: stats.FirstFix, LastFix: stats.LastFix}, nil
+}
+
+func (s *Server) latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
+	if s.traffic != nil {
+		return s.traffic.Latest(ctx, bbox, at, limit)
+	}
+	return s.store.Latest(ctx, bbox, at, limit)
+}
+
+func (s *Server) vesselInfo(ctx context.Context, mmsi int64) (*core.Vessel, *core.Fix, error) {
+	if s.traffic != nil {
+		return s.traffic.Vessel(ctx, mmsi)
+	}
+	return s.store.Vessel(ctx, mmsi)
+}
+
+func (s *Server) trackFixes(ctx context.Context, mmsi int64, from, to time.Time, limit int) ([]core.Fix, error) {
+	if s.traffic != nil {
+		return s.traffic.Fixes(ctx, mmsi, from, to, limit)
+	}
+	return s.store.Fixes(ctx, mmsi, from, to, limit)
+}
+
+func (s *Server) flagsInWindow(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
+	if s.traffic != nil {
+		return s.traffic.Anomalies(ctx, from, to, limit)
+	}
+	return s.store.Anomalies(ctx, from, to, limit)
+}
+
+func (s *Server) applyReview(ctx context.Context, mmsi int64, reviewed bool) (int, error) {
+	if s.traffic != nil {
+		return s.traffic.MarkReviewed(ctx, mmsi, reviewed)
+	}
+	return s.store.SetAnomaliesReviewed(ctx, mmsi, reviewed)
+}
+
+func (s *Server) clearData(ctx context.Context) (store.ClearResult, error) {
+	if s.traffic != nil {
+		return s.traffic.Clear(ctx)
+	}
+	return s.store.Clear(ctx)
+}
+
+func incidentKey(a core.Anomaly) string {
+	if a.IncidentID > 0 {
+		return fmt.Sprintf("i-%d", a.IncidentID)
+	}
+	// Legacy rows have no incident id; treat each as its own incident.
+	return fmt.Sprintf("legacy-%d-%s-%d-%d", a.MMSI, a.Code, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
+}
+
+// anomalyKey uniquely identifies one finding, including repeated findings in
+// the same incident.
+func anomalyKey(a core.Anomaly) string {
+	return fmt.Sprintf("%d-%s-%s-%d-%d", a.MMSI, a.Code, a.DetectorVersion,
+		a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
+}
+
+// firstIncidents marks the earliest finding of each incident. Only those are
+// listed in the UI; every finding is still drawn on the map.
+func firstIncidents(anomalies []core.Anomaly) map[string]bool {
+	out := map[string]bool{}
+	first := map[string]core.Anomaly{}
+	for _, a := range anomalies {
+		key := incidentKey(a)
+		current, ok := first[key]
+		if !ok || a.StartedAt.Before(current.StartedAt) ||
+			(a.StartedAt.Equal(current.StartedAt) && a.EndedAt.Before(current.EndedAt)) {
+			first[key] = a
+		}
+	}
+	for _, a := range first {
+		out[anomalyKey(a)] = true
+	}
+	return out
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
@@ -426,21 +576,24 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
-func anomalyJSON(a core.Anomaly) map[string]any {
+func anomalyJSON(a core.Anomaly, first bool) map[string]any {
 	reviewed := !a.ReviewedAt.IsZero()
 	return map[string]any{
-		"mmsi":             a.MMSI,
-		"code":             a.Code,
-		"detector_version": a.DetectorVersion,
-		"started_at":       a.StartedAt,
-		"ended_at":         a.EndedAt,
-		"severity":         a.Severity,
-		"confidence":       a.Confidence,
-		"summary":          a.Summary,
-		"evidence":         json.RawMessage(a.Evidence),
-		"reviewed":         reviewed,
-		"reviewed_at":      nullTime(a.ReviewedAt),
-		"caveat":           "Flagged for review from AIS positions only. Not a determination of wrongdoing or contact.",
+		"mmsi":              a.MMSI,
+		"code":              a.Code,
+		"detector_version":  a.DetectorVersion,
+		"started_at":        a.StartedAt,
+		"ended_at":          a.EndedAt,
+		"severity":          a.Severity,
+		"confidence":        a.Confidence,
+		"summary":           a.Summary,
+		"evidence":          json.RawMessage(a.Evidence),
+		"incident_id":       a.IncidentID,
+		"incident_key":      incidentKey(a),
+		"first_in_incident": first,
+		"reviewed":          reviewed,
+		"reviewed_at":       nullTime(a.ReviewedAt),
+		"caveat":            "Flagged for review from AIS positions only. Not a determination of wrongdoing or contact.",
 	}
 }
 

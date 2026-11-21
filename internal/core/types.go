@@ -24,6 +24,11 @@ type Fix struct {
 	RAIM        bool
 	MsgType     int
 	Source      string
+	// FlagCode is the sorted set of detector codes this fix triggered. The
+	// traffic layer sets it before persistence; an empty value means the fix
+	// was clean. Storing it with the fix lets a restarted server rebuild its
+	// incident state from disk.
+	FlagCode string
 }
 
 // Vessel is the latest known static metadata for an MMSI.
@@ -61,6 +66,10 @@ type Anomaly struct {
 	Confidence      float64
 	Summary         string
 	Evidence        json.RawMessage
+	// IncidentID groups consecutive findings with the same code that were not
+	// separated by a clean fix. The UI lists only the first finding per
+	// incident but still highlights every flagged point on the map.
+	IncidentID int64
 	// ReviewedAt is zero while the finding is pending review. A newly stored
 	// anomaly starts pending, so a new event re-opens a reviewed track.
 	ReviewedAt time.Time

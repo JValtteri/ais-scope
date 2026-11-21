@@ -1,56 +1,49 @@
-// Package ingest connects the source adapter to the bounded store and the
-// detector. It is the only component allowed to call both.
+// Package ingest connects the source adapter to the traffic buffer. It is the
+// only component allowed to call both.
 package ingest
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"time"
 
 	"ais-scope/internal/ais"
 	"ais-scope/internal/core"
-	"ais-scope/internal/detector"
 	"ais-scope/internal/store"
+	"ais-scope/internal/traffic"
 )
 
 type Ingestor struct {
-	client         *ais.Client
-	store          *store.Store
-	lookback       time.Duration
-	detectorWindow time.Duration
-	detector       detector.Teleport
-	now            func() time.Time
-	log            *log.Logger
+	client   *ais.Client
+	store    *store.Store
+	traffic  *traffic.Buffer
+	lookback time.Duration
+	now      func() time.Time
+	log      *log.Logger
 }
 
 type Result struct {
-	FixStats     ais.Stats
-	Fixes        int
-	Vessels      int
-	Anomalies    int
-	Pruned       int
-	AffectedMMSI int
+	FixStats ais.Stats
+	traffic.Result
 }
 
 type Option func(*Ingestor)
 
 func WithLookback(d time.Duration) Option { return func(i *Ingestor) { i.lookback = d } }
-func WithDetectorWindow(d time.Duration) Option {
-	return func(i *Ingestor) { i.detectorWindow = d }
+func WithTraffic(b *traffic.Buffer) Option {
+	return func(i *Ingestor) { i.traffic = b }
 }
 func WithClock(fn func() time.Time) Option { return func(i *Ingestor) { i.now = fn } }
 func WithLogger(l *log.Logger) Option      { return func(i *Ingestor) { i.log = l } }
 
 func New(client *ais.Client, st *store.Store, opts ...Option) *Ingestor {
 	i := &Ingestor{
-		client:         client,
-		store:          st,
-		lookback:       5 * time.Minute,
-		detectorWindow: 24 * time.Hour,
-		detector:       detector.NewTeleport(detector.DefaultTeleportConfig()),
-		now:            time.Now,
-		log:            log.Default(),
+		client:   client,
+		store:    st,
+		traffic:  traffic.New(st, traffic.DefaultConfig()),
+		lookback: 5 * time.Minute,
+		now:      time.Now,
+		log:      log.Default(),
 	}
 	for _, opt := range opts {
 		opt(i)
@@ -58,7 +51,7 @@ func New(client *ais.Client, st *store.Store, opts ...Option) *Ingestor {
 	return i
 }
 
-// RunOnce polls Digitraffic and persists the result.
+// RunOnce polls Digitraffic and applies the snapshot to the traffic buffer.
 func (i *Ingestor) RunOnce(ctx context.Context) (Result, error) {
 	now := i.now().UTC()
 	from := now.Add(-i.lookback)
@@ -80,52 +73,14 @@ func (i *Ingestor) RunOnce(ctx context.Context) (Result, error) {
 	return result, err
 }
 
-// Ingest persists fixes and metadata, reruns the detector for affected vessels,
-// prunes the store, and records a successful snapshot. Fixture ingestion uses
-// this same path so tests exercise production code.
+// Ingest stores metadata, applies the sampling/flag rules, and records a
+// successful snapshot. Fixture ingestion uses the same path as production.
 func (i *Ingestor) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Vessel, now time.Time) (Result, error) {
-	var result Result
-	result.Fixes, _ = i.store.UpsertFixes(ctx, fixes)
-	result.Vessels, _ = i.store.UpsertVessels(ctx, vessels)
-
-	affected := map[int64]bool{}
-	for _, fix := range fixes {
-		affected[fix.MMSI] = true
-	}
-	result.AffectedMMSI = len(affected)
-	from := now.Add(-i.detectorWindow)
-	for mmsi := range affected {
-		track, err := i.store.Fixes(ctx, mmsi, from, now, 5000)
-		if err != nil {
-			return result, fmt.Errorf("load track %d: %w", mmsi, err)
-		}
-		anomalies := i.detector.Evaluate(track)
-		// Upsert immediately so a later failure does not lose earlier results.
-		n, err := i.store.UpsertAnomalies(ctx, anomalies)
-		if err != nil {
-			return result, fmt.Errorf("store anomalies %d: %w", mmsi, err)
-		}
-		result.Anomalies += n
-	}
-
-	pruned, err := i.store.Prune(ctx, now)
+	res, err := i.traffic.Ingest(ctx, fixes, vessels, now)
 	if err != nil {
-		return result, fmt.Errorf("prune: %w", err)
+		i.setError(ctx, err)
 	}
-	result.Pruned = pruned
-
-	state, err := i.store.IngestState(ctx, ais.SourceName)
-	if err != nil {
-		return result, err
-	}
-	state.LastSuccessAt = now
-	state.LastError = ""
-	state.Snapshots++
-	state.RowsTotal += result.Fixes
-	if err := i.store.SetIngestState(ctx, state); err != nil {
-		return result, err
-	}
-	return result, nil
+	return Result{Result: res}, err
 }
 
 // RunLoop polls until the context is cancelled, backing off on consecutive
@@ -154,8 +109,9 @@ func (i *Ingestor) RunLoop(ctx context.Context, interval time.Duration) {
 			}
 		}
 		consecutiveErrors = 0
-		i.log.Printf("ingest: %d fixes, %d vessels, %d pruned, %d rejected",
-			result.Fixes, result.Vessels, result.Pruned, result.FixStats.Rejected)
+		i.log.Printf("ingest: %d fixes (%d RAM, %d on disk), %d vessels, %d flags, %d pruned, %d rejected",
+			result.Fixes, result.RAMFixes, result.PersistedFixes, result.Vessels,
+			result.Anomalies, result.Pruned, result.FixStats.Rejected)
 		select {
 		case <-ctx.Done():
 			return

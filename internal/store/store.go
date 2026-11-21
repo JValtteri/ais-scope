@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS position (
     raim         INTEGER NOT NULL,
     msg_type     INTEGER NOT NULL,
     source       TEXT NOT NULL,
+    flag_code    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (mmsi, event_ts)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS position_event_ts_idx ON position(event_ts);
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS anomaly (
     confidence       REAL NOT NULL,
     summary          TEXT NOT NULL,
     evidence         TEXT NOT NULL,
+    incident_id      INTEGER NOT NULL DEFAULT 0,
     reviewed_at      INTEGER,
     UNIQUE (mmsi, code, detector_version, started_at, ended_at)
 );
@@ -185,34 +187,49 @@ func journalLimit(maxBytes int64) int64 {
 // migrate adds columns introduced after the first POC schema. CREATE TABLE
 // IF NOT EXISTS cannot update an existing file, so each addition is explicit.
 func (s *Store) migrate() error {
-	rows, err := s.db.Query("PRAGMA table_info(anomaly)")
-	if err != nil {
-		return err
+	for table, columns := range map[string][]string{
+		"position": {"flag_code"},
+		"anomaly":  {"incident_id", "reviewed_at"},
+	} {
+		names, err := s.tableColumns(table)
+		if err != nil {
+			return err
+		}
+		for _, column := range columns {
+			if names[column] {
+				continue
+			}
+			def := "INTEGER"
+			if column == "flag_code" {
+				def = "TEXT NOT NULL DEFAULT ''"
+			} else if column == "incident_id" {
+				def = "INTEGER NOT NULL DEFAULT 0"
+			}
+			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, def)); err != nil {
+				return err
+			}
+		}
 	}
-	hasReviewed := false
+	return nil
+}
+
+func (s *Store) tableColumns(table string) (map[string]bool, error) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
 	for rows.Next() {
 		var cid, notNull, pk int
 		var name, typ string
 		var dflt sql.NullString
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
+			return nil, err
 		}
-		if name == "reviewed_at" {
-			hasReviewed = true
-		}
+		out[name] = true
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if !hasReviewed {
-		if _, err := s.db.Exec("ALTER TABLE anomaly ADD COLUMN reviewed_at INTEGER"); err != nil {
-			return err
-		}
-	}
-	return nil
+	return out, rows.Err()
 }
 
 // seedSettings persists the CLI defaults once. Admin changes survive restarts
@@ -280,13 +297,14 @@ func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) 
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
-  pos_accuracy, raim, msg_type, source)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  pos_accuracy, raim, msg_type, source, flag_code)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(mmsi, event_ts) DO UPDATE SET
  received_at=excluded.received_at, lat=excluded.lat, lon=excluded.lon,
  sog=excluded.sog, cog=excluded.cog, heading=excluded.heading, rot=excluded.rot,
  nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
- raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source`)
+ raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
+ flag_code=excluded.flag_code`)
 	if err != nil {
 		return 0, err
 	}
@@ -296,7 +314,7 @@ ON CONFLICT(mmsi, event_ts) DO UPDATE SET
 			f.MMSI, f.EventTS.UnixMilli(), f.ReceivedAt.UnixMilli(),
 			f.Lat, f.Lon, nullableFloat(f.SOG), nullableFloat(f.COG),
 			nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
-			boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source)
+			boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source, f.FlagCode)
 		if err != nil {
 			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
@@ -359,8 +377,8 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO anomaly
- (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
  severity=excluded.severity, confidence=excluded.confidence,
  summary=excluded.summary, evidence=excluded.evidence`)
@@ -375,7 +393,7 @@ ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
 		}
 		_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
 			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
-			a.Confidence, a.Summary, string(evidence))
+			a.Confidence, a.Summary, string(evidence), a.IncidentID)
 		if err != nil {
 			return 0, fmt.Errorf("upsert anomaly %d: %w", a.MMSI, err)
 		}
@@ -396,7 +414,7 @@ func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit 
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source
+       nav_status, pos_accuracy, raim, msg_type, source, flag_code
 FROM (
   SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
   FROM position p WHERE event_ts <= ?
@@ -450,7 +468,7 @@ func (s *Store) Vessel(ctx context.Context, mmsi int64) (*core.Vessel, *core.Fix
 	var fix *core.Fix
 	row := s.db.QueryRowContext(ctx, `
 SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source
+       nav_status, pos_accuracy, raim, msg_type, source, flag_code
 FROM position WHERE mmsi = ? ORDER BY event_ts DESC LIMIT 1`, mmsi)
 	scanned, err := scanFix(row)
 	if err == nil {
@@ -468,7 +486,7 @@ func (s *Store) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limit
 	}
 	query := `
 SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source
+       nav_status, pos_accuracy, raim, msg_type, source, flag_code
 FROM position WHERE mmsi = ?`
 	args := []any{mmsi}
 	if !from.IsZero() {
@@ -492,7 +510,7 @@ func (s *Store) AllFixes(ctx context.Context, from, to time.Time, maxRows int) (
 	}
 	query := `
 SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source
+       nav_status, pos_accuracy, raim, msg_type, source, flag_code
 FROM position WHERE 1 = 1`
 	args := []any{}
 	if !from.IsZero() {
@@ -522,7 +540,7 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		limit = 500
 	}
 	query := `SELECT id, mmsi, code, detector_version, started_at, ended_at,
-	                 severity, confidence, summary, evidence, reviewed_at
+	                 severity, confidence, summary, evidence, incident_id, reviewed_at
 	          FROM anomaly WHERE 1 = 1`
 	args := []any{}
 	if !from.IsZero() {
@@ -547,7 +565,7 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		var evidence string
 		var reviewed sql.NullInt64
 		if err := rows.Scan(&a.ID, &a.MMSI, &a.Code, &a.DetectorVersion, &started,
-			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &reviewed); err != nil {
+			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &a.IncidentID, &reviewed); err != nil {
 			return nil, err
 		}
 		a.StartedAt = time.UnixMilli(started).UTC()
@@ -890,6 +908,12 @@ func (s *Store) fileSize() (int64, error) {
 	return total, nil
 }
 
+// VesselsByMMSI returns metadata for the requested MMSIs. Missing vessels are
+// simply absent from the result; callers fill in a minimal identity as needed.
+func (s *Store) VesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Vessel, error) {
+	return s.vesselsByMMSI(ctx, ids)
+}
+
 func (s *Store) vesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Vessel, error) {
 	out := map[int64]core.Vessel{}
 	if len(ids) == 0 {
@@ -938,7 +962,7 @@ func scanFix(row scanner) (core.Fix, error) {
 	var nav sql.NullInt64
 	var posAcc, raim int
 	if err := row.Scan(&f.MMSI, &ts, &received, &f.Lat, &f.Lon, &sog, &cog,
-		&heading, &rot, &nav, &posAcc, &raim, &f.MsgType, &f.Source); err != nil {
+		&heading, &rot, &nav, &posAcc, &raim, &f.MsgType, &f.Source, &f.FlagCode); err != nil {
 		return f, err
 	}
 	f.EventTS = time.UnixMilli(ts).UTC()

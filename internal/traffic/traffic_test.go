@@ -1,0 +1,220 @@
+package traffic
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ais-scope/internal/core"
+	"ais-scope/internal/store"
+)
+
+var testStart = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+type stubDetector struct {
+	flagFor map[float64]string
+}
+
+func (d *stubDetector) Evaluate(fixes []core.Fix) []core.Anomaly {
+	if len(fixes) == 0 {
+		return nil
+	}
+	last := fixes[len(fixes)-1]
+	code := d.flagFor[last.Lat]
+	if code == "" {
+		return nil
+	}
+	return []core.Anomaly{{
+		MMSI:            last.MMSI,
+		Code:            code,
+		DetectorVersion: "stub-v1",
+		StartedAt:       fixes[len(fixes)-2].EventTS,
+		EndedAt:         last.EventTS,
+		Severity:        0.7,
+		Confidence:      0.9,
+		Summary:         code + " triggered",
+		Evidence:        []byte(`{"detector":"stub"}`),
+	}}
+}
+
+func testFix(lat float64, at time.Time) core.Fix {
+	return core.Fix{
+		MMSI: 230000001, EventTS: at, ReceivedAt: at.Add(time.Second),
+		Lat: lat, Lon: 24 + lat/1000, PosAccuracy: true, MsgType: 1, Source: "test",
+	}
+}
+
+func newTestBuffer(t *testing.T, cfg Config, detector Detector) (*Buffer, *store.Store) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "traffic.db"), 100<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if cfg.MaxRAMBytes <= 0 {
+		cfg.MaxRAMBytes = 1 << 20
+	}
+	return New(st, cfg, WithDetector(detector)), st
+}
+
+func diskFixCount(t *testing.T, st *store.Store, mmsi int64) int {
+	t.Helper()
+	fixes, err := st.Fixes(context.Background(), mmsi, time.Time{}, time.Time{}, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(fixes)
+}
+
+func TestNormalTrafficStaysInRAMUntilFlush(t *testing.T) {
+	ctx := context.Background()
+	b, st := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, &stubDetector{})
+	fixes := make([]core.Fix, 0, 31)
+	for i := 0; i <= 30; i++ {
+		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
+	}
+	result, err := b.Ingest(ctx, fixes, nil, testStart.Add(31*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RAMFixes != 4 {
+		t.Fatalf("RAM fixes = %d, want 4 (one per 10 minutes)", result.RAMFixes)
+	}
+	if result.PersistedFixes != 0 {
+		t.Fatalf("normal traffic persisted %d fixes before shutdown", result.PersistedFixes)
+	}
+	if got := diskFixCount(t, st, 230000001); got != 0 {
+		t.Fatalf("disk fixes before flush = %d, want 0", got)
+	}
+	live, err := b.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 4 {
+		t.Fatalf("live track points = %d, want 4 (10-minute samples + newest)", len(live))
+	}
+	if got := live[len(live)-1].EventTS; !got.Equal(testStart.Add(30 * time.Minute)) {
+		t.Fatalf("newest fix = %v, want %v", got, testStart.Add(30*time.Minute))
+	}
+	written, err := b.Flush(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written != 4 {
+		t.Fatalf("flushed fixes = %d, want 4", written)
+	}
+	if got := diskFixCount(t, st, 230000001); got != 4 {
+		t.Fatalf("disk fixes after flush = %d, want 4", got)
+	}
+}
+
+func TestFlaggedTrafficUsesFiveMinuteResolution(t *testing.T) {
+	ctx := context.Background()
+	det := &stubDetector{flagFor: map[float64]string{61: "FLAG_A", 62: "FLAG_B"}}
+	b, st := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, det)
+	fixes := []core.Fix{
+		testFix(60, testStart),
+		testFix(61, testStart.Add(10*time.Second)),               // first flag: save
+		testFix(61, testStart.Add(20*time.Second)),               // same flag < 5 min: RAM only
+		testFix(62, testStart.Add(30*time.Second)),               // different flag: save
+		testFix(62, testStart.Add(40*time.Second)),               // same flag < 5 min: RAM only
+		testFix(62, testStart.Add(5*time.Minute+50*time.Second)), // same flag >= 5 min: save
+	}
+	result, err := b.Ingest(ctx, fixes, nil, testStart.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// t0 is promoted to disk with the first flag, then three flagged fixes are
+	// stored immediately. The two throttled fixes stay pending in RAM.
+	if result.PersistedFixes != 4 {
+		t.Fatalf("persisted fixes = %d, want 4", result.PersistedFixes)
+	}
+	if result.PendingAnomalies != 2 {
+		t.Fatalf("pending anomalies = %d, want 2", result.PendingAnomalies)
+	}
+	if got := diskFixCount(t, st, 230000001); got != 4 {
+		t.Fatalf("disk fixes = %d, want 4", got)
+	}
+	anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anomalies) != 5 {
+		t.Fatalf("merged anomalies = %d, want 5", len(anomalies))
+	}
+	// A restart gets the pending flags and their incident IDs from the flush.
+	if _, err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(ctx, st, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, WithDetector(det))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := reloaded.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 5 {
+		t.Fatalf("anomalies after reload = %d, want 5", len(after))
+	}
+}
+
+func TestIncidentBoundaries(t *testing.T) {
+	ctx := context.Background()
+	det := &stubDetector{flagFor: map[float64]string{61: "FLAG_A", 62: "FLAG_B"}}
+	b, _ := newTestBuffer(t, Config{}, det)
+	fixes := []core.Fix{
+		testFix(60, testStart),
+		testFix(61, testStart.Add(time.Minute)),   // incident 1
+		testFix(61, testStart.Add(2*time.Minute)), // incident 1 (same flag)
+		testFix(60, testStart.Add(3*time.Minute)), // clean: ends incident
+		testFix(61, testStart.Add(4*time.Minute)), // incident 2
+		testFix(62, testStart.Add(5*time.Minute)), // incident 3 (different flag)
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anomalies) != 4 {
+		t.Fatalf("anomalies = %d, want 4", len(anomalies))
+	}
+	counts := map[int64]int{}
+	for _, a := range anomalies {
+		counts[a.IncidentID]++
+	}
+	if len(counts) != 3 || counts[0] != 0 {
+		t.Fatalf("incident counts = %v, want three non-zero incidents", counts)
+	}
+}
+
+func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
+	ctx := context.Background()
+	// Room for roughly three fixes in history.
+	cfg := Config{MaxRAMBytes: 3 * approxFixOverhead, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
+	b, _ := newTestBuffer(t, cfg, &stubDetector{})
+	fixes := make([]core.Fix, 0, 20)
+	for i := 0; i < 20; i++ {
+		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(20*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := b.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RAMBytes > cfg.MaxRAMBytes {
+		t.Fatalf("RAM bytes %d exceed cap %d", stats.RAMBytes, cfg.MaxRAMBytes)
+	}
+	live, err := b.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) == 0 || !live[len(live)-1].EventTS.Equal(testStart.Add(19*time.Minute)) {
+		t.Fatalf("newest position was evicted: %v", live)
+	}
+}

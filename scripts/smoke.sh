@@ -55,13 +55,15 @@ fi
 echo "==> checking API responses"
 jq -e '.status == "ok" and .source == "digitraffic" and .store.positions > 0 and .store.vessels > 0' "$TMP/health.json" >/dev/null
 jq -e '.store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
+jq -e '.ram.max_bytes == 104857600 and .ram.positions > 0' "$TMP/health.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
 jq -e 'has("count") and has("items")' "$TMP/anomalies.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/map/flags" >"$TMP/flags.json"
 jq -e 'has("count") and has("pending_count") and has("items") and has("caveat")' "$TMP/flags.json" >/dev/null
-jq -e 'all(.items[]; has("reviewed") and has("pending_count"))' "$TMP/flags.json" >/dev/null
+jq -e 'all(.items[]; has("reviewed") and has("pending_count") and has("incidents"))' "$TMP/flags.json" >/dev/null
+jq -e 'all(.items[].anomalies[]?; has("first_in_incident") and has("incident_key"))' "$TMP/flags.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/admin/settings" >"$TMP/settings.json"
 jq -e '.max_db_mb == 50 and .unflagged_retention_hours == 72 and .flagged_retention_hours == 8760' "$TMP/settings.json" >/dev/null
 if curl -fsS -X PUT -H 'Content-Type: application/json' \
@@ -88,6 +90,8 @@ grep -q "Mark reviewed" web/app.js
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
 grep -q "db-meter" web/styles.css
+grep -q "ram-bar" web/styles.css
+grep -q "incidentsOf" web/app.js
 grep -q "markerScale" web/app.js
 grep -q "renderTrackHits" web/app.js
 grep -q "renderFlaggedList" web/app.js

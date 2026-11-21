@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"ais-scope/internal/core"
+	_ "modernc.org/sqlite"
 )
 
 func newTestStore(t *testing.T, maxBytes int64, retention time.Duration) *Store {
@@ -339,6 +341,63 @@ func TestAdminSettingsPersistAndClearKeepsThem(t *testing.T) {
 	got, err := reopened.Settings(ctx)
 	if err != nil || got != want {
 		t.Fatalf("settings after reopen = %+v, err = %v; want %+v", got, err, want)
+	}
+}
+
+func TestMigrateLegacyColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pre-buffer database has neither flag_code nor incident_id.
+	for _, stmt := range []string{
+		`CREATE TABLE position (mmsi INTEGER NOT NULL, event_ts INTEGER NOT NULL,
+		 received_at INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
+		 sog REAL, cog REAL, heading REAL, rot REAL, nav_status INTEGER,
+		 pos_accuracy INTEGER NOT NULL, raim INTEGER NOT NULL,
+		 msg_type INTEGER NOT NULL, source TEXT NOT NULL,
+		 PRIMARY KEY (mmsi, event_ts)) WITHOUT ROWID`,
+		`CREATE TABLE anomaly (id INTEGER PRIMARY KEY AUTOINCREMENT, mmsi INTEGER NOT NULL,
+		 code TEXT NOT NULL, detector_version TEXT NOT NULL, started_at INTEGER NOT NULL,
+		 ended_at INTEGER NOT NULL, severity REAL NOT NULL, confidence REAL NOT NULL,
+		 summary TEXT NOT NULL, evidence TEXT NOT NULL,
+		 UNIQUE (mmsi, code, detector_version, started_at, ended_at))`,
+		`CREATE TABLE vessel (mmsi INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+		 call_sign TEXT NOT NULL DEFAULT '', imo INTEGER, ship_type INTEGER,
+		 flag TEXT NOT NULL DEFAULT '??', length_m REAL, beam_m REAL, draught_m REAL,
+		 destination TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, source TEXT NOT NULL)`,
+		`CREATE TABLE ingest_state (source TEXT PRIMARY KEY, last_success_at INTEGER,
+		 last_error TEXT NOT NULL DEFAULT '', snapshots INTEGER NOT NULL DEFAULT 0,
+		 rows_total INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
+		`INSERT INTO position VALUES (230000001, 1000, 1000, 60, 24, NULL, NULL, NULL,
+		 NULL, NULL, 1, 0, 1, 'legacy')`,
+		`INSERT INTO anomaly (mmsi, code, detector_version, started_at, ended_at,
+		 severity, confidence, summary, evidence)
+		 VALUES (230000001, 'TELEPORT', 'teleport-v0.1', 0, 1000, 0.8, 0.9, 'old', '{}')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path, 10<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	fixes, err := st.Fixes(context.Background(), 230000001, time.Time{}, time.Time{}, 10)
+	if err != nil || len(fixes) != 1 || fixes[0].FlagCode != "" {
+		t.Fatalf("legacy fix = %+v, err = %v", fixes, err)
+	}
+	anomalies, err := st.Anomalies(context.Background(), time.Time{}, time.Time{}, 10)
+	if err != nil || len(anomalies) != 1 || anomalies[0].IncidentID != 0 {
+		t.Fatalf("legacy anomaly = %+v, err = %v", anomalies, err)
 	}
 }
 

@@ -43,6 +43,7 @@ request asked for: decisions and their reasoning live here.
 | 024 | Downsample for display, keep raw for analysis | Accepted |
 | 025 | Ads-free, public read-only demo in v1 | Accepted |
 | 026 | Suspected-collision detector, unconfirmed by design | Accepted |
+| 027 | RAM traffic buffer with shutdown flush and incident sampling (POC) | Accepted |
 
 ---
 
@@ -896,6 +897,46 @@ therefore has to be high-signal, cross-vessel, and explicitly unconfirmed.
   safety.
 - Pair scanning is O(candidate pairs) per window; use a spatial grid/H3 bucket to
   avoid all-pairs comparison at basin scale.
+
+---
+
+## ADR-027 — RAM traffic buffer with shutdown flush and incident sampling (POC)
+
+**Status:** Accepted
+
+**Context.** The POC was persisting every polled position immediately, so a busy
+minute-by-minute feed filled SQLite with routine traffic while the UI still
+showed the same positions. Reviewers care about the newest position of every
+track and about flagged segments, not about a dense archive of unremarkable fixes.
+The request sets a 100 MB default traffic budget and distinct disk rules for
+normal and flagged data.
+
+**Decision.** Normal traffic lives in a bounded RAM buffer (default 100 MiB) and
+is sampled to one stored fix per ten minutes per track; the newest fix is always
+retained for the read API. On a graceful shutdown, and after one-shot ingest, the
+buffer is flushed to SQLite and reloaded on the next start. A flag is persisted
+immediately together with the preceding RAM history of that track. Repeated
+flags of the same code are limited to one saved fix per five minutes; a first
+flag, a different code, and a flag after a clean position bypass that limit.
+Consecutive flags of one code with no intervening clean position form a single
+incident; the map still draws all flagged points while the review list shows one
+row per incident.
+
+**Alternatives considered.**
+- *Persist everything, prune aggressively*: simplest, but loses the newest
+  positions the UI needs and makes incidents hard to reconstruct.
+- *Drop normal traffic entirely*: cheapest, but a first flag would have no track
+  context and a restart would lose the visible live picture.
+- *Five-minute sampling for every track*: uniform, but discards far more normal
+  detail than needed and makes flag context coarse.
+
+**Consequences.**
+- The RAM budget is approximate (sized from fix payloads); the disk cap defaults
+  to 100 MiB so a full flush fits.
+- A hard kill (SIGKILL) loses everything still in RAM. Graceful `SIGTERM`/`Ctrl+C`
+  and the one-shot `ingest` command flush explicitly.
+- Incident IDs are persisted with flags, so grouping is stable across restarts;
+  legacy rows without an ID are treated as single-fixing incidents until flushed.
 
 ---
 

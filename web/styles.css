@@ -83,6 +83,9 @@ h3 { margin: 1rem 0 .4rem; font-size: .9rem; color: var(--muted); }
 .db-bar { display: block; height: 100%; background: var(--accent); transition: width .25s ease; }
 .db-bar.warn { background: var(--warning); }
 .db-bar.full { background: var(--danger); }
+.ram-bar { display: block; height: 100%; background: var(--accent-bright); transition: width .25s ease; }
+.ram-bar.warn { background: var(--warning); }
+.ram-bar.full { background: var(--danger); }
 button {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: .35rem .7rem; cursor: pointer;

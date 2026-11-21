@@ -20,13 +20,16 @@ import (
 	"ais-scope/internal/core"
 	"ais-scope/internal/ingest"
 	"ais-scope/internal/store"
+	"ais-scope/internal/traffic"
 )
 
 const (
-	defaultDB        = "data/ais-scope.db"
-	defaultWeb       = "web"
-	defaultAddr      = ":8080"
-	defaultMaxMB     = 50
+	defaultDB   = "data/ais-scope.db"
+	defaultWeb  = "web"
+	defaultAddr = ":8080"
+	// The disk cap matches the RAM budget so a full graceful flush fits.
+	defaultMaxMB     = 100
+	defaultRAMMB     = 100
 	absoluteMaxMB    = 1000
 	defaultRetention = 24 * time.Hour
 	defaultPoll      = time.Minute
@@ -76,6 +79,7 @@ func serve(args []string) error {
 	webDir := fs.String("web", defaultWeb, "static web directory")
 	addr := fs.String("addr", defaultAddr, "listen address")
 	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
+	maxRAMMB := fs.Int("max-ram-mb", defaultRAMMB, "RAM budget for normal AIS traffic in MiB")
 	retention := fs.Duration("retention", defaultRetention, "position retention")
 	poll := fs.Duration("poll", defaultPoll, "Digitraffic polling interval; 0 disables polling")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window per poll")
@@ -91,8 +95,20 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	buf, err := openTraffic(ctx, st, *maxRAMMB)
+	if err != nil {
+		return err
+	}
+	// Defers run in reverse order: flush RAM before closing the database, even
+	// when the server is stopped with SIGTERM.
+	defer func() {
+		if _, err := buf.Flush(context.Background()); err != nil {
+			log.Printf("flush live traffic: %v", err)
+		}
+	}()
+
 	client := ais.NewClient("", userAgent, 20*time.Second)
-	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback))
+	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback), ingest.WithTraffic(buf))
 	if *poll > 0 {
 		go ingestor.RunLoop(ctx, *poll)
 		log.Printf("polling Digitraffic every %s (lookback %s)", *poll, *lookback)
@@ -100,7 +116,7 @@ func serve(args []string) error {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           api.New(st, *webDir).Handler(),
+		Handler:           api.New(st, *webDir, api.WithTraffic(buf)).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -108,7 +124,7 @@ func serve(args []string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("serving %s (db=%s, cap=%d MiB)", *addr, *dbPath, *maxMB)
+		log.Printf("serving %s (db=%s, cap=%d MiB, RAM cap=%d MiB)", *addr, *dbPath, *maxMB, *maxRAMMB)
 		errCh <- srv.ListenAndServe()
 	}()
 	select {
@@ -128,6 +144,7 @@ func ingestOnce(args []string) error {
 	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
 	dbPath := fs.String("db", defaultDB, "SQLite file path")
 	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
+	maxRAMMB := fs.Int("max-ram-mb", defaultRAMMB, "RAM budget for normal AIS traffic in MiB")
 	retention := fs.Duration("retention", defaultRetention, "position retention")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window")
 	fixtureLocations := fs.String("fixture-locations", "", "recorded Digitraffic locations JSON")
@@ -140,6 +157,16 @@ func ingestOnce(args []string) error {
 		return err
 	}
 	defer st.Close()
+
+	buf, err := openTraffic(context.Background(), st, *maxRAMMB)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if _, err := buf.Flush(context.Background()); err != nil {
+			log.Printf("flush live traffic: %v", err)
+		}
+	}()
 
 	now := time.Now().UTC()
 	var fixes []core.Fix
@@ -185,9 +212,14 @@ func ingestOnce(args []string) error {
 		}
 	}
 
-	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback))
+	ingestor := ingest.New(client, st, ingest.WithLookback(*lookback), ingest.WithTraffic(buf))
 	result, err := ingestor.Ingest(context.Background(), fixes, vessels, now)
 	if err != nil {
+		return err
+	}
+	// A one-shot ingest has no long-running process to shut down, so persist
+	// the RAM view here before reporting the final store statistics.
+	if _, err := buf.Flush(context.Background()); err != nil {
 		return err
 	}
 	stats, err := st.Stats(context.Background())
@@ -198,6 +230,15 @@ func ingestOnce(args []string) error {
 		result.Fixes, result.Vessels, result.Anomalies, result.Pruned,
 		stats.DBBytes, stats.MaxDBBytes)
 	return nil
+}
+
+func openTraffic(ctx context.Context, st *store.Store, maxRAMMB int) (*traffic.Buffer, error) {
+	if maxRAMMB <= 0 {
+		return nil, fmt.Errorf("max-ram-mb must be positive")
+	}
+	cfg := traffic.DefaultConfig()
+	cfg.MaxRAMBytes = int64(maxRAMMB) << 20
+	return traffic.Open(ctx, st, cfg)
 }
 
 func openStore(path string, maxMB int, retention time.Duration) (*store.Store, error) {

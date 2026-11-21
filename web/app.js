@@ -373,20 +373,28 @@
   async function loadHealth() {
     const health = await api("/api/v1/health");
     const s = health.store;
+    const r = health.ram || {};
     const mb = s.db_bytes / (1024 * 1024);
     const cap = s.max_db_bytes / (1024 * 1024);
     const pct = cap > 0 ? Math.min(100, (mb / cap) * 100) : 0;
     const barClass = pct >= 90 ? "full" : pct >= 70 ? "warn" : "";
+    const ramMB = (r.bytes || 0) / (1024 * 1024);
+    const ramCap = (r.max_bytes || 0) / (1024 * 1024);
+    const ramPct = ramCap > 0 ? Math.min(100, (ramMB / ramCap) * 100) : 0;
+    const ramClass = ramPct >= 90 ? "full" : ramPct >= 70 ? "warn" : "";
     const sourceError = health.ingest.last_error
       ? ` · <span class="source-error" title="${h(health.ingest.last_error)}">source error</span>`
       : "";
     el.health.innerHTML =
-      `<strong>${h(health.source)}</strong> · ${h(s.positions)} positions · ` +
-      `${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
+      `<strong>${h(health.source)}</strong> · ${h(s.positions)} stored · ` +
+      `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
       `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · ` +
+      `RAM ${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB (${ramPct.toFixed(0)}%) · ` +
       `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
       `<span class="db-meter" title="Database ${pct.toFixed(0)}% of limit">` +
-      `<span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>`;
+      `<span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>` +
+      `<span class="db-meter" title="RAM buffer ${ramPct.toFixed(0)}% of limit">` +
+      `<span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span>`;
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
@@ -421,11 +429,11 @@
       tick.textContent = fmtClock(first + (last - first) * frac);
       el.timeTicks.append(tick);
     }
-    // Red ticks mark the start of each stored review flag, making the useful
-    // parts of the timeline easy to seek to.
+    // Red ticks mark the start of each incident, making the useful parts of
+    // the timeline easy to seek to.
     const seen = new Set();
     for (const item of state.flagged) {
-      for (const flag of item.anomalies || []) {
+      for (const flag of incidentsOf(item)) {
         const ts = Date.parse(flag.started_at);
         if (!Number.isFinite(ts) || ts < first || ts > last) continue;
         const pct = Math.round(((ts - first) / (last - first)) * 100);
@@ -470,6 +478,13 @@
   // --- rendering ------------------------------------------------------------
   function flaggedMMSIs() {
     return new Set(state.flagged.map((item) => item.mmsi));
+  }
+
+  // The API still sends every flag point for map highlighting, but the review
+  // list and timeline show only the first flag of each incident.
+  function incidentsOf(item) {
+    if (item.incidents && item.incidents.length) return item.incidents;
+    return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
   }
 
   function filteredVessels() {
@@ -608,7 +623,7 @@
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
         });
         line.append(svg("title", {},
-          `${item.flag_emoji} ${item.name || item.mmsi} — ${item.anomalies.length} review flag(s)` +
+          `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
           (item.reviewed ? " · reviewed" : " · pending review")));
         line.addEventListener("click", () => {
           if (ignoreClick) return;
@@ -667,7 +682,7 @@
 
     const ordered = visible.sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
     for (const item of ordered) {
-      const flags = item.anomalies || [];
+      const flags = incidentsOf(item);
       const latest = flags[0];
       const li = document.createElement("li");
       li.tabIndex = 0;
@@ -680,7 +695,7 @@
         `<span class="flag">${h(item.flag_emoji)}</span> ` +
         `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
         `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
-        `<span class="flags">${flags.length} review flag(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
+        `<span class="flags">${flags.length} incident(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
       if (!item.reviewed) {
         const button = document.createElement("button");
         button.type = "button";
@@ -724,7 +739,7 @@
 
   async function selectFlagged(item, anomaly) {
     await selectVessel(item.mmsi, false);
-    const flag = anomaly || (item.anomalies || [])[0];
+    const flag = anomaly || (item.incidents || item.anomalies || [])[0];
     if (flag) {
       state.highlighted = { ...flag, mmsi: item.mmsi };
       renderTrack();
@@ -789,10 +804,13 @@
       .map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`)
       .join("");
 
-    el.anomalyList.innerHTML = anomalies.length
+    // Every flagged point is drawn on the track, but the review list shows
+    // only the first flag of each incident.
+    const incidents = anomalies.filter((a) => a.first_in_incident !== false);
+    el.anomalyList.innerHTML = incidents.length
       ? ""
       : `<li>No flags for this vessel in the stored window.</li>`;
-    anomalies.forEach((a) => {
+    incidents.forEach((a) => {
       const ev = a.evidence || {};
       const li = document.createElement("li");
       li.tabIndex = 0;

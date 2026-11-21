@@ -5,13 +5,13 @@ vessel inspection with photos where available, and a triage view of physically
 suspicious tracks with explicit, human-readable evidence.
 
 **Status: single-source POC implemented; now growing toward the full product.**
-The repository contains the planning documents plus a runnable Go POC: bounded
-SQLite storage, Digitraffic REST ingestion, read API, one versioned teleport
-detector, and an interactive web UI. SQLite is intentionally retained while the
-UI and detector workflow mature; Docker/PostgreSQL are deferred and will be
-re-assessed later. The POC uses one local file and one data source to stay within
-the 1 GB development-data cap. See [docs/ROADMAP.md](docs/ROADMAP.md) for the
-build order and test gates.
+The repository contains the planning documents plus a runnable Go POC: a bounded
+in-memory traffic buffer with SQLite persistence, Digitraffic REST ingestion,
+read API, one versioned teleport detector, and an interactive web UI. SQLite is
+intentionally retained while the UI and detector workflow mature;
+Docker/PostgreSQL are deferred and will be re-assessed later. The POC uses one
+local file and one data source to stay within the 1 GB development-data cap. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for the build order and test gates.
 
 ## What the app will do
 
@@ -59,12 +59,26 @@ go run ./cmd/ais-scope serve
 ```
 
 For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
-once, and `serve` polls every minute by default. The local DB defaults to 50 MiB
-with 24 h retention for unflagged history; caps over 1000 MiB are rejected.
-Flagged tracks keep their history for one year by default. Data is pruned after
-each ingest batch, and the admin UI can change the limits, prune immediately, or
-clear the database. WAL journaling keeps committed data durable across restarts;
-the byte budget counts the database and its WAL/shared-memory files.
+once, and `serve` polls every minute by default. Normal positions stay in a RAM
+buffer (default 100 MiB, `--max-ram-mb`) at a 10-minute per-track resolution and
+are written to SQLite only on a graceful shutdown. The newest position of every
+track is always kept in RAM and overlaid on all read endpoints, so the UI shows
+live traffic despite the sparse disk history.
+
+A position that triggers a flag is persisted immediately, together with the
+history of its track. Repeated flags of the same kind are throttled to one saved
+position per 5 minutes; a first flag, a different flag, or a flag following a
+clean position is always saved. Consecutive flags of the same kind, separated
+only by clean positions, form one incident; the map draws every flagged point,
+while the review list shows only the first flag of each incident.
+
+The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
+for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
+their history for one year by default. Data is pruned after each ingest batch,
+and the admin UI can change the limits, prune immediately, or clear the database.
+WAL journaling keeps committed data durable across restarts; the byte budget
+counts the database and its WAL/shared-memory files. The one-shot `ingest`
+command flushes before exiting because it has no long-running shutdown.
 
 API endpoints: `/api/v1/health`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
@@ -90,14 +104,15 @@ The UI has no build step, CDN, or external tiles:
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Marking
   a track reviewed does not hide old flags, but a new flag makes it pending
-  again. Each flag event is also drawn so geographic clustering can be inspected.
+  again. Every flagged point is drawn so geographic clustering can be inspected,
+  while the review list and timeline show one entry per incident.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
   MMSI, flag, ship type, speed, staleness (> 5 min), and flagged status.
   Displayed times use the browser's local timezone; today's date is omitted and
   playhead ticks show only the clock time. API payloads remain UTC.
-- The compact header shows a visual database usage bar beside the DB settings
-  button; data-source details live behind the ⓘ button. DB settings are stored
+- The compact header shows visual database and RAM usage bars beside the DB
+  settings button; data-source details live behind the ⓘ button. DB settings are stored
   in the database and survive restarts; flagged history defaults to one year,
   while unflagged history uses the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a

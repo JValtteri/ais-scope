@@ -697,6 +697,16 @@ confidence is low.
 - Grouping must not hide a severe event: if any detection is high/critical, the row
   is high/critical even if the aggregate score is lower (defensive rule).
 
+**POC incident rule.** The runnable single-source POC groups consecutive flags of
+the same code into one incident; a different code or an intervening clean position
+starts a new one. Every atomic flag remains in the map geometry and is drawn as an
+individual point, but the review list shows only the first flag of each incident.
+`incident_id` is persisted with each flag so a restart does not split or merge an
+incident. Repeated flags of the same code are saved at most every five minutes;
+the first flag, a different code, and a flag after a clean position are always
+saved. Normal positions are sampled at ten-minute resolution in the RAM buffer
+and persisted on graceful shutdown.
+
 ## 7. False-positive controls
 
 | Cause | Detector affected | Control |
