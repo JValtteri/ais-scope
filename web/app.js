@@ -112,6 +112,8 @@
     debounce: null,
     viewDebounce: null,
   };
+  // Invalidates in-flight detail requests when the selection changes or clears.
+  let selectionToken = 0;
 
   // Review decisions live only in this browser. Each key identifies one
   // incident, so a new incident starts pending again without any server write.
@@ -671,7 +673,8 @@
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
       marker.append(svg("title", {}, `${v.flag_emoji || "🏳"} ${v.name || "Unknown"} (${v.mmsi}) · ${v.ship_type_label} · ${fmtNum(v.sog_kn)} kn`));
-      marker.addEventListener("click", () => {
+      marker.addEventListener("click", (event) => {
+        event.stopPropagation();
         if (ignoreClick) return;
         if (v.mmsi === state.selected && state.track.length) fitTrack();
         else selectVessel(v.mmsi);
@@ -726,7 +729,8 @@
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
           (item.reviewed ? " · reviewed" : " · pending review")));
-        line.addEventListener("click", () => {
+        line.addEventListener("click", (event) => {
+          event.stopPropagation();
           if (ignoreClick) return;
           if (item.mmsi === state.selected && state.track.length) fitTrack();
           else selectVessel(item.mmsi);
@@ -746,9 +750,11 @@
         }));
         group.append(svg("title", {},
           `${anomaly.code} · ${anomaly.summary} · severity ${anomaly.severity} · MMSI ${item.mmsi}`));
-        group.addEventListener("click", async () => {
+        group.addEventListener("click", async (event) => {
+          event.stopPropagation();
           if (ignoreClick) return;
-          await selectVessel(item.mmsi, false);
+          const detail = await selectVessel(item.mmsi, false);
+          if (!detail) return;
           state.highlighted = { ...anomaly, mmsi: item.mmsi };
           renderTrack();
           fitTrack();
@@ -845,7 +851,8 @@
   });
 
   async function selectFlagged(item, anomaly) {
-    await selectVessel(item.mmsi, false);
+    const detail = await selectVessel(item.mmsi, false);
+    if (!detail) return;
     const flag = anomaly || (item.incidents || item.anomalies || [])[0];
     if (flag) {
       state.highlighted = { ...flag, mmsi: item.mmsi };
@@ -856,18 +863,20 @@
 
   // Reload the selected vessel's detail without changing the view or clearing a
   // highlighted incident; used by periodic live refreshes.
-  async function loadSelection(mmsi) {
+  async function loadSelection(mmsi, token = selectionToken) {
     const [detail, track, anomalies] = await Promise.all([
       api(`/api/v1/vessels/${mmsi}`),
       api(`/api/v1/vessels/${mmsi}/track?limit=5000`),
       api("/api/v1/anomalies?limit=500"),
     ]);
+    if (token !== selectionToken || state.selected !== mmsi) return null;
     const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
     renderDetail(detail.vessel, detail.fix, track, relevant);
     return detail;
   }
 
   async function selectVessel(mmsi, focus = true) {
+    const token = ++selectionToken;
     state.selected = mmsi;
     state.selectedPoint = null;
     state.highlighted = null;
@@ -875,7 +884,8 @@
     renderVessels();
     renderFlaggedList();
     try {
-      const detail = await loadSelection(mmsi);
+      const detail = await loadSelection(mmsi, token);
+      if (!detail || token !== selectionToken || state.selected !== mmsi) return null;
       // A selected track is always centred and fitted, even if its last fix is
       // already inside the current viewport. Clicking it again has the same
       // effect (handled by the callers) after the track has been loaded here.
@@ -883,12 +893,15 @@
         if (state.track.length) fitTrack();
         else if (detail.fix) focusOn(detail.fix.lat, detail.fix.lon, 0.5);
       }
+      return detail;
     } catch (err) {
+      if (token !== selectionToken) return null;
       el.detail.hidden = false;
       state.selectedPoint = null;
       el.pointControls.hidden = true;
       el.pastWarning.hidden = true;
       el.detailFields.innerHTML = `<dl><dt>Error</dt><dd>${h(err.message)}</dd></dl>`;
+      return null;
     }
   }
 
@@ -1041,6 +1054,30 @@
     renderTrack();
   }
 
+  // Clear the vessel, highlighted incident and selected track point together.
+  // Empty-map clicks and Escape both land here.
+  function deselect() {
+    if (state.selected === null && state.highlighted === null && el.detail.hidden) return;
+    selectionToken += 1;
+    state.selected = null;
+    state.selectedPoint = null;
+    state.highlighted = null;
+    state.track = [];
+    state.anomalies = [];
+    state.detail = { vessel: null, fix: null, anomalies: [] };
+    lastDetailMMSI = null;
+    el.detail.hidden = true;
+    el.detailFields.replaceChildren();
+    el.pointControls.hidden = true;
+    el.pastWarning.hidden = true;
+    el.anomalyList.replaceChildren();
+    el.dismissIncidents.hidden = true;
+    saveState();
+    renderVessels();
+    renderFlaggedList();
+    renderTrack();
+  }
+
   function selectedTrackStale() {
     const vessel = state.vessels.find((v) => v.mmsi === state.selected);
     if (vessel && Number.isFinite(vessel.stale_s)) return vessel.stale_s > STALE_SECONDS;
@@ -1088,6 +1125,10 @@
       group.append(svg("line", { x1: -10, y1: 0, x2: -5, y2: 0, class: "current-cross" }));
       group.append(svg("line", { x1: 5, y1: 0, x2: 10, y2: 0, class: "current-cross" }));
       group.append(svg("text", { x: 10, y: -8, class: "current-label" }, `MMSI ${state.selected}`));
+      group.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!ignoreClick) showLatestPoint();
+      });
       el.tracks.append(group);
     }
 
@@ -1218,6 +1259,12 @@
     event.preventDefault();
     zoomAt(event.deltaY > 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
   }, { passive: false });
+  // Interactive map elements stop propagation; a click that reaches here landed
+  // on empty map, so clear the current selection.
+  el.map.addEventListener("click", () => {
+    if (ignoreClick) return;
+    deselect();
+  });
   el.map.addEventListener("keydown", (event) => {
     const step = state.view.w * 0.08;
     if (event.key === "ArrowLeft") state.view.x -= step;
@@ -1395,6 +1442,7 @@
     if (event.key !== "Escape") return;
     if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
     else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
+    else deselect();
   });
 
   // --- live refresh ---------------------------------------------------------

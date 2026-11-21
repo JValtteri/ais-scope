@@ -113,7 +113,8 @@ The UI has no build step, CDN, or external tiles:
   shows the vessel's position report at that time, with a warning that the fix is
   historical; the Prev/Next buttons step through the track and **Back to latest**
   returns to the current position. Details are grouped into Identity, Vessel,
-  Voyage and Position report sections.
+  Voyage and Position report sections. Clicking empty map space or pressing Esc
+  clears the current selection.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Use
   **Dismiss** in the vessel's incident list to review them. Review decisions are

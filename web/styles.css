@@ -290,6 +290,7 @@ svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
 .selected-track.stale { opacity: .35; filter: none; }
 .track-start.stale { opacity: .4; }
 .track-start { fill: #7ee0a0; stroke: #06222a; stroke-width: 1; }
+.current-position { cursor: pointer; }
 .current-ring { fill: none; stroke: var(--accent-bright); stroke-width: 2; animation: pulse 1.6s ease-out infinite; }
 .current-dot { fill: #fff; stroke: #0a121a; stroke-width: 1.5; }
 .current-label { fill: var(--accent-bright); font-size: 11px; paint-order: stroke; stroke: #0a121a; stroke-width: 3; }

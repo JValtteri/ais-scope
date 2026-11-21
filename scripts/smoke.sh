@@ -118,6 +118,7 @@ grep -q "renderCities" web/app.js
 grep -q "timeZoneName" web/app.js
 grep -q "STALE_SECONDS" web/app.js
 grep -q "selectTrackPoint" web/app.js
+grep -q "function deselect" web/app.js
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
