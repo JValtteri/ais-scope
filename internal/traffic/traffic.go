@@ -1,10 +1,11 @@
 // Package traffic owns the bounded, in-memory view of live AIS traffic.
 //
 // Normal fixes stay in RAM at a 10-minute resolution and are written to disk
-// only on a graceful shutdown. Flagged fixes are written to disk immediately,
-// at most every five minutes for a repeated incident. The newest fix for every
-// track is always kept in RAM so the API can show current positions even when
-// the stored history is deliberately sparse.
+// only on a graceful shutdown. The first flag of an incident is written to disk
+// immediately; repeated flags, and clean fixes on an incident track, use a
+// five-minute resolution. The newest fix for every track is always kept in RAM
+// so the API can show current positions even when the stored history is
+// deliberately sparse.
 package traffic
 
 import (
@@ -346,9 +347,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix) (Result, error) {
 	// incident state across restarts.
 	f.FlagCode = signature
 
-	if signature == "" {
-		b.cleanSince[mmsi] = true
-	} else {
+	if signature != "" {
 		if b.cleanSince[mmsi] || b.pendingCode[mmsi] != signature {
 			b.incidentSeq++
 			b.currentIncident[mmsi] = b.incidentSeq
@@ -394,17 +393,21 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix) (Result, error) {
 			result.PendingAnomalies += len(found)
 		}
 	case b.flagged[mmsi]:
-		// An incident track is stored in full: every clean fix is written, and
-		// it becomes the new "previous saved datapoint". A flag that follows a
-		// clean fix therefore always meets the exception to the 5-minute rule.
-		if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
-			return result, err
+		// Clean fixes on an incident track use the same five-minute resolution
+		// as repeated flags. Only a *stored* clean fix proves the event stopped,
+		// so a short clean gap keeps the current incident open.
+		if !hasSaved || !f.EventTS.Before(savedAt.Add(b.cfg.FlagInterval)) {
+			if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
+				return result, err
+			}
+			b.savedCode[mmsi] = ""
+			b.savedAt[mmsi] = f.EventTS
+			b.lastRecorded[mmsi] = f.EventTS
+			b.cleanSince[mmsi] = true
+			result.PersistedFixes++
 		}
-		b.savedCode[mmsi] = ""
-		b.savedAt[mmsi] = f.EventTS
-		b.lastRecorded[mmsi] = f.EventTS
-		result.PersistedFixes++
 	default:
+		b.cleanSince[mmsi] = true
 		if !hasRecorded || !f.EventTS.Before(recordedAt.Add(b.cfg.NormalInterval)) {
 			b.history[mmsi] = append(b.history[mmsi], f)
 			b.lastRecorded[mmsi] = f.EventTS

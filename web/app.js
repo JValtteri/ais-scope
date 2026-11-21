@@ -21,7 +21,7 @@
   // ticks omit the zone to keep the timeline readable.
   const LOCAL_DATETIME = new Intl.DateTimeFormat(undefined, {
     year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour: "2-digit", minute: "2-digit",
     hourCycle: "h23", timeZoneName: "short",
   });
   const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
@@ -291,7 +291,7 @@
     if (!p) return "—";
     const now = localParts(LOCAL_DATETIME, Date.now());
     const isToday = now && p.year === now.year && p.month === now.month && p.day === now.day;
-    const clock = `${p.hour}:${p.minute}:${p.second}`;
+    const clock = `${p.hour}:${p.minute}`;
     const zone = withZone ? timeZoneLabel(p) : "";
     return isToday ? `${clock}${zone}` : `${p.year}-${p.month}-${p.day} ${clock}${zone}`;
   }
@@ -391,10 +391,12 @@
       `DB ${mb.toFixed(1)}/${cap.toFixed(0)} MiB (${pct.toFixed(0)}%) · ` +
       `RAM ${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB (${ramPct.toFixed(0)}%) · ` +
       `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
-      `<span class="db-meter" title="Database ${pct.toFixed(0)}% of limit">` +
-      `<span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>` +
-      `<span class="db-meter" title="RAM buffer ${ramPct.toFixed(0)}% of limit">` +
-      `<span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span>`;
+      `<span class="usage-meter" title="Database ${pct.toFixed(0)}% of limit">` +
+      `<span class="meter-label">DB</span>` +
+      `<span class="db-meter"><span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span></span>` +
+      `<span class="usage-meter" title="RAM buffer ${ramPct.toFixed(0)}% of limit">` +
+      `<span class="meter-label">RAM</span>` +
+      `<span class="db-meter"><span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span></span>`;
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
@@ -565,7 +567,8 @@
       const stale = v.stale_s > STALE_SECONDS;
       const group = v.ship_type_group || "unknown";
       const marker = svg("g", {
-        transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${s.toFixed(4)})`,
+        // Ship markers are 1.5x the original size so they are easier to click.
+        transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${(s * 1.5).toFixed(4)})`,
         class: `vessel-marker ${group}${stale ? " stale" : ""}${v.mmsi === state.selected ? " active" : ""}`,
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
@@ -809,7 +812,7 @@
     const incidents = anomalies.filter((a) => a.first_in_incident !== false);
     el.anomalyList.innerHTML = incidents.length
       ? ""
-      : `<li>No flags for this vessel in the stored window.</li>`;
+      : `<li>No incidents for this vessel in the stored window.</li>`;
     incidents.forEach((a) => {
       const ev = a.evidence || {};
       const li = document.createElement("li");

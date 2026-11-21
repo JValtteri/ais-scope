@@ -697,15 +697,18 @@ confidence is low.
 - Grouping must not hide a severe event: if any detection is high/critical, the row
   is high/critical even if the aggregate score is lower (defensive rule).
 
-**POC incident rule.** The runnable single-source POC groups consecutive flags of
-the same code into one incident; a different code or an intervening clean position
-starts a new one. Every atomic flag remains in the map geometry and is drawn as an
-individual point, but the review list shows only the first flag of each incident.
-`incident_id` is persisted with each flag so a restart does not split or merge an
-incident. Repeated flags of the same code are saved at most every five minutes;
-the first flag, a different code, and a flag after a clean position are always
-saved. Normal positions are sampled at ten-minute resolution in the RAM buffer
-and persisted on graceful shutdown.
+**POC incident rule.** The runnable single-source POC treats one kind of
+suspicious behaviour (for example, repeated apparent teleports during GPS
+jamming) as one incident. The first flag is saved immediately, repeated flags of
+that kind are saved at five-minute resolution, and a different kind of flag
+starts a new incident that is also saved immediately. Clean positions on an
+incident track are stored at the same five-minute resolution; only a stored
+clean position ends the incident, so a short clean gap does not reopen it as a
+new incident. Every saved anomalous position is drawn as an individual map
+point, but the review list shows only the first flag of each incident.
+`incident_id` is persisted with each flag so a restart does not split or merge
+an incident. Normal positions are sampled at ten-minute resolution in the RAM
+buffer and persisted on graceful shutdown.
 
 ## 7. False-positive controls
 

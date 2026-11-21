@@ -104,12 +104,12 @@ func TestRAMOnlyPositionsAreVisible(t *testing.T) {
 func TestFlagsAreGroupedIntoIncidents(t *testing.T) {
 	s, buf, now := newLiveServer(t, flagDetector{})
 	fixes := []core.Fix{
-		liveFix(60, now.Add(-5*time.Minute)),
-		liveFix(61, now.Add(-4*time.Minute)),   // incident 1
-		liveFix(61, now.Add(-210*time.Second)), // incident 1, throttled to RAM
-		liveFix(60, now.Add(-3*time.Minute)),   // clean: ends incident
-		liveFix(61, now.Add(-2*time.Minute)),   // incident 2
-		liveFix(62, now.Add(-time.Minute)),     // incident 3
+		liveFix(60, now.Add(-10*time.Minute)),
+		liveFix(61, now.Add(-9*time.Minute)), // incident 1
+		liveFix(61, now.Add(-8*time.Minute)), // incident 1, throttled to RAM
+		liveFix(60, now.Add(-3*time.Minute)), // clean stored at 5-min resolution: ends incident 1
+		liveFix(61, now.Add(-2*time.Minute)), // incident 2
+		liveFix(62, now.Add(-time.Minute)),   // incident 3
 	}
 	if _, err := buf.Ingest(ctx(), fixes, nil, now); err != nil {
 		t.Fatal(err)

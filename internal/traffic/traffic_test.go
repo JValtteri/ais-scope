@@ -168,9 +168,9 @@ func TestIncidentBoundaries(t *testing.T) {
 		testFix(60, testStart),
 		testFix(61, testStart.Add(time.Minute)),   // incident 1
 		testFix(61, testStart.Add(2*time.Minute)), // incident 1 (same flag)
-		testFix(60, testStart.Add(3*time.Minute)), // clean: ends incident
-		testFix(61, testStart.Add(4*time.Minute)), // incident 2
-		testFix(62, testStart.Add(5*time.Minute)), // incident 3 (different flag)
+		testFix(60, testStart.Add(7*time.Minute)), // clean stored at 5-min resolution: ends incident
+		testFix(61, testStart.Add(8*time.Minute)), // incident 2
+		testFix(62, testStart.Add(9*time.Minute)), // incident 3 (different flag)
 	}
 	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -188,6 +188,42 @@ func TestIncidentBoundaries(t *testing.T) {
 	}
 	if len(counts) != 3 || counts[0] != 0 {
 		t.Fatalf("incident counts = %v, want three non-zero incidents", counts)
+	}
+}
+
+func TestShortCleanGapStaysInOneIncident(t *testing.T) {
+	ctx := context.Background()
+	det := &stubDetector{flagFor: map[float64]string{61: "FLAG_A"}}
+	b, st := newTestBuffer(t, Config{FlagInterval: 5 * time.Minute}, det)
+	fixes := []core.Fix{
+		testFix(60, testStart),                     // normal RAM fix, promoted later
+		testFix(61, testStart.Add(time.Minute)),    // first flag: save, incident 1
+		testFix(60, testStart.Add(2*time.Minute)),  // clean < 5 min: RAM only
+		testFix(61, testStart.Add(3*time.Minute)),  // same flag < 5 min: RAM only, incident 1
+		testFix(61, testStart.Add(7*time.Minute)),  // same flag >= 5 min: save, incident 1
+		testFix(60, testStart.Add(8*time.Minute)),  // clean < 5 min: RAM only
+		testFix(60, testStart.Add(12*time.Minute)), // clean >= 5 min: save, incident 1 ends
+		testFix(61, testStart.Add(13*time.Minute)), // flag after stored clean: save, incident 2
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anomalies) != 4 {
+		t.Fatalf("anomalies = %d, want 4", len(anomalies))
+	}
+	counts := map[int64]int{}
+	for _, a := range anomalies {
+		counts[a.IncidentID]++
+	}
+	if len(counts) != 2 || !((counts[1] == 3 && counts[2] == 1) || (counts[1] == 1 && counts[2] == 3)) {
+		t.Fatalf("incident counts = %v, want one incident with 3 flags and one with 1", counts)
+	}
+	if got := diskFixCount(t, st, 230000001); got != 5 {
+		t.Fatalf("disk fixes = %d, want 5 (promoted history, two flags, one stored clean, one new flag)", got)
 	}
 }
 

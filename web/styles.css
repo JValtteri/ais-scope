@@ -75,8 +75,13 @@ h3 { margin: 1rem 0 .4rem; font-size: .9rem; color: var(--muted); }
   background: var(--line); margin: 0 auto .1rem;
 }
 .time-event::before { height: .4rem; background: var(--danger); }
+.usage-meter {
+  display: inline-flex; align-items: center; gap: .25rem;
+  margin-left: .5rem; white-space: nowrap; vertical-align: middle;
+}
+.meter-label { font-size: .65rem; font-weight: 700; color: var(--muted); }
 .db-meter {
-  display: inline-block; vertical-align: middle; margin-left: .4rem;
+  display: inline-block; vertical-align: middle;
   height: .3rem; width: 5rem; max-width: 100%;
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; overflow: hidden;
 }
@@ -131,11 +136,15 @@ svg#map.dragging { cursor: grabbing; }
   display: grid; gap: .18rem; pointer-events: none;
 }
 .key { display: inline-block; width: .85rem; height: .5rem; margin-right: .35rem; vertical-align: middle; }
-.key-vessel { background: var(--accent); clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
+/* Swatches reuse the exact colours of the SVG classes they describe. */
+.key-vessel {
+  background: linear-gradient(90deg, #63c7d6 0 33%, #c9a0f0 33% 66%, #7ee0a0 66%);
+  clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%);
+}
 .key-stale { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%); }
 .key-flag-track { border-top: 2px dashed var(--danger); }
-.key-reviewed { border-top: 2px dashed var(--muted); }
-.key-flag-event { border: 2px solid var(--warning); border-radius: 50%; height: .7rem; }
+.key-reviewed { border-top: 2px dashed #799a91; }
+.key-flag-event { border: 2px solid var(--warning); border-radius: 50%; height: .7rem; background: rgba(242, 179, 102, .15); }
 .key-selected { border-top: 3px solid var(--accent-bright); }
 .map-note { color: var(--muted); font-size: .75rem; margin: .45rem 0 0; }
 

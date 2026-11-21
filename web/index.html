@@ -87,12 +87,12 @@
           </div>
 
           <div class="legend" aria-label="Map legend">
-            <div><span class="key key-vessel"></span> vessel</div>
+            <div><span class="key key-vessel"></span> vessel (colour = type)</div>
             <div><span class="key key-stale"></span> stale position</div>
-            <div><span class="key key-flag-track"></span> flagged track</div>
+            <div><span class="key key-selected"></span> AIS track (selected)</div>
+            <div><span class="key key-flag-track"></span> track with incident</div>
             <div><span class="key key-reviewed"></span> reviewed track</div>
-            <div><span class="key key-flag-event"></span> review flag</div>
-            <div><span class="key key-selected"></span> selected track</div>
+            <div><span class="key key-flag-event"></span> anomalous fix</div>
           </div>
         </div>
 
@@ -103,7 +103,7 @@
         <section class="card detail" id="detail" hidden>
           <h2>Vessel detail</h2>
           <dl id="detail-fields"></dl>
-          <h3>Flags for review</h3>
+          <h3>Incidents for review</h3>
           <ul id="anomaly-list" class="anomaly-list"></ul>
         </section>
 
@@ -151,7 +151,7 @@
   </div>
 
   <footer>
-    <span>AIS Scope POC · offline basemap · data capped locally at 50 MiB by default · map view saved in this browser</span>
+    <span>AIS Scope POC · offline basemap · database and RAM capped locally at 100 MiB by default · map view saved in this browser</span>
   </footer>
 
   <script src="/app.js"></script>

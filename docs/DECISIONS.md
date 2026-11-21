@@ -915,12 +915,13 @@ normal and flagged data.
 is sampled to one stored fix per ten minutes per track; the newest fix is always
 retained for the read API. On a graceful shutdown, and after one-shot ingest, the
 buffer is flushed to SQLite and reloaded on the next start. A flag is persisted
-immediately together with the preceding RAM history of that track. Repeated
-flags of the same code are limited to one saved fix per five minutes; a first
-flag, a different code, and a flag after a clean position bypass that limit.
-Consecutive flags of one code with no intervening clean position form a single
-incident; the map still draws all flagged points while the review list shows one
-row per incident.
+immediately together with the preceding RAM history of that track. One incident
+is one kind of suspicious behaviour: a first flag and a different kind of flag
+are saved immediately, while repeated flags of the same kind and clean fixes on
+an incident track are stored at five-minute resolution. Only a stored clean fix
+ends the incident, so a brief clean gap does not split a jamming event. The map
+draws every saved anomalous position while the review list shows one row per
+incident.
 
 **Alternatives considered.**
 - *Persist everything, prune aggressively*: simplest, but loses the newest

@@ -66,11 +66,14 @@ track is always kept in RAM and overlaid on all read endpoints, so the UI shows
 live traffic despite the sparse disk history.
 
 A position that triggers a flag is persisted immediately, together with the
-history of its track. Repeated flags of the same kind are throttled to one saved
-position per 5 minutes; a first flag, a different flag, or a flag following a
-clean position is always saved. Consecutive flags of the same kind, separated
-only by clean positions, form one incident; the map draws every flagged point,
-while the review list shows only the first flag of each incident.
+history of its track. An incident is one kind of suspicious behaviour: the first
+flag of a new incident is always saved immediately, while repeated flags of the
+same kind are stored at 5-minute resolution. A different kind of flag is a new
+incident and is also saved immediately. Clean positions on an incident track
+follow the same 5-minute resolution; only a clean position that was actually
+stored ends the incident, so a brief clean gap does not split a jamming event
+into several incidents. The map draws every saved anomalous position, while the
+review list under vessel details shows only the first flag of each incident.
 
 The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
 for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
