@@ -83,7 +83,7 @@ WAL journaling keeps committed data durable across restarts; the byte budget
 counts the database and its WAL/shared-memory files. The one-shot `ingest`
 command flushes before exiting because it has no long-running shutdown.
 
-API endpoints: `/api/v1/health`, `/api/v1/vessels`,
+API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
 geometry for the map, in one bounded response). Review/admin endpoints are
@@ -115,6 +115,9 @@ The UI has no build step, CDN, or external tiles:
   hide old flags, but a new flag makes the vessel pending again. Every flagged
   point is drawn so geographic clustering can be inspected, while the review
   list and timeline show one entry per incident.
+- The **Thresholds** tab lists every documented anomaly category, its codes,
+  and its threshold values. The active POC values come from the detector config;
+  the other rows are marked as planned rather than presented as live rules.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
   MMSI, flag, ship type (checkboxes with the same colour icons as the markers),

@@ -57,6 +57,8 @@ jq -e '.status == "ok" and .source == "digitraffic" and .store.positions > 0 and
 jq -e '.store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 jq -e '.ram.max_bytes == 104857600 and .ram.positions > 0' "$TMP/health.json" >/dev/null
 grep -q "loaded previous session data from database" "$TMP/server.log"
+curl -fsS "http://127.0.0.1:$PORT/api/v1/detectors" >"$TMP/detectors.json"
+jq -e '.count == 9 and (.active | index("teleport")) != null and (.items | length == 9) and (.severity_bands | length == 5)' "$TMP/detectors.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
@@ -80,6 +82,8 @@ grep -q "AIS Scope" "$TMP/index.html"
 grep -q "zoom-in" "$TMP/index.html"
 grep -q "Natural Earth" "$TMP/index.html"
 grep -q "tab-flagged" "$TMP/index.html"
+grep -q "tab-thresholds" "$TMP/index.html"
+grep -q "detector-catalog" "$TMP/index.html"
 grep -q "track-hits" "$TMP/index.html"
 grep -q "xMidYMid meet" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
@@ -89,6 +93,7 @@ grep -q "about-toggle" "$TMP/index.html"
 grep -q "about-menu" "$TMP/index.html"
 grep -q "dismiss-incidents" "$TMP/index.html"
 grep -q "dismissIncidents" web/app.js
+grep -q "loadDetectorCatalog" web/app.js
 grep -q "LIVE_REFRESH_MS" web/app.js
 grep -q "filter-type-list" "$TMP/index.html"
 grep -q "meter-value" web/styles.css

@@ -1,0 +1,174 @@
+package detector
+
+import "strconv"
+
+// Threshold is one explainable rule shown in the UI's threshold reference.
+type Threshold struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// Category is an anomaly detector family. Codes are the reason variants that
+// can appear on an anomaly row.
+type Category struct {
+	ID         string      `json:"id"`
+	Name       string      `json:"name"`
+	Codes      []string    `json:"codes"`
+	Status     string      `json:"status"`
+	Summary    string      `json:"summary"`
+	Thresholds []Threshold `json:"thresholds"`
+}
+
+// Band is a triage-score band used to label severity in the UI.
+type Band struct {
+	Label string `json:"label"`
+	Range string `json:"range"`
+}
+
+// Catalog returns every documented anomaly category. The active row is derived
+// from the same config the tracker uses, so the UI cannot drift from the code.
+func Catalog() []Category {
+	cfg := DefaultTeleportConfig()
+	return []Category{
+		{
+			ID:      TeleportDetector,
+			Name:    "Implausible position jump",
+			Codes:   []string{"TELEPORT", "POSITION_OUTLIER"},
+			Status:  "active",
+			Summary: "Compares consecutive observed positions. A jump that looks like a coordinate error is downgraded to a position outlier.",
+			Thresholds: []Threshold{
+				{"Distance", "≥ " + num(cfg.MinDistanceM) + " m"},
+				{"Implied speed", "≥ " + num(cfg.MinImpliedSpeedKn) + " kn"},
+				{"Gap between fixes", "≤ " + num(cfg.MaxGapS/3600) + " h"},
+				{"Outlier return window", "≤ 30 min"},
+				{"Outlier return", "jump > " + num(cfg.MinDistanceM) + " m and next fix within " + num(2*cfg.MinDistanceM) + " m"},
+				{"Full-product target", "≥ 2 km; > max(50 kn, type max + 20 kn); gap ≥ 2 s"},
+			},
+		},
+		{
+			ID:      "dark_gap",
+			Name:    "Not observed while en route",
+			Codes:   []string{"GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "GAP_UNCOVERED"},
+			Status:  "planned",
+			Summary: "Checks whether the position reported after a gap agrees with the last observed course and speed. Coverage is required before a gap can be treated as suspicious.",
+			Thresholds: []Threshold{
+				{"Gap", "> max(15 min, 5 × local median interval)"},
+				{"En route", "median SOG ≥ 3 kn before and after"},
+				{"Projection error", "> max(20 km, 25% of predicted distance)"},
+				{"Course change", "≥ 45° with projection error > 10 km"},
+				{"Coverage", "≥ 0.6 of sampled path"},
+				{"Berth suppression", "SOG < 2 kn at either endpoint"},
+			},
+		},
+		{
+			ID:      "speed_change",
+			Name:    "Sharp speed change",
+			Codes:   []string{"SPEED_SPIKE", "SPEED_DROP", "SPEED_INCONSISTENT_WITH_TRACK"},
+			Status:  "planned",
+			Summary: "Compares median SOG before and after a point against what the ship type can physically accelerate to.",
+			Thresholds: []Threshold{
+				{"Window", "5 min before/after, median of 5 samples"},
+				{"Trigger", "ΔSOG ≥ min(12 kn, acceleration limit × 5)"},
+				{"Type limits", "tanker 1.5, cargo 2.0, passenger 5.0, high-speed 8.0, tug 6.0, fishing 4.0, other 4.0 kn/min"},
+				{"Guards", "SOG > 2 kn before; ROT < 20°/min; outside ports"},
+			},
+		},
+		{
+			ID:      "sideslip",
+			Name:    "Sustained heading/course mismatch",
+			Codes:   []string{"SIDESLIP", "HEADING_OFFSET_PERSISTENT"},
+			Status:  "planned",
+			Summary: "Looks for a vessel moving sideways relative to its bow for longer than currents or a turn can explain.",
+			Thresholds: []Threshold{
+				{"Window", "≥ 5 fixes in 10 min"},
+				{"Crab angle", "median |COG − heading| ≥ 30° for ≥ 10 min"},
+				{"Lateral offset", "≥ 500 m"},
+				{"Speed", "SOG ≥ 4 kn"},
+				{"Turn exclusion", "ROT < 20°/min and |ΔCOG| < 30°"},
+				{"Persistent bias", "std < 5° for > 6 h (lower severity)"},
+			},
+		},
+		{
+			ID:      "motion_inconsistent",
+			Name:    "Reported motion does not match track",
+			Codes:   []string{"MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH"},
+			Status:  "planned",
+			Summary: "Compares reported SOG/COG with the displacement over the same window, even when heading is unavailable.",
+			Thresholds: []Threshold{
+				{"Window", "≥ 5 fixes in 10 min"},
+				{"Speed error", "≥ 3 kn"},
+				{"Direction error", "≥ 30° with actual speed ≥ 3 kn"},
+				{"Exclusions", "turns, ports, and windows spanning a gap"},
+			},
+		},
+		{
+			ID:      "land",
+			Name:    "Track crosses land",
+			Codes:   []string{"LAND_CROSSING"},
+			Status:  "planned",
+			Summary: "Checks the sampled path against a buffered land mask; a single bad fix is treated as an outlier instead.",
+			Thresholds: []Threshold{
+				{"Sampling", "every 200 m with a 300 m inland buffer"},
+				{"Fix rule", "≥ 3 fixes ≥ 1 km inland"},
+				{"Path rule", "≥ 2 km inland continuously"},
+				{"Single fix", "downgraded to POSITION_OUTLIER"},
+			},
+		},
+		{
+			ID:      "identity",
+			Name:    "Contradictory identity",
+			Codes:   []string{"MMSI_SIMULTANEOUS_POSITIONS", "IMO_INVALID", "MID_MISMATCH", "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED", "IMO_CONFLICT"},
+			Status:  "planned",
+			Summary: "Looks for one MMSI in two places at once or static data that changes without a plausible port call or gap.",
+			Thresholds: []Threshold{
+				{"Simultaneous positions", "> 50 km apart within 10 min, ≥ 2 fixes per cluster"},
+				{"Dimensions", "> 20% change mid-voyage"},
+				{"Static changes", "name/callsign/type change without a long gap or port call"},
+				{"Identifiers", "invalid IMO checksum or MID/flag mismatch"},
+			},
+		},
+		{
+			ID:      "correlated_jumps",
+			Name:    "Correlated position jumps",
+			Codes:   []string{"CORRELATED_POSITION_JUMPS"},
+			Status:  "planned",
+			Summary: "Detects an area-level pattern where multiple vessels jump between the same source and target areas, which may indicate GNSS interference.",
+			Thresholds: []Threshold{
+				{"Window", "30 min of teleport events"},
+				{"Source cluster", "DBSCAN radius 10 km, ≥ 3 samples"},
+				{"Target cluster", "DBSCAN radius 100 m"},
+				{"Vessels", "≥ 3 distinct MMSIs"},
+			},
+		},
+		{
+			ID:      "suspected_collision",
+			Name:    "Suspected collision (unconfirmed)",
+			Codes:   []string{"SUSPECTED_COLLISION"},
+			Status:  "planned",
+			Summary: "Combines close approach with a kinematic discontinuity. AIS cannot confirm contact, so the result is always a review item.",
+			Thresholds: []Threshold{
+				{"CPA", "≤ 300 m"},
+				{"Window", "10 min, ≥ 3 fixes per vessel, SOG ≥ 5 kn before"},
+				{"Speed drop", "≥ 70% within 3 min or 6 kn → 2 kn"},
+				{"Course change", "≥ 30° with deceleration > 2× type limit"},
+				{"Track end", "within 500 m and no fix for ≥ 30 min"},
+				{"Port penalty", "confidence reduced within 1 km of port"},
+			},
+		},
+	}
+}
+
+// SeverityBands mirrors the triage bands used by the scoring rules.
+func SeverityBands() []Band {
+	return []Band{
+		{"Info", "< 0.25"},
+		{"Low", "0.25–0.44"},
+		{"Medium", "0.45–0.64"},
+		{"High", "0.65–0.84"},
+		{"Critical", "≥ 0.85"},
+	}
+}
+
+func num(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}

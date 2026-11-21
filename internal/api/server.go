@@ -15,6 +15,7 @@ import (
 
 	"ais-scope/internal/ais"
 	"ais-scope/internal/core"
+	"ais-scope/internal/detector"
 	"ais-scope/internal/store"
 	"ais-scope/internal/traffic"
 )
@@ -50,6 +51,7 @@ func New(st *store.Store, webDir string, opts ...Option) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
+	mux.HandleFunc("GET /api/v1/detectors", s.detectors)
 	mux.HandleFunc("GET /api/v1/vessels", s.vessels)
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.vessel)
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.track)
@@ -119,6 +121,23 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			"flag_interval_s":   int(traffic.DefaultFlagInterval.Seconds()),
 		},
 		"caveat": "Coverage is limited to the Digitraffic Finnish AIS network. A missing report is not proof that a vessel switched off AIS.",
+	})
+}
+
+func (s *Server) detectors(w http.ResponseWriter, r *http.Request) {
+	items := detector.Catalog()
+	active := []string{}
+	for _, item := range items {
+		if item.Status == "active" {
+			active = append(active, item.ID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":          len(items),
+		"items":          items,
+		"active":         active,
+		"severity_bands": detector.SeverityBands(),
+		"note":           "The POC runs only the active detector. Other thresholds are from the design catalog and are not yet evaluated.",
 	})
 }
 

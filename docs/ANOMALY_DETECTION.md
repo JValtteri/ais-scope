@@ -895,6 +895,11 @@ in the Gulf of Finland and poor in the Danish straits is not ready.
 
 ## 10. Presentation in the UI
 
+The runnable POC exposes the detector catalog through `GET /api/v1/detectors`
+and renders it in the UI's **Thresholds** tab. Categories that are not yet
+evaluated by the POC are labelled "Planned"; the active teleport thresholds are
+read from the same config used by the tracker.
+
 ### 10.1 List row
 
 ```

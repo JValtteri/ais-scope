@@ -97,6 +97,33 @@ func TestHealth(t *testing.T) {
 	}
 }
 
+func TestDetectorCatalog(t *testing.T) {
+	s, _ := testServer(t)
+	code, body := get(t, s, "/api/v1/detectors")
+	if code != http.StatusOK {
+		t.Fatalf("detectors = %d %+v", code, body)
+	}
+	if body["count"] != float64(9) {
+		t.Fatalf("category count = %v", body["count"])
+	}
+	active, ok := body["active"].([]any)
+	if !ok || len(active) != 1 || active[0] != detector.TeleportDetector {
+		t.Fatalf("active detectors = %v", body["active"])
+	}
+	items, ok := body["items"].([]any)
+	if !ok || len(items) != 9 {
+		t.Fatalf("items = %v", body["items"])
+	}
+	teleport := items[0].(map[string]any)
+	thresholds := teleport["thresholds"].([]any)
+	if len(thresholds) == 0 || thresholds[0].(map[string]any)["value"] != "≥ 1000 m" {
+		t.Fatalf("teleport thresholds = %v", thresholds)
+	}
+	if bands, ok := body["severity_bands"].([]any); !ok || len(bands) != 5 {
+		t.Fatalf("severity bands = %v", body["severity_bands"])
+	}
+}
+
 func TestVesselsFiltersAndShape(t *testing.T) {
 	s, now := testServer(t)
 	path := "/api/v1/vessels?bbox=24,59.5,26,61&t=" + urlQuery(now)

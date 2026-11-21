@@ -113,7 +113,7 @@
 
         <section class="card">
           <h2 class="sr-only">Track lists</h2>
-          <div class="tabs" role="tablist" aria-label="Track lists">
+          <div class="tabs" role="tablist" aria-label="Sidebar panels">
             <button id="tab-vessels" class="tab" type="button" role="tab"
                     aria-selected="true" aria-controls="panel-vessels">Vessels
               <span id="vessel-count" class="count">0</span>
@@ -122,12 +122,17 @@
                     aria-selected="false" aria-controls="panel-flagged" tabindex="-1">Flagged
               <span class="badge"><span id="flagged-count">0</span><span class="sr-only"> flagged tracks</span></span>
             </button>
+            <button id="tab-thresholds" class="tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="panel-thresholds" tabindex="-1">Thresholds</button>
           </div>
           <div id="panel-vessels" role="tabpanel" aria-labelledby="tab-vessels">
             <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>
             <ul id="flagged-list" class="vessel-list" aria-live="polite"></ul>
+          </div>
+          <div id="panel-thresholds" role="tabpanel" aria-labelledby="tab-thresholds" hidden>
+            <div id="detector-catalog" class="catalog" aria-live="polite">Loading thresholds…</div>
           </div>
         </section>
       </aside>

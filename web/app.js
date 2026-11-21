@@ -58,8 +58,11 @@
     flaggedList: document.getElementById("flagged-list"),
     tabVessels: document.getElementById("tab-vessels"),
     tabFlagged: document.getElementById("tab-flagged"),
+    tabThresholds: document.getElementById("tab-thresholds"),
     panelVessels: document.getElementById("panel-vessels"),
     panelFlagged: document.getElementById("panel-flagged"),
+    panelThresholds: document.getElementById("panel-thresholds"),
+    detectorCatalog: document.getElementById("detector-catalog"),
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
     anomalyList: document.getElementById("anomaly-list"),
@@ -97,6 +100,7 @@
     track: [],
     anomalies: [],
     flagged: [],
+    catalog: null,
     highlighted: null,
     activeTab: "vessels",
     filters: { query: "", flag: "", types: [], minSog: null, staleOnly: false, flaggedOnly: false },
@@ -314,6 +318,32 @@
       throw new Error(`${path}: ${resp.status}${detail ? ` — ${detail}` : ""}`);
     }
     return resp.json();
+  }
+
+  function renderCatalog(data) {
+    const cards = (data.items || []).map((item) => {
+      const rules = (item.thresholds || []).map((rule) =>
+        `<div><dt>${h(rule.label)}</dt><dd>${h(rule.value)}</dd></div>`).join("");
+      const status = item.status === "active" ? "In use" : "Planned";
+      const codes = (item.codes || []).join(" · ");
+      return `<section class="catalog-card ${h(item.status)}">` +
+        `<div class="catalog-head"><h4>${h(item.name)}</h4><span class="catalog-status">${status}</span></div>` +
+        `<div class="catalog-code">${h(item.id)}</div>` +
+        `<p class="catalog-summary">${h(item.summary)}</p>` +
+        `<div class="catalog-codes">${h(codes)}</div>` +
+        `<dl class="catalog-rules">${rules}</dl></section>`;
+    }).join("");
+    const bands = (data.severity_bands || []).map((band) =>
+      `<div><dt>${h(band.label)}</dt><dd>${h(band.range)}</dd></div>`).join("");
+    el.detectorCatalog.innerHTML =
+      `<p class="catalog-note">${h(data.note)}</p>${cards}` +
+      `<div class="catalog-bands"><h4>Severity bands</h4><dl class="catalog-rules">${bands}</dl></div>`;
+  }
+
+  async function loadDetectorCatalog() {
+    const data = await api("/api/v1/detectors");
+    state.catalog = data;
+    renderCatalog(data);
   }
 
   // --- static layers --------------------------------------------------------
@@ -689,13 +719,16 @@
 
   function setActiveTab(tab) {
     state.activeTab = tab;
-    const vessels = tab === "vessels";
-    el.tabVessels.setAttribute("aria-selected", String(vessels));
-    el.tabFlagged.setAttribute("aria-selected", String(!vessels));
-    el.tabVessels.tabIndex = vessels ? 0 : -1;
-    el.tabFlagged.tabIndex = vessels ? -1 : 0;
-    el.panelVessels.hidden = !vessels;
-    el.panelFlagged.hidden = vessels;
+    const panels = [
+      [tab === "vessels", el.tabVessels, el.panelVessels],
+      [tab === "flagged", el.tabFlagged, el.panelFlagged],
+      [tab === "thresholds", el.tabThresholds, el.panelThresholds],
+    ];
+    for (const [active, button, panel] of panels) {
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+      panel.hidden = !active;
+    }
   }
 
   function renderFlaggedList() {
@@ -1035,10 +1068,13 @@
   el.resetView.addEventListener("click", resetView);
   window.addEventListener("resize", () => refreshOverlays());
 
-  el.tabVessels.addEventListener("click", () => setActiveTab("vessels"));
-  el.tabFlagged.addEventListener("click", () => setActiveTab("flagged"));
-  const tabs = [el.tabVessels, el.tabFlagged];
-  tabs.forEach((tab, index) => {
+  const tabs = [
+    [el.tabVessels, "vessels"],
+    [el.tabFlagged, "flagged"],
+    [el.tabThresholds, "thresholds"],
+  ];
+  tabs.forEach(([tab, id], index) => {
+    tab.addEventListener("click", () => setActiveTab(id));
     tab.addEventListener("keydown", (event) => {
       let next = null;
       if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
@@ -1047,8 +1083,8 @@
       else if (event.key === "End") next = tabs[tabs.length - 1];
       if (!next) return;
       event.preventDefault();
-      setActiveTab(next === el.tabVessels ? "vessels" : "flagged");
-      next.focus();
+      setActiveTab(next[1]);
+      next[0].focus();
     });
   });
 
@@ -1296,6 +1332,10 @@
     loadHealth(),
     loadLand("/data/baltic_land.geojson").catch((err) => console.warn("shoreline load failed", err)),
     loadFlags().catch((err) => console.warn("flag load failed", err)),
+    loadDetectorCatalog().catch((err) => {
+      el.detectorCatalog.textContent = `Threshold load failed: ${err.message}`;
+      console.warn("threshold load failed", err);
+    }),
   ])
     .then(loadVessels)
     .then(() => {
