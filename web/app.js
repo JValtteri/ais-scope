@@ -269,9 +269,21 @@
     refreshOverlays();
   }
 
+  // Pan to a point without changing the current zoom level.
+  function centerOn(p) {
+    const v = state.view;
+    v.x = p.x - v.w / 2;
+    v.y = p.y - v.h / 2;
+    applyView();
+    saveState();
+    refreshOverlays();
+  }
+
   // Zoom as far in as possible while keeping the whole selected track visible.
   // The only padding is a small margin so markers at the ends stay on screen;
   // the lower width bound keeps auto-fit wider than the manual zoom limit.
+  // If the view is already closer than a full fit, keep that zoom and pan to
+  // the ship instead of zooming out when a track is selected.
   function fitTrack() {
     if (!state.track.length) return;
     const points = state.track.map((p) => project(Number(p[0]), Number(p[1])));
@@ -285,12 +297,17 @@
     const padY = Math.max(spanY * 0.06, H * 0.004);
     const widthX = spanX + 2 * padX;
     const widthY = (spanY + 2 * padY) * W / H;
-    const w = Math.max(TRACK_FIT_MIN_W, Math.min(W, Math.max(widthX, widthY)));
-    const h = w * H / W;
+    const fitW = Math.max(TRACK_FIT_MIN_W, Math.min(W, Math.max(widthX, widthY)));
+    if (fitW > state.view.w) {
+      const point = selectedPoint() || state.track[state.track.length - 1];
+      centerOn(project(Number(point[0]), Number(point[1])));
+      return;
+    }
+    const h = fitW * H / W;
     state.view = {
-      x: (minX + maxX) / 2 - w / 2,
+      x: (minX + maxX) / 2 - fitW / 2,
       y: (minY + maxY) / 2 - h / 2,
-      w, h,
+      w: fitW, h,
     };
     applyView();
     saveState();
@@ -892,12 +909,14 @@
     try {
       const detail = await loadSelection(mmsi, token);
       if (!detail || token !== selectionToken || state.selected !== mmsi) return null;
-      // A selected track is always centred and fitted, even if its last fix is
-      // already inside the current viewport. Clicking it again has the same
-      // effect (handled by the callers) after the track has been loaded here.
+      // A selected track is always centred and fitted unless the view is
+      // already closer, in which case fitTrack keeps the zoom. Clicking it
+      // again has the same effect after the track has been loaded here.
       if (focus) {
         if (state.track.length) fitTrack();
-        else if (detail.fix) focusOn(detail.fix.lat, detail.fix.lon, 0.5);
+        else if (detail.fix) {
+          focusOn(detail.fix.lat, detail.fix.lon, Math.min(0.5, state.view.w / W));
+        }
       }
       return detail;
     } catch (err) {
