@@ -14,8 +14,10 @@
   const H = 600;
   // Manual zoom can go roughly ten 1.3x button steps closer than the old floor.
   const MIN_VIEW_W = 5 / Math.pow(1.3, 20);
-  // Projected coordinates need sub-pixel precision at the deepest manual zoom.
+  // Base projected-coordinate precision. The deepest manual zoom needs more
+  // digits than this, so coordDigits() scales it with the current view.
   const COORD_DIGITS = 4;
+  const MAX_COORD_DIGITS = 9;
   // Auto-fitting a track keeps a little context instead of zooming to the manual limit.
   const TRACK_FIT_MIN_W = 20;
   // Markers are drawn at constant on-screen size, so incident zoom is derived
@@ -225,9 +227,14 @@
     viewFrame = requestAnimationFrame(() => {
       viewFrame = 0;
       const v = state.view;
-      el.map.setAttribute("viewBox", `${v.x.toFixed(COORD_DIGITS)} ${v.y.toFixed(COORD_DIGITS)} ${v.w.toFixed(COORD_DIGITS)} ${v.h.toFixed(COORD_DIGITS)}`);
-      cullOverlays();
-      drawTrackCanvas();
+      const digits = coordDigits();
+      el.map.setAttribute("viewBox", `${v.x.toFixed(digits)} ${v.y.toFixed(digits)} ${v.w.toFixed(digits)} ${v.h.toFixed(digits)}`);
+      // While a gesture is active the marker layers are hidden and replaced by
+      // canvas dots, so there is nothing for culling to reveal until it ends.
+      if (!el.map.classList.contains("gesturing")) cullOverlays();
+      // A plain pan only translates the existing bitmap; zoom and pinch change
+      // the scale and need a full redraw.
+      if (!panningCanvas) drawTrackCanvas();
     });
   }
 
@@ -236,6 +243,16 @@
   // decimals collapses markers and dots to zero size.
   function screenSize(value) {
     return String(value);
+  }
+
+  // Four decimals are plenty when the view spans the whole map, but at the
+  // deepest manual zoom 0.0001 units is several screen pixels. Without extra
+  // digits a slow drag changes nothing until it jumps, which looks like a stall.
+  // Keep the last digit below half a pixel at the current scale.
+  function coordDigits() {
+    const r = mapGeometry();
+    const scale = Math.min(r.width / state.view.w, r.height / state.view.h) || 1;
+    return Math.max(COORD_DIGITS, Math.min(MAX_COORD_DIGITS, Math.ceil(Math.log10(scale)) + 2));
   }
 
   // Every constant-size decoration reads its scale from this one CSS variable,
@@ -256,7 +273,7 @@
       const s = markerScale();
       applyMarkerScale(s);
       drawGrid(s);
-      cullOverlays();
+      if (!el.map.classList.contains("gesturing")) cullOverlays();
       drawTrackCanvas();
     }, 40);
   }
@@ -312,7 +329,7 @@
       if (p.y > maxY) maxY = p.y;
     }
     if (!Number.isFinite(minX)) return "";
-    return [minX, minY, maxX, maxY].map((n) => n.toFixed(COORD_DIGITS)).join(",");
+    return [minX, minY, maxX, maxY].map((n) => n.toFixed(coordDigits())).join(",");
   }
 
   function cullOverlays() {
@@ -336,10 +353,57 @@
   // marker at every vertex has to be re-rasterised in full on every viewBox
   // change; one screen-space canvas path is much cheaper at deep zoom.
   const TRACK_COLOR = "#9ceaff";
+  const VESSEL_DOT_COLOR = "#63c7d6";
+  const FLAG_DOT_COLOR = "#ef7d7d";
+  const canvasShift = { x: 0, y: 0 };
+  // Positions of the SVG markers hidden during a gesture, captured once so
+  // they can be drawn as cheap dots without walking thousands of nodes a frame.
+  let gestureDots = null;
+
+  function buildGestureDots() {
+    const dots = [];
+    const collect = (layer, color) => {
+      for (const node of layer.children) {
+        if (node.style.display === "none") continue;
+        const raw = node.getAttribute("data-bbox");
+        if (!raw) continue;
+        const parts = raw.split(",").map(Number);
+        if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) continue;
+        dots.push({ x: (parts[0] + parts[2]) / 2, y: (parts[1] + parts[3]) / 2, color });
+      }
+    };
+    collect(el.vessels, VESSEL_DOT_COLOR);
+    collect(el.flagged, FLAG_DOT_COLOR);
+    return dots;
+  }
+
+  function resetTrackCanvasShift() {
+    canvasShift.x = 0;
+    canvasShift.y = 0;
+    if (el.trackCanvas && el.trackCanvas.style.transform) el.trackCanvas.style.transform = "";
+  }
+
+  // Panning does not change the scale, so the already painted bitmap can simply
+  // be translated. Repaint if it drifts too far from the current view instead
+  // of leaving an uncovered edge.
+  function shiftTrackCanvas(dx, dy) {
+    if (!el.trackCanvas) return;
+    canvasShift.x += dx;
+    canvasShift.y += dy;
+    const r = mapGeometry();
+    if (Math.abs(canvasShift.x) > r.width * 0.3 || Math.abs(canvasShift.y) > r.height * 0.3) {
+      drawTrackCanvas();
+      return;
+    }
+    el.trackCanvas.style.transform =
+      `translate(${canvasShift.x.toFixed(2)}px, ${canvasShift.y.toFixed(2)}px)`;
+  }
+
   function drawTrackCanvas() {
     if (!el.trackCanvas) return;
     const ctx = el.trackCanvas.getContext("2d");
     if (!ctx) return;
+    resetTrackCanvasShift();
     const r = mapGeometry();
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.round(r.width));
@@ -353,13 +417,26 @@
     if (el.trackCanvas.style.height !== `${h}px`) el.trackCanvas.style.height = `${h}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    if (state.track.length < 2) return;
 
     const v = state.view;
     const scale = viewScale();
     const offX = (r.width - v.w * scale) / 2;
     const offY = (r.height - v.h * scale) / 2;
     const toScreen = (p) => ({ x: (p.x - v.x) * scale + offX, y: (p.y - v.y) * scale + offY });
+
+    if (gestureDots && gestureDots.length) {
+      for (const dot of gestureDots) {
+        const s = toScreen(dot);
+        if (s.x < -8 || s.y < -8 || s.x > w + 8 || s.y > h + 8) continue;
+        ctx.fillStyle = dot.color;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (state.track.length < 2) return;
+
     // Keep only points that are visibly apart. During a gesture use a coarser
     // tolerance so the path has fewer segments while frames are being painted.
     const tolerance = el.map.classList.contains("gesturing") ? 4 : 1.2;
@@ -714,7 +791,7 @@
     if (!ring || ring.length < 2) return "";
     return ring.map((point, i) => {
       const p = project(Number(point[0]), Number(point[1]));
-      return `${i === 0 ? "M" : "L"}${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}`;
+      return `${i === 0 ? "M" : "L"}${p.x.toFixed(coordDigits())},${p.y.toFixed(coordDigits())}`;
     }).join(" ") + " Z";
   }
 
@@ -742,7 +819,7 @@
       const p = project(lon, lat);
       const group = svg("g", {
         class: "city",
-        style: `transform: translate(${p.x.toFixed(COORD_DIGITS)}px, ${p.y.toFixed(COORD_DIGITS)}px) scale(var(--marker-scale))`,
+        style: `transform: translate(${p.x.toFixed(coordDigits())}px, ${p.y.toFixed(coordDigits())}px) scale(var(--marker-scale))`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 1.6, class: "city-dot" }));
       group.append(svg("text", { x: 4, y: -3, class: "city-label" }, name));
@@ -984,8 +1061,8 @@
       const { x, y } = project(v.lon, v.lat);
       const stale = v.stale_s > STALE_SECONDS;
       const group = v.ship_type_group || "unknown";
-      const xy = x.toFixed(COORD_DIGITS);
-      const yy = y.toFixed(COORD_DIGITS);
+      const xy = x.toFixed(coordDigits());
+      const yy = y.toFixed(coordDigits());
       const marker = svg("g", {
         "data-bbox": `${xy},${yy},${xy},${yy}`,
         // Ship markers are 1.5x the original size so they are easier to click.
@@ -1055,7 +1132,7 @@
       if (item.points && item.points.length > 1) {
         const points = item.points.map((p) => {
           const q = project(Number(p[0]), Number(p[1]));
-          return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
+          return `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`;
         }).join(" ");
         // Flagged tracks opt out of non-scaling-stroke; their CSS stroke and
         // dash lengths are multiplied by --marker-scale instead. A fixed dash
@@ -1474,7 +1551,7 @@
       // ring, crosshair and label the same size at every zoom level.
       const group = svg("g", {
         class: "current-position",
-        style: `transform: translate(${p.x.toFixed(COORD_DIGITS)}px, ${p.y.toFixed(COORD_DIGITS)}px) scale(var(--marker-scale))`,
+        style: `transform: translate(${p.x.toFixed(coordDigits())}px, ${p.y.toFixed(coordDigits())}px) scale(var(--marker-scale))`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 10, class: "current-ring" }));
       group.append(svg("circle", { cx: 0, cy: 0, r: 6, class: "current-dot" }));
@@ -1508,7 +1585,7 @@
     if (!ev || !Number.isFinite(Number(ev.to_lat)) || !Number.isFinite(Number(ev.to_lon))) return;
     const p = project(Number(ev.to_lon), Number(ev.to_lat));
     const spot = svg("circle", {
-      cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS), class: "flag-point trigger-spot",
+      cx: p.x.toFixed(coordDigits()), cy: p.y.toFixed(coordDigits()), class: "flag-point trigger-spot",
     });
     spot.append(svg("title", {}, `Flagged location · ${state.highlighted.code}`));
     el.trackPoints.append(spot);
@@ -1529,7 +1606,7 @@
       const p = project(lon, lat);
       const radius = index === last ? 5 : index === current ? 4.2 : 3.2;
       const circle = svg("circle", {
-        cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS),
+        cx: p.x.toFixed(coordDigits()), cy: p.y.toFixed(coordDigits()),
         "data-index": index,
         style: `--point-r: ${radius}px`,
         class: `track-point${index === current ? " selected" : ""}${index === last ? " latest" : ""}`,
@@ -1545,7 +1622,7 @@
   function trackHit(points, label, onClick, kind = "") {
     const hitPoints = points.map((p) => {
       const q = project(Number(p[0]), Number(p[1]));
-      return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
+      return `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`;
     }).join(" ");
     const line = svg("polyline", {
       points: hitPoints, class: "track-hit", "data-bbox": overlayBBox(points),
@@ -1607,22 +1684,28 @@
   const pointers = new Map();
   let pinch = null;
 
-  // Progressive rendering: while a gesture is active the canvas draws a
-  // coarser track and CSS hides the interactive detail layers. Restore them
-  // shortly after the last input so the full scene is back once it settles.
+  // Progressive rendering: while a gesture is active the heavy SVG marker
+  // layers are hidden, the canvas shows cheap stand-in dots, and a plain pan
+  // only translates the existing canvas bitmap. Full detail returns shortly
+  // after the last input so the scene is complete once the view settles.
   let gestureTimer = null;
+  let panningCanvas = false;
   function beginGesture() {
     clearTimeout(gestureTimer);
     if (!el.map.classList.contains("gesturing")) {
       el.map.classList.add("gesturing");
+      gestureDots = buildGestureDots();
       drawTrackCanvas();
     }
   }
   function endGesture() {
     clearTimeout(gestureTimer);
     gestureTimer = setTimeout(() => {
+      panningCanvas = false;
+      gestureDots = null;
       el.map.classList.remove("gesturing");
       drawTrackCanvas();
+      cullOverlays();
     }, 120);
   }
 
@@ -1652,6 +1735,7 @@
     // A second pointer turns the gesture into a pinch. Clicks are suppressed
     // until every finger is up so the pinch cannot clear the selection.
     drag = null;
+    panningCanvas = false;
     el.map.classList.remove("dragging");
     ignoreClick = true;
     clearTimeout(suppressTimer);
@@ -1693,11 +1777,15 @@
       drag = { x: press.x, y: press.y, vx: press.vx, vy: press.vy };
       el.map.setPointerCapture(event.pointerId);
       el.map.classList.add("dragging");
+      panningCanvas = true;
     }
     const scale = viewScale();
+    const oldX = state.view.x, oldY = state.view.y;
     state.view.x = drag.vx - (event.clientX - drag.x) / scale;
     state.view.y = drag.vy - (event.clientY - drag.y) / scale;
     applyView();
+    // The bitmap was painted for the old view; move it with the content.
+    shiftTrackCanvas((oldX - state.view.x) * scale, (oldY - state.view.y) * scale);
   });
   const endPress = (event) => {
     pointers.delete(event.pointerId);
@@ -1712,6 +1800,7 @@
       const [id, p] = pointers.entries().next().value;
       press = { id, x: p.x, y: p.y, vx: state.view.x, vy: state.view.y };
       drag = null;
+      panningCanvas = false;
       return;
     }
 

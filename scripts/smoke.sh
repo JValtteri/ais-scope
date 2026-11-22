@@ -106,6 +106,12 @@ grep -q "meter-value" web/styles.css
 grep -q "height: calc(100vh - 3rem)" web/styles.css
 grep -q 'id="track-canvas"' web/index.html
 grep -q "drawTrackCanvas" web/app.js
+grep -q "coordDigits" web/app.js
+grep -q "shiftTrackCanvas" web/app.js
+grep -q "buildGestureDots" web/app.js
+grep -q 'svg#map.gesturing #vessels' web/styles.css
+grep -q 'svg#map.gesturing .current-ring' web/styles.css
+grep -q "0% { opacity: .9; }" web/styles.css
 grep -q "vessel-marker.stale .vessel-shape { fill-opacity" web/styles.css
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css

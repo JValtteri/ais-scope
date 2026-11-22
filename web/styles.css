@@ -166,9 +166,12 @@ svg#map.dragging { cursor: grabbing; }
 #track-canvas {
   position: absolute; inset: 0; z-index: 2; pointer-events: none;
 }
-/* While zooming or panning, drop the interactive detail layers and let the
-   canvas draw a coarser track. They return shortly after the gesture ends. */
-svg#map.gesturing #track-points, svg#map.gesturing #track-hits { display: none; }
+/* While zooming or panning, drop the expensive detail layers: hundreds of
+   vessel and incident groups have to be re-laid out on every viewBox change.
+   The canvas draws cheap stand-in dots and a coarser track instead. They all
+   return shortly after the gesture ends. */
+svg#map.gesturing #track-points, svg#map.gesturing #track-hits,
+svg#map.gesturing #vessels, svg#map.gesturing #flagged { display: none; }
 .map-controls {
   position: absolute; top: .5rem; right: .5rem; z-index: 5;
   display: flex; flex-direction: column; gap: .3rem;
@@ -359,7 +362,10 @@ svg#map .flagged-track { vector-effect: none; }
   r: calc(3.5px * var(--marker-scale));
 }
 .current-position { cursor: pointer; }
+/* Animate opacity only. Animating the SVG `r` attribute relayouts the circle
+   on every frame, which competes with pan and zoom for the main thread. */
 .current-ring { fill: none; stroke: var(--accent-bright); stroke-width: 2.5; animation: pulse 1.6s ease-out infinite; }
+svg#map.gesturing .current-ring { animation: none; }
 .current-dot { fill: #fff; stroke: #0a121a; stroke-width: 1.5; }
 .current-label { fill: var(--accent-bright); font-size: 11px; paint-order: stroke; stroke: #0a121a; stroke-width: 3; }
 .current-cross { stroke: var(--accent-bright); stroke-width: 2; }
@@ -394,8 +400,8 @@ svg#map .flagged-track { vector-effect: none; }
 .type-icon.leisure { background: var(--type-leisure); }
 .type-icon.other, .type-icon.unknown { background: var(--type-other); }
 @keyframes pulse {
-  0% { r: 10; opacity: .95; }
-  100% { r: 28; opacity: 0; }
+  0% { opacity: .9; }
+  100% { opacity: 0; }
 }
 
 @media (max-width: 900px) {
