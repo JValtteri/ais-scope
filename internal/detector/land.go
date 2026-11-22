@@ -231,6 +231,7 @@ func (d *Land) finding(first, last core.Fix, code string, maxDepth float64, fixC
 		"end_lon":            last.Lon,
 		"land_mask_version":  landMaskVersion,
 	}
+	anchorEvidence(evidence, first.Lat, first.Lon, last.Lat, last.Lon)
 	summary := fmt.Sprintf("Track passes %.1f km inland on a sampled path", maxDepth/1000)
 	return makeAnomaly(last.MMSI, code, LandVersion, first.EventTS, last.EventTS,
 		severity, confidence, summary, evidence)

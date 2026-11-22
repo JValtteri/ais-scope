@@ -193,6 +193,7 @@ func (d *CorrelatedJumps) finding(window []TeleportEvent, indexes []int, mmsis [
 		"time_span_s":     round(end.Sub(start).Seconds(), 1),
 		"caveat":          "possible GNSS interference or spoofing; not a determination about any individual ship",
 	}
+	anchorEvidence(evidence, source["lat"], source["lon"], target["lat"], target["lon"])
 	severity := mathMax(0.85, maxSeverity)
 	summary := fmt.Sprintf("%d vessels jumped between the same source and target areas within %s; possible GNSS interference",
 		len(mmsis), formatDuration(end.Sub(start).Seconds()))

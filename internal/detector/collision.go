@@ -173,6 +173,8 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 		"related_mmsi":        highMMSI,
 		"cpa_m":               round(cpa.distanceM, 1),
 		"cpa_time":            cpa.at.UTC().Format(time.RFC3339),
+		"cpa_lat":             round(cpa.lat, 6),
+		"cpa_lon":             round(cpa.lon, 6),
 		"cpa_interpolated":    cpa.interpolated,
 		"closing_speed_kn":    round(cpa.closingKn, 2),
 		"pre_sog_kn":          round(mathMax(ta.preSOG, tb.preSOG), 2),
@@ -187,6 +189,7 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 		"label":  "Suspected collision (unconfirmed)",
 		"caveat": "AIS cannot confirm contact; close approach and a kinematic discontinuity only make contact plausible",
 	}
+	anchorEvidence(evidence, cpa.lat, cpa.lon, cpa.lat, cpa.lon)
 	summary := fmt.Sprintf("Two vessels came within %.0f m at %s UTC; AIS cannot confirm contact",
 		cpa.distanceM, cpa.at.UTC().Format("15:04"))
 	anomaly := makeAnomaly(lowMMSI, "SUSPECTED_COLLISION", CollisionVersion,
@@ -213,6 +216,14 @@ type cpaResult struct {
 	at           time.Time
 	interpolated bool
 	closingKn    float64
+	lat          float64
+	lon          float64
+}
+
+// midpoint is the location used to place the trigger spot. It stays inside the
+// antimeridian by interpolating the wrapped longitude difference.
+func midpoint(a, b core.Fix) (float64, float64) {
+	return (a.Lat + b.Lat) / 2, a.Lon + core.Wrap180(b.Lon-a.Lon)/2
 }
 
 type detectedKinematic struct {
@@ -321,7 +332,8 @@ func closestApproach(a, b []core.Fix, maxGap time.Duration) cpaResult {
 	for _, x := range a {
 		for _, y := range b {
 			if d := core.DistanceM(x.Lat, x.Lon, y.Lat, y.Lon); d < best.distanceM {
-				best = cpaResult{distanceM: d, at: x.EventTS, closingKn: closingSpeed(x, y)}
+				lat, lon := midpoint(x, y)
+				best = cpaResult{distanceM: d, at: x.EventTS, closingKn: closingSpeed(x, y), lat: lat, lon: lon}
 			}
 		}
 	}
@@ -354,9 +366,10 @@ func closestApproach(a, b []core.Fix, maxGap time.Duration) cpaResult {
 				pb := interpolate(b[j], b[j+1], at)
 				distanceM := core.DistanceM(pa.Lat, pa.Lon, pb.Lat, pb.Lon)
 				if distanceM < best.distanceM {
+					lat, lon := midpoint(pa, pb)
 					best = cpaResult{
 						distanceM: distanceM, at: at, interpolated: !at.Equal(a[i].EventTS) && !at.Equal(b[j].EventTS),
-						closingKn: closingSpeed(pa, pb),
+						closingKn: closingSpeed(pa, pb), lat: lat, lon: lon,
 					}
 				}
 			}

@@ -257,9 +257,10 @@ func (s *Server) anomalies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firsts := firstIncidents(rows)
+	names := s.relatedNames(r.Context(), rows)
 	items := make([]map[string]any, 0, len(rows))
 	for _, a := range rows {
-		items = append(items, anomalyJSON(a, firsts[anomalyKey(a)]))
+		items = append(items, anomalyJSON(a, firsts[anomalyKey(a)], names[a.RelatedMMSI]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count": len(items), "items": items, "attribution": Attribution,
@@ -296,6 +297,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firsts := firstIncidents(anomalies)
+	relatedNames := s.relatedNames(ctx, anomalies)
 	byMMSI := make(map[int64][]core.Anomaly)
 	order := make([]int64, 0)
 	for _, a := range anomalies {
@@ -328,7 +330,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		firstByIncident := map[string]core.Anomaly{}
 		maxSeverity := 0.0
 		for _, a := range byMMSI[mmsi] {
-			flags = append(flags, anomalyJSON(a, firsts[anomalyKey(a)]))
+			flags = append(flags, anomalyJSON(a, firsts[anomalyKey(a)], relatedNames[a.RelatedMMSI]))
 			key := incidentKey(a)
 			current, ok := firstByIncident[key]
 			if !ok || a.StartedAt.Before(current.StartedAt) ||
@@ -353,7 +355,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		})
 		incidentJSON := make([]map[string]any, 0, len(incidents))
 		for _, a := range incidents {
-			incidentJSON = append(incidentJSON, anomalyJSON(a, true))
+			incidentJSON = append(incidentJSON, anomalyJSON(a, true, relatedNames[a.RelatedMMSI]))
 		}
 		country := core.CountryFromMMSI(mmsi)
 		name := ""
@@ -453,9 +455,33 @@ func firstIncidents(anomalies []core.Anomaly) map[string]bool {
 	return out
 }
 
-func anomalyJSON(a core.Anomaly, first bool) map[string]any {
+// relatedNames resolves the other vessel in pair findings (collisions and
+// identity conflicts). Names are looked up at read time so a rename is visible
+// and older rows without a stored name still show one when metadata exists.
+func (s *Server) relatedNames(ctx context.Context, anomalies []core.Anomaly) map[int64]string {
+	names := map[int64]string{}
+	for _, a := range anomalies {
+		if a.RelatedMMSI == 0 {
+			continue
+		}
+		if _, ok := names[a.RelatedMMSI]; ok {
+			continue
+		}
+		names[a.RelatedMMSI] = ""
+		v, _, err := s.vesselInfo(ctx, a.RelatedMMSI)
+		if err != nil || v == nil {
+			continue
+		}
+		names[a.RelatedMMSI] = strings.TrimSpace(v.Name)
+	}
+	return names
+}
+
+func anomalyJSON(a core.Anomaly, first bool, relatedName string) map[string]any {
 	return map[string]any{
 		"mmsi":              a.MMSI,
+		"related_mmsi":      a.RelatedMMSI,
+		"related_name":      relatedName,
 		"code":              a.Code,
 		"detector_version":  a.DetectorVersion,
 		"started_at":        a.StartedAt,

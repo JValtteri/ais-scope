@@ -24,6 +24,10 @@ func withROT(v float64) func(*core.Fix) {
 	return func(f *core.Fix) { f.ROT = core.Ptr(v) }
 }
 
+func withNavStatus(v int) func(*core.Fix) {
+	return func(f *core.Fix) { f.NavStatus = core.Ptr(v) }
+}
+
 func codes(found []core.Anomaly) []string {
 	out := []string{}
 	for _, a := range found {
@@ -159,6 +163,27 @@ func TestConstantHeadingBiasIsSensorNotice(t *testing.T) {
 	if a.Severity >= 0.5 {
 		t.Fatalf("persistent bias severity = %.2f, want low", a.Severity)
 	}
+}
+
+func TestHeadingOffsetNeedsUnderwayVessel(t *testing.T) {
+	// Anchored vessels drift sideways at well under a knot; that is not a
+	// compass error or a manipulated heading.
+	drifting := trackMovingEast(480, 60, 0, 59, 20, 0.5, 122, withHDG(90))
+	if dets := NewSideslip(DefaultSideslipConfig()).Evaluate(drifting); len(dets) != 0 {
+		t.Fatalf("anchored drift produced %v", codes(dets))
+	}
+	anchored := trackMovingEast(480, 60, 0, 59, 20, 10, 122, withHDG(90), withNavStatus(1))
+	if dets := NewSideslip(DefaultSideslipConfig()).Evaluate(anchored); len(dets) != 0 {
+		t.Fatalf("anchored vessel produced %v", codes(dets))
+	}
+	// A stale single status must not hide a genuine underway finding.
+	stale := anchored
+	stale[0].NavStatus = nil
+	for i := 1; i < len(stale); i++ {
+		stale[i].NavStatus = core.Ptr(0)
+	}
+	stale[10].NavStatus = core.Ptr(1)
+	wantCode(t, NewSideslip(DefaultSideslipConfig()).Evaluate(stale), "HEADING_OFFSET_PERSISTENT")
 }
 
 func TestTurnIsNotSideslip(t *testing.T) {
@@ -378,6 +403,50 @@ func TestCollisionAtBerthIsSuppressed(t *testing.T) {
 	a, b := closePair()
 	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, InPort); len(dets) != 0 {
 		t.Fatalf("berth produced %v", codes(dets))
+	}
+}
+
+func TestFindingsCarryTriggerPosition(t *testing.T) {
+	speed := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
+		trackMovingEast(5, 30, 150, 59, 20.022, 2, 90)...)
+	landTrack := []core.Fix{fix(0, 59.5, 20.5), fix(30, 59.5002, 20.5), fix(60, 59.5004, 20.5)}
+	simultaneous := []core.Fix{
+		fix(0, 59, 24), fix(30, 59.001, 24.001),
+		fix(60, 40, -3), fix(90, 40.001, -3.001),
+	}
+	a, b := closePair()
+	events := []TeleportEvent{
+		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
+		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
+		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
+	}
+	cases := []struct {
+		name  string
+		found []core.Anomaly
+		code  string
+		extra string
+	}{
+		{"speed", NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(speed), "SPEED_DROP", ""},
+		{"sideslip", NewSideslip(DefaultSideslipConfig()).Evaluate(trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))), "SIDESLIP", ""},
+		{"land", NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(landTrack), "LAND_CROSSING", ""},
+		{"identity", NewIdentity(DefaultIdentityConfig()).Evaluate(simultaneous), "MMSI_SIMULTANEOUS_POSITIONS", ""},
+		{"collision", NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION", "cpa_lat"},
+		{"correlated", NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).Evaluate(events), "CORRELATED_POSITION_JUMPS", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			anomaly := wantCode(t, tc.found, tc.code)
+			ev := evidence(t, anomaly)
+			for _, key := range []string{"from_lat", "from_lon", "to_lat", "to_lon"} {
+				v, ok := ev[key].(float64)
+				if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+					t.Errorf("%s = %v, want a finite position", key, ev[key])
+				}
+			}
+			if tc.extra != "" && ev[tc.extra] == nil {
+				t.Errorf("evidence missing %s: %v", tc.extra, ev)
+			}
+		})
 	}
 }
 

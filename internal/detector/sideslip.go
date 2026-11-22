@@ -18,6 +18,7 @@ type SideslipConfig struct {
 	MinFixes             int
 	MinCrabDeg           float64
 	MinSpeedKn           float64
+	MinUnderwaySOGKn     float64
 	MinLateralM          float64
 	MaxROTDegMin         float64
 	MaxCOGChangeDeg      float64
@@ -32,6 +33,7 @@ func DefaultSideslipConfig() SideslipConfig {
 		MinFixes:             5,
 		MinCrabDeg:           30,
 		MinSpeedKn:           4,
+		MinUnderwaySOGKn:     1,
 		MinLateralM:          500,
 		MaxROTDegMin:         20,
 		MaxCOGChangeDeg:      30,
@@ -58,11 +60,34 @@ func NewSideslip(cfg SideslipConfig) *Sideslip {
 
 func (d *Sideslip) WithPort(fn PortFunc) *Sideslip { d.port = fn; return d }
 
+// notUnderway suppresses heading-offset findings for anchored, moored, or
+// aground vessels. A stationary vessel can drift sideways at under a knot,
+// which looks like crab but carries no suspicious meaning. A single stale
+// status in an otherwise underway window is not enough to suppress a finding.
+func (d *Sideslip) notUnderway(fixes []core.Fix) bool {
+	sog, ok := medianSOG(fixes)
+	if !ok || sog < d.cfg.MinUnderwaySOGKn {
+		return true
+	}
+	reported, stationary := 0, 0
+	for _, f := range fixes {
+		if f.NavStatus == nil {
+			continue
+		}
+		reported++
+		switch *f.NavStatus {
+		case 1, 5, 6: // at anchor, moored, aground
+			stationary++
+		}
+	}
+	return reported > 0 && stationary*2 > reported
+}
+
 // Evaluate finds sustained crab angles. A long, stable offset is reported as
 // a possible compass installation error instead of a strong suspicion.
 func (d *Sideslip) Evaluate(fixes []core.Fix) []core.Anomaly {
 	tr := sortedFixes(fixes)
-	if len(tr) < d.cfg.MinFixes {
+	if len(tr) < d.cfg.MinFixes || d.notUnderway(tr) {
 		return []core.Anomaly{}
 	}
 	if bias, std, signed := d.constantBias(tr); bias {
@@ -115,7 +140,7 @@ func (d *Sideslip) Evaluate(fixes []core.Fix) []core.Anomaly {
 }
 
 func (d *Sideslip) constantBias(tr []core.Fix) (bool, float64, float64) {
-	if tr[len(tr)-1].EventTS.Sub(tr[0].EventTS) < d.cfg.ConstantBiasDuration {
+	if d.notUnderway(tr) || tr[len(tr)-1].EventTS.Sub(tr[0].EventTS) < d.cfg.ConstantBiasDuration {
 		return false, 0, 0
 	}
 	crabs, signed := crabAngles(tr)

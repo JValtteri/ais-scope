@@ -185,6 +185,57 @@ func TestAnomaliesHaveEvidence(t *testing.T) {
 	}
 }
 
+func TestPairAnomalyIncludesOtherVesselName(t *testing.T) {
+	s, now := testServer(t)
+	if _, err := s.store.UpsertVessels(ctx(), []core.Vessel{{
+		MMSI: 230000002, Name: "OTHER SHIP", Flag: "SE", UpdatedAt: now, Source: "test",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	pair := core.Anomaly{
+		MMSI: 230000001, RelatedMMSI: 230000002, Code: "SUSPECTED_COLLISION",
+		DetectorVersion: detector.CollisionVersion,
+		StartedAt:       now.Add(-30 * time.Second), EndedAt: now.Add(-30 * time.Second),
+		Severity: 0.8, Confidence: 0.6, Summary: "Close approach",
+		Evidence: json.RawMessage(`{"cpa_m":80}`),
+	}
+	if _, err := s.store.UpsertAnomalies(ctx(), []core.Anomaly{pair}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := get(t, s, "/api/v1/anomalies")
+	if code != http.StatusOK {
+		t.Fatalf("anomalies = %d %+v", code, body)
+	}
+	var collision map[string]any
+	for _, raw := range body["items"].([]any) {
+		item := raw.(map[string]any)
+		if item["code"] == "SUSPECTED_COLLISION" {
+			collision = item
+		}
+	}
+	if collision == nil {
+		t.Fatalf("collision missing from %+v", body["items"])
+	}
+	if collision["related_mmsi"] != float64(230000002) || collision["related_name"] != "OTHER SHIP" {
+		t.Fatalf("related vessel = %v / %v", collision["related_mmsi"], collision["related_name"])
+	}
+
+	code, body = get(t, s, "/api/v1/map/flags")
+	if code != http.StatusOK {
+		t.Fatalf("flags = %d %+v", code, body)
+	}
+	item := body["items"].([]any)[0].(map[string]any)
+	for _, list := range []string{"anomalies", "incidents"} {
+		for _, raw := range item[list].([]any) {
+			a := raw.(map[string]any)
+			if a["code"] == "SUSPECTED_COLLISION" && a["related_name"] != "OTHER SHIP" {
+				t.Fatalf("%s related name = %v", list, a["related_name"])
+			}
+		}
+	}
+}
+
 func TestMapFlagsEndpoint(t *testing.T) {
 	s, _ := testServer(t)
 	code, body := get(t, s, "/api/v1/map/flags")

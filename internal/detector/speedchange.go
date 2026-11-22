@@ -139,6 +139,7 @@ func (d *SpeedChange) Evaluate(fixes []core.Fix) []core.Anomaly {
 		if hasROT {
 			evidence["rot_deg_min"] = round(rot, 2)
 		}
+		anchorEvidence(evidence, before.last.Lat, before.last.Lon, tr[i].Lat, tr[i].Lon)
 		summary := fmt.Sprintf("Speed %.1f → %.1f kn in about %.0f min (%.1f kn/min; limit %.1f)",
 			sogBefore, sogAfter, d.cfg.Window.Minutes(), delta/d.cfg.Window.Minutes(), limit)
 		out = append(out, makeAnomaly(tr[i].MMSI, code, SpeedChangeVersion,

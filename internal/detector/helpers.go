@@ -264,6 +264,20 @@ func validIMO(imo int64) bool {
 	return sum%10 == digits[6]
 }
 
+// anchorEvidence adds the standard from/to position fields the map uses to
+// draw the orange trigger spot. Detectors with a meaningful location call it
+// so a finding can always be placed even when its other evidence differs.
+func anchorEvidence(evidence map[string]any, fromLat, fromLon, toLat, toLon float64) {
+	if _, ok := evidence["from_lat"]; !ok {
+		evidence["from_lat"] = round(fromLat, 6)
+		evidence["from_lon"] = round(fromLon, 6)
+	}
+	if _, ok := evidence["to_lat"]; !ok {
+		evidence["to_lat"] = round(toLat, 6)
+		evidence["to_lon"] = round(toLon, 6)
+	}
+}
+
 func makeAnomaly(mmsi int64, code, version string, started, ended time.Time, severity, confidence float64, summary string, evidence map[string]any) core.Anomaly {
 	evidence["detector"] = detectorIDFromVersion(version)
 	raw, _ := json.Marshal(evidence)

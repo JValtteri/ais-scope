@@ -181,7 +181,7 @@ svg#map.dragging { cursor: grabbing; }
 }
 .key-flag-track { border-top: 2px dashed var(--danger); }
 .key-reviewed { border-top: 2px dashed #799a91; }
-.key-flag-event { border: 2px solid var(--warning); border-radius: 50%; height: .7rem; background: rgba(242, 179, 102, .15); }
+.key-flag-event { width: .55rem; height: .55rem; border-radius: 50%; background: var(--warning); box-shadow: 0 0 0 1px #0a121a; }
 .key-selected { border-top: 3px solid var(--accent-bright); }
 .map-note { color: var(--muted); font-size: .75rem; margin: .45rem 0 0; }
 
@@ -282,6 +282,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .anomaly-list li { padding: .5rem 0; border-top: 1px solid var(--line); cursor: pointer; }
 .anomaly-list li:hover { background: var(--panel-2); }
 .anomaly-list .code { color: var(--warning); font-weight: 600; }
+.anomaly-list .related-vessel { color: var(--warning); font-size: .82rem; }
 .anomaly-list .evidence { color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .attribution { color: var(--muted); font-size: .78rem; }
 
@@ -295,7 +296,7 @@ svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
 .trail { fill: none; stroke: var(--accent); stroke-width: 1.5; opacity: .8; }
 .flagged-track { fill: none; stroke: var(--danger); stroke-width: 1.6; stroke-dasharray: 5 4; opacity: .7; }
 .flagged-track.reviewed { stroke: #799a91; opacity: .45; }
-.flag-event.reviewed .flag-point { stroke: #799a91; fill: rgba(121, 154, 145, .12); }
+.flag-event.reviewed .flag-point { fill: #799a91; stroke: #06131b; }
 .flag-event.reviewed .flag-segment { stroke: #799a91; opacity: .5; }
 .city-label {
   fill: #8ea6b8; font-size: 11px; paint-order: stroke; stroke: #0a121a;
@@ -305,7 +306,10 @@ svg#map path, svg#map line, svg#map polyline, svg#map circle, svg#map rect {
 /* Wider invisible stroke so thin track lines are easy to click. */
 .track-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 .flag-segment { stroke: var(--warning); stroke-width: 2.6; opacity: .9; }
-.flag-point { fill: rgba(242, 179, 102, .15); stroke: var(--warning); stroke-width: 2; }
+/* The trigger fix is a solid orange dot, the same size as the green
+   start-of-track spot, so it identifies a location rather than a score. */
+.flag-point { fill: var(--warning); stroke: #06131b; stroke-width: 1; }
+.flag-point.trigger-spot { pointer-events: none; }
 .selected-track {
   fill: none; stroke: var(--accent-bright); stroke-width: 2.6;
   marker-mid: url(#track-arrow); filter: drop-shadow(0 0 3px rgba(156, 234, 255, .5));

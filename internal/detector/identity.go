@@ -136,6 +136,7 @@ func (d *Identity) EvaluateFleet(tracks map[int64][]core.Fix, vessels map[int64]
 					"distance_km":  round(distanceM/1000, 2),
 					"time_delta_s": round(math.Abs(a.Fix.EventTS.Sub(b.Fix.EventTS).Seconds()), 1),
 				}
+				anchorEvidence(evidence, a.Fix.Lat, a.Fix.Lon, b.Fix.Lat, b.Fix.Lon)
 				summary := fmt.Sprintf("MMSIs %d and %d report IMO %d in different places at the same time",
 					a.Vessel.MMSI, b.Vessel.MMSI, *a.Vessel.IMO)
 				out = append(out, makeAnomaly(a.Vessel.MMSI, "IMO_CONFLICT", IdentityVersion,
@@ -288,6 +289,7 @@ func (d *Identity) simultaneousFinding(mmsi int64, a, b []core.Fix, separationM 
 		"fix_counts":        []int{len(a), len(b)},
 		"alternating_times": times,
 	}
+	anchorEvidence(evidence, source["lat"], source["lon"], target["lat"], target["lon"])
 	summary := fmt.Sprintf("MMSI reported from two positions %.1f km apart within %s",
 		separationM/1000, formatDuration(end.Sub(start).Seconds()))
 	return makeAnomaly(mmsi, "MMSI_SIMULTANEOUS_POSITIONS", IdentityVersion,

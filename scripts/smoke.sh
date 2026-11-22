@@ -127,6 +127,11 @@ grep -q "function deselect" web/app.js
 grep -q "MIN_VIEW_W" web/app.js
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
+grep -q "related_name" web/app.js
+grep -q "renderTriggerSpot" web/app.js
+grep -q "flag-point.trigger-spot" web/styles.css
+jq -e 'all(.items[].anomalies[]?; has("related_mmsi") and has("related_name"))' "$TMP/flags.json" >/dev/null
+jq -e 'all(.items[]?; has("related_mmsi") and has("related_name"))' "$TMP/anomalies.json" >/dev/null
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"

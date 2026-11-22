@@ -763,16 +763,18 @@
       for (const anomaly of item.anomalies || []) {
         const pts = anomalyPoints(anomaly);
         if (!pts) continue;
-        const radius = (3 + 7 * Number(anomaly.severity || 0)) * s;
         const group = svg("g", { class: `flag-event${anomaly.reviewed ? " reviewed" : ""}` });
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
         }));
+        // Orange trigger spot: same on-screen size as the green start-of-track
+        // dot, so it marks a precise fix instead of scaling with severity.
         group.append(svg("circle", {
-          cx: pts.to.x, cy: pts.to.y, r: radius.toFixed(1), class: "flag-point",
+          cx: pts.to.x, cy: pts.to.y, r: (3.5 * s).toFixed(2), class: "flag-point",
         }));
         group.append(svg("title", {},
-          `${anomaly.code} · ${anomaly.summary} · severity ${anomaly.severity} · MMSI ${item.mmsi}`));
+          `${anomaly.code} · ${anomaly.summary} · severity ${anomaly.severity} · MMSI ${item.mmsi}` +
+          (anomaly.related_name ? ` · other vessel ${anomaly.related_name}` : "")));
         group.addEventListener("click", async (event) => {
           event.stopPropagation();
           if (ignoreClick) return;
@@ -1029,10 +1031,14 @@
       const li = document.createElement("li");
       li.tabIndex = 0;
       if (a.reviewed) li.className = "reviewed";
+      const other = a.related_mmsi
+        ? (a.related_name ? `${a.related_name} (MMSI ${a.related_mmsi})` : `MMSI ${a.related_mmsi}`)
+        : "";
       li.innerHTML =
         `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
         (a.reviewed ? ` · <span class="reviewed-label">✓ reviewed</span>` : ` · <span class="severity">pending</span>`) + `<br>` +
         `${h(a.summary)}<br>` +
+        (other ? `<span class="related-vessel">Other vessel: ${h(other)}</span><br>` : "") +
         `<span class="evidence">${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)} · ` +
         `${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
         `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span>`;
@@ -1158,13 +1164,30 @@
     }
 
     const ev = state.highlighted?.evidence;
-    if (ev && ev.from_lat !== undefined) {
+    if (ev && Number.isFinite(Number(ev.from_lat)) && Number.isFinite(Number(ev.from_lon)) &&
+        Number.isFinite(Number(ev.to_lat)) && Number.isFinite(Number(ev.to_lon))) {
       const a = project(Number(ev.from_lon), Number(ev.from_lat));
       const b = project(Number(ev.to_lon), Number(ev.to_lat));
       el.tracks.append(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "flag-segment" }));
     }
     renderTrackPoints();
+    renderTriggerSpot();
     renderTrackHits();
+  }
+
+  // Mark the exact fix that triggered the highlighted incident. It is drawn
+  // after the clickable track dots so the orange spot stays visible on top.
+  function renderTriggerSpot() {
+    const ev = state.highlighted?.evidence;
+    if (!ev || !Number.isFinite(Number(ev.to_lat)) || !Number.isFinite(Number(ev.to_lon))) return;
+    const s = markerScale();
+    const p = project(Number(ev.to_lon), Number(ev.to_lat));
+    const spot = svg("circle", {
+      cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS),
+      r: (3.5 * s).toFixed(2), class: "flag-point trigger-spot",
+    });
+    spot.append(svg("title", {}, `Flagged location · ${state.highlighted.code}`));
+    el.trackPoints.append(spot);
   }
 
   // Small clickable dots for every fix in the selected track. They sit above
