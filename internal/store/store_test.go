@@ -90,6 +90,155 @@ func TestUpsertAndQueries(t *testing.T) {
 	}
 }
 
+func TestLatestPositionIgnoresOlderReingestedFix(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	older := sampleFix(230000001, 0, 60, 24)
+	newer := sampleFix(230000001, time.Minute, 60.1, 24.1)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{older, newer}); err != nil {
+		t.Fatal(err)
+	}
+	// A delayed duplicate of an older fix must not move the live position.
+	if _, err := st.UpsertFixes(ctx, []core.Fix{older}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	latest, err := st.Latest(ctx, bbox, newer.EventTS.Add(time.Hour), 10)
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("latest = %+v, err = %v", latest, err)
+	}
+	if !latest[0].Fix.EventTS.Equal(newer.EventTS) || latest[0].Fix.Lon != 24.1 {
+		t.Fatalf("latest regressed to older fix: %+v", latest[0].Fix)
+	}
+}
+
+func TestLatestUsesHistoricalPositionBeforeNewest(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	older := sampleFix(230000001, 0, 60, 24)
+	newer := sampleFix(230000001, time.Minute, 60.1, 24.1)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{older, newer}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	latest, err := st.Latest(ctx, bbox, older.EventTS.Add(30*time.Second), 10)
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("historical latest = %+v, err = %v", latest, err)
+	}
+	if !latest[0].Fix.EventTS.Equal(older.EventTS) || latest[0].Fix.Lon != 24 {
+		t.Fatalf("historical lookup returned wrong fix: %+v", latest[0].Fix)
+	}
+}
+
+func TestBackfillLatestPositions(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	fix := sampleFix(230000001, 0, 60, 24)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{fix}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stale row from a partially upgraded database.
+	if _, err := st.db.Exec("DELETE FROM latest_position"); err != nil {
+		t.Fatal(err)
+	}
+	stale := sampleFix(230000001, -time.Hour, 60.5, 24.5)
+	if _, err := st.db.Exec(`
+INSERT INTO latest_position
+ (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
+  pos_accuracy, raim, msg_type, source, flag_code)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, fixArgs(stale)...); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.backfillLatest(); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	latest, err := st.Latest(ctx, bbox, fix.EventTS.Add(time.Hour), 10)
+	if err != nil || len(latest) != 1 || !latest[0].Fix.EventTS.Equal(fix.EventTS) {
+		t.Fatalf("backfilled latest = %+v, err = %v", latest, err)
+	}
+}
+
+func TestStatsUsesIndependentReadConnection(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000001, 0, 60, 24)}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.Stats(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = tx.Rollback()
+		t.Fatal("Stats blocked behind the main connection")
+	}
+}
+
+func TestPruneRemovesStaleLatestPosition(t *testing.T) {
+	st := newTestStore(t, 10<<20, time.Hour)
+	ctx := context.Background()
+	fix := sampleFix(230000001, 0, 60, 24)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{fix}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	latest, err := st.Latest(ctx, bbox, fix.EventTS.Add(time.Hour), 10)
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("before prune: latest = %+v, err = %v", latest, err)
+	}
+	if _, err := st.Prune(ctx, fix.EventTS.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	latest, err = st.Latest(ctx, bbox, fix.EventTS.Add(time.Hour), 10)
+	if err != nil || len(latest) != 0 {
+		t.Fatalf("after prune: latest = %+v, err = %v", latest, err)
+	}
+}
+
+func TestVesselsByMMSIBatchesLargeIDSet(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	const count = maxVesselIDs*2 + 7
+	vessels := make([]core.Vessel, 0, count)
+	ids := make([]any, 0, count)
+	for i := 0; i < count; i++ {
+		mmsi := int64(230000000 + i)
+		vessels = append(vessels, core.Vessel{
+			MMSI: mmsi, Name: fmt.Sprintf("V%d", i), UpdatedAt: time.Now(), Source: "test",
+		})
+		ids = append(ids, mmsi)
+	}
+	if _, err := st.UpsertVessels(ctx, vessels); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.VesselsByMMSI(ctx, ids)
+	if err != nil {
+		t.Fatalf("batched lookup failed: %v", err)
+	}
+	if len(got) != count {
+		t.Fatalf("looked up %d vessels, want %d", len(got), count)
+	}
+	if got[ids[0].(int64)].Name != "V0" || got[ids[count-1].(int64)].Name != fmt.Sprintf("V%d", count-1) {
+		t.Fatal("batched lookup lost first or last vessel")
+	}
+}
+
 func TestAnomaliesUpsertIsIdempotent(t *testing.T) {
 	st := newTestStore(t, 10<<20, 24*time.Hour)
 	ctx := context.Background()

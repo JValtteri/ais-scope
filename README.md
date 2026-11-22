@@ -62,8 +62,10 @@ For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
 once, and `serve` polls every minute by default. Normal positions stay in a RAM
 buffer (default 100 MiB, `--max-ram-mb`) at a 10-minute per-track resolution and
 are written to SQLite only on a graceful shutdown. The newest position of every
-track is always kept in RAM and overlaid on all read endpoints, so the UI shows
-live traffic despite the sparse disk history.
+track is kept in RAM and overlaid on all read endpoints, so the UI shows live
+traffic despite the sparse disk history. The live view holds at most 5,000
+tracks by default (`--max-tracks`); flagged tracks are kept first, and evicted
+tracks remain available from the disk history.
 
 A position that triggers a flag is persisted immediately, together with the
 history of its track. An incident is one kind of suspicious behaviour: the first
@@ -98,6 +100,11 @@ API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
 geometry for the map, in one bounded response). The API is read-only: a client
 cannot modify the database, so no auth layer is needed in this offline POC.
+API requests are limited per client IP (60-request burst, then 2/s) and
+expensive map queries are capped at four concurrent requests; health checks use
+a separate read-only SQLite connection so they stay responsive under load.
+Behind a reverse proxy, configure the proxy to preserve client IPs if per-client
+limits are required.
 
 ### POC map UI
 

@@ -290,3 +290,71 @@ func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 		t.Fatalf("newest position was evicted: %v", live)
 	}
 }
+
+func trackFix(mmsi int64, at time.Time) core.Fix {
+	f := testFix(60, at)
+	f.MMSI = mmsi
+	f.Lon = 24 + float64(mmsi-230000000)/1000
+	return f
+}
+
+func TestTrackLimitEvictsOldestUnflaggedTrack(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newTestBuffer(t, Config{MaxTracks: 2}, &stubDetector{})
+	fixes := []core.Fix{
+		trackFix(230000001, testStart),
+		trackFix(230000002, testStart.Add(time.Minute)),
+		trackFix(230000003, testStart.Add(2*time.Minute)),
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := b.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Tracks != 2 || stats.MaxTracks != 2 {
+		t.Fatalf("tracks = %+v, want 2 of 2", stats)
+	}
+	if _, ok := b.latest[230000001]; ok {
+		t.Fatal("oldest track was not evicted")
+	}
+	live, err := b.Latest(ctx, core.BBox{MinLon: 24, MinLat: 59, MaxLon: 25, MaxLat: 61}, testStart.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int64]bool{}
+	for _, row := range live {
+		seen[row.Fix.MMSI] = true
+	}
+	if len(seen) != 2 || !seen[230000002] || !seen[230000003] {
+		t.Fatalf("live MMSIs = %v, want the two newest tracks", seen)
+	}
+}
+
+func TestTrackLimitKeepsFlaggedTrack(t *testing.T) {
+	ctx := context.Background()
+	det := &stubDetector{flagFor: map[float64]string{61: "FLAG_A"}}
+	b, _ := newTestBuffer(t, Config{MaxTracks: 1}, det)
+	flagged := trackFix(230000001, testStart.Add(time.Second))
+	flagged.Lat = 61
+	fixes := []core.Fix{
+		trackFix(230000001, testStart),
+		flagged,
+		trackFix(230000002, testStart.Add(time.Minute)),
+		trackFix(230000003, testStart.Add(2*time.Minute)),
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := b.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Tracks != 1 {
+		t.Fatalf("tracks = %+v, want 1", stats)
+	}
+	if _, ok := b.latest[230000001]; !ok {
+		t.Fatal("flagged track was evicted")
+	}
+}

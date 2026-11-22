@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -26,11 +27,18 @@ const (
 	flagTrackRows = 500
 )
 
+var (
+	errTooManyRequests = errors.New("too many requests")
+	errServerBusy      = errors.New("server busy, retry shortly")
+)
+
 type Server struct {
 	store   *store.Store
 	traffic *traffic.Buffer
 	webDir  string
 	now     func() time.Time
+	rate    *rateLimiter
+	heavy   chan struct{}
 }
 
 type Option func(*Server)
@@ -39,7 +47,13 @@ type Option func(*Server)
 func WithTraffic(b *traffic.Buffer) Option { return func(s *Server) { s.traffic = b } }
 
 func New(st *store.Store, webDir string, opts ...Option) *Server {
-	s := &Server{store: st, webDir: webDir, now: time.Now}
+	s := &Server{
+		store:  st,
+		webDir: webDir,
+		now:    time.Now,
+		rate:   newRateLimiter(),
+		heavy:  make(chan struct{}, maxConcurrentHeavy),
+	}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -50,15 +64,15 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("GET /api/v1/detectors", s.detectors)
-	mux.HandleFunc("GET /api/v1/vessels", s.vessels)
+	mux.HandleFunc("GET /api/v1/vessels", s.heavyOnly(s.vessels))
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.vessel)
-	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.track)
-	mux.HandleFunc("GET /api/v1/anomalies", s.anomalies)
-	mux.HandleFunc("GET /api/v1/map/flags", s.flags)
+	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.heavyOnly(s.track))
+	mux.HandleFunc("GET /api/v1/anomalies", s.heavyOnly(s.anomalies))
+	mux.HandleFunc("GET /api/v1/map/flags", s.heavyOnly(s.flags))
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
-	return mux
+	return s.withRateLimit(mux)
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +123,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			"bytes":             live.RAMBytes,
 			"max_bytes":         live.MaxRAMBytes,
 			"positions":         live.RAMPositions,
+			"tracks":            live.Tracks,
+			"max_tracks":        live.MaxTracks,
 			"pending_flags":     live.PendingAnomalies,
 			"normal_interval_s": int(traffic.DefaultNormalInterval.Seconds()),
 			"flag_interval_s":   int(traffic.DefaultFlagInterval.Seconds()),

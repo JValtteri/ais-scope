@@ -38,6 +38,28 @@ CREATE TABLE IF NOT EXISTS position (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS position_event_ts_idx ON position(event_ts);
 
+-- One row per MMSI keeps the "latest position" API an indexed lookup instead
+-- of a window-function sort over the whole history on every request.
+CREATE TABLE IF NOT EXISTS latest_position (
+    mmsi         INTEGER NOT NULL,
+    event_ts     INTEGER NOT NULL,
+    received_at  INTEGER NOT NULL,
+    lat          REAL NOT NULL,
+    lon          REAL NOT NULL,
+    sog          REAL,
+    cog          REAL,
+    heading      REAL,
+    rot          REAL,
+    nav_status   INTEGER,
+    pos_accuracy INTEGER NOT NULL,
+    raim         INTEGER NOT NULL,
+    msg_type     INTEGER NOT NULL,
+    source       TEXT NOT NULL,
+    flag_code    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (mmsi)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS latest_position_event_ts_idx ON latest_position(event_ts);
+
 CREATE TABLE IF NOT EXISTS vessel (
     mmsi        INTEGER PRIMARY KEY,
     name        TEXT NOT NULL DEFAULT '',
@@ -87,6 +109,7 @@ const DefaultFlaggedRetention = 365 * 24 * time.Hour
 // Store is a single-file, size-bounded store.
 type Store struct {
 	db        *sql.DB
+	healthDB  *sql.DB
 	path      string
 	maxBytes  int64
 	retention time.Duration
@@ -138,7 +161,70 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := s.backfillLatest(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("backfill latest positions: %w", err)
+	}
+	healthDB, err := openHealthDB(path)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open health read pool: %w", err)
+	}
+	s.healthDB = healthDB
 	return s, nil
+}
+
+// openHealthDB returns a read-only connection used only by /health counters.
+// The main pool has one connection so a long map query cannot block these
+// lightweight reads; WAL mode lets both connections read committed data.
+func openHealthDB(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	for _, pragma := range []string{
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA query_only = 1",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	return db, nil
+}
+
+// readDB is the connection used for committed-data reads that must stay
+// responsive while the main pool is busy.
+func (s *Store) readDB() *sql.DB {
+	if s.healthDB != nil {
+		return s.healthDB
+	}
+	return s.db
+}
+
+// backfillLatest populates or repairs the indexed latest-position table for
+// databases created before it existed. The timestamp guard keeps a newer row
+// written by a concurrent process intact.
+func (s *Store) backfillLatest() error {
+	_, err := s.db.Exec(`
+INSERT INTO latest_position
+ (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+  nav_status, pos_accuracy, raim, msg_type, source, flag_code)
+SELECT p.mmsi, p.event_ts, p.received_at, p.lat, p.lon, p.sog, p.cog, p.heading,
+       p.rot, p.nav_status, p.pos_accuracy, p.raim, p.msg_type, p.source, p.flag_code
+FROM position p
+JOIN (SELECT mmsi, MAX(event_ts) AS event_ts FROM position GROUP BY mmsi) newest
+  ON newest.mmsi = p.mmsi AND newest.event_ts = p.event_ts
+ON CONFLICT(mmsi) DO UPDATE SET
+ event_ts=excluded.event_ts, received_at=excluded.received_at, lat=excluded.lat,
+ lon=excluded.lon, sog=excluded.sog, cog=excluded.cog, heading=excluded.heading,
+ rot=excluded.rot, nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
+ raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
+ flag_code=excluded.flag_code
+WHERE excluded.event_ts >= latest_position.event_ts`)
+	return err
 }
 
 // unflaggedRetention is the retention supplied at open time, with a POC default.
@@ -208,6 +294,12 @@ func (s *Store) tableColumns(table string) (map[string]bool, error) {
 // Close checkpoints the WAL into the main file so a clean shutdown leaves a
 // single self-contained database that can be copied or reopened elsewhere.
 func (s *Store) Close() error {
+	// Close the independent reader before checkpointing so it cannot hold a
+	// WAL read lock open during the truncate.
+	if s.healthDB != nil {
+		_ = s.healthDB.Close()
+		s.healthDB = nil
+	}
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		_ = s.db.Close()
 		return err
@@ -242,7 +334,8 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-// UpsertFixes inserts or updates fixes using (mmsi, event_ts) as the key.
+// UpsertFixes inserts or updates fixes using (mmsi, event_ts) as the key. The
+// indexed latest-position table is updated in the same transaction.
 func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) {
 	if len(fixes) == 0 {
 		return 0, nil
@@ -267,20 +360,51 @@ ON CONFLICT(mmsi, event_ts) DO UPDATE SET
 		return 0, err
 	}
 	defer stmt.Close()
+	latestStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO latest_position
+ (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
+  pos_accuracy, raim, msg_type, source, flag_code)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(mmsi) DO UPDATE SET
+ event_ts=excluded.event_ts, received_at=excluded.received_at, lat=excluded.lat,
+ lon=excluded.lon, sog=excluded.sog, cog=excluded.cog, heading=excluded.heading,
+ rot=excluded.rot, nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
+ raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
+ flag_code=excluded.flag_code
+WHERE excluded.event_ts >= latest_position.event_ts`)
+	if err != nil {
+		return 0, err
+	}
+	defer latestStmt.Close()
+
+	// Only the newest fix per MMSI can change the live position.
+	newest := make(map[int64]core.Fix)
 	for _, f := range fixes {
-		_, err := stmt.ExecContext(ctx,
-			f.MMSI, f.EventTS.UnixMilli(), f.ReceivedAt.UnixMilli(),
-			f.Lat, f.Lon, nullableFloat(f.SOG), nullableFloat(f.COG),
-			nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
-			boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source, f.FlagCode)
-		if err != nil {
+		if _, err := stmt.ExecContext(ctx, fixArgs(f)...); err != nil {
 			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+		}
+		if old, ok := newest[f.MMSI]; !ok || !f.EventTS.Before(old.EventTS) {
+			newest[f.MMSI] = f
+		}
+	}
+	for _, f := range newest {
+		if _, err := latestStmt.ExecContext(ctx, fixArgs(f)...); err != nil {
+			return 0, fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return len(fixes), nil
+}
+
+func fixArgs(f core.Fix) []any {
+	return []any{
+		f.MMSI, f.EventTS.UnixMilli(), f.ReceivedAt.UnixMilli(),
+		f.Lat, f.Lon, nullableFloat(f.SOG), nullableFloat(f.COG),
+		nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
+		boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source, f.FlagCode,
+	}
 }
 
 // UpsertVessels stores the latest metadata snapshot.
@@ -363,6 +487,9 @@ ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
 }
 
 // Latest returns the newest fix per MMSI at or before at, limited to bbox.
+// Current-time lookups use the indexed latest-position table. Historical
+// lookups fall back to the window query so scrubbing the timeline still sees
+// the position that was current at that moment.
 func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -370,16 +497,27 @@ func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit 
 	if limit <= 0 {
 		limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source, flag_code
+	var newest sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, "SELECT MAX(event_ts) FROM latest_position").Scan(&newest); err != nil {
+		return nil, err
+	}
+	const columns = `SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+       nav_status, pos_accuracy, raim, msg_type, source, flag_code`
+	args := []any{at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat, limit}
+	query := columns + `
+FROM latest_position
+WHERE event_ts <= ? AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
+ORDER BY event_ts DESC LIMIT ?`
+	if !newest.Valid || at.UnixMilli() < newest.Int64 {
+		query = columns + `
 FROM (
   SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
   FROM position p WHERE event_ts <= ?
 )
 WHERE rn = 1 AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
-ORDER BY event_ts DESC LIMIT ?`,
-		at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat, limit)
+ORDER BY event_ts DESC LIMIT ?`
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +694,7 @@ ON CONFLICT(source) DO UPDATE SET
 func (s *Store) IngestState(ctx context.Context, source string) (IngestState, error) {
 	var state IngestState
 	var success sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 SELECT source, last_success_at, last_error, snapshots, rows_total
 FROM ingest_state WHERE source = ?`, source).Scan(
 		&state.Source, &success, &state.LastError, &state.Snapshots, &state.RowsTotal)
@@ -575,7 +713,13 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 // Prune enforces retention and the byte cap. Tracks with a review flag keep
 // their full history for one year. Unflagged tracks use the shorter retention
 // supplied to Open.
-func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
+func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err error) {
+	defer func() {
+		if err == nil {
+			err = s.cleanupLatest(ctx)
+		}
+	}()
+
 	now = now.UTC()
 	unflaggedCutoff := now.Add(-s.unflaggedRetention()).UnixMilli()
 	flaggedCutoff := now.Add(-DefaultFlaggedRetention).UnixMilli()
@@ -593,13 +737,13 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 	if err != nil {
 		return 0, err
 	}
-	removed, _ := res.RowsAffected()
+	removedRows, _ := res.RowsAffected()
 
 	target := int64(float64(s.maxBytes) * 0.8)
 	for {
 		size, err := s.fileSize()
 		if err != nil || size <= s.maxBytes {
-			return int(removed), err
+			return int(removedRows), err
 		}
 		// Prefer unflagged history when the hard cap forces an early deletion.
 		res, err := s.db.ExecContext(ctx, `
@@ -609,7 +753,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
   ORDER BY event_ts LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
 		if err != nil {
-			return int(removed), err
+			return int(removedRows), err
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
@@ -622,25 +766,33 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
   LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
 			if err != nil {
-				return int(removed), err
+				return int(removedRows), err
 			}
 			n, _ = res.RowsAffected()
 		}
-		removed += n
+		removedRows += n
 		if n == 0 {
 			if err := s.truncateToTarget(ctx, target); err != nil {
-				return int(removed), err
+				return int(removedRows), err
 			}
 			size, err := s.fileSize()
 			if err != nil || size <= s.maxBytes {
-				return int(removed), err
+				return int(removedRows), err
 			}
-			return int(removed), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
+			return int(removedRows), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
 		}
 		if err := s.incrementalVacuum(ctx); err != nil {
-			return int(removed), err
+			return int(removedRows), err
 		}
 	}
+}
+
+// cleanupLatest drops live-position rows whose history has been pruned away.
+func (s *Store) cleanupLatest(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM latest_position
+WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM position)`)
+	return err
 }
 
 func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
@@ -682,17 +834,18 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		RetentionH:        s.unflaggedRetention().Hours(),
 		FlaggedRetentionH: DefaultFlaggedRetention.Hours(),
 	}
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
+	read := s.readDB()
+	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM vessel").Scan(&stats.Vessels); err != nil {
+	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM vessel").Scan(&stats.Vessels); err != nil {
 		return stats, err
 	}
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly").Scan(&stats.Anomalies); err != nil {
+	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly").Scan(&stats.Anomalies); err != nil {
 		return stats, err
 	}
 	var first, last sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, "SELECT MIN(event_ts), MAX(event_ts) FROM position").Scan(&first, &last); err != nil {
+	if err := read.QueryRowContext(ctx, "SELECT MIN(event_ts), MAX(event_ts) FROM position").Scan(&first, &last); err != nil {
 		return stats, err
 	}
 	if first.Valid {
@@ -726,28 +879,41 @@ func (s *Store) VesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Ve
 	return s.vesselsByMMSI(ctx, ids)
 }
 
+// maxVesselIDs keeps each query below SQLite's limit on bound parameters.
+// Callers such as the live map can ask for tens of thousands of MMSIs at once.
+const maxVesselIDs = 500
+
 func (s *Store) vesselsByMMSI(ctx context.Context, ids []any) (map[int64]core.Vessel, error) {
 	out := map[int64]core.Vessel{}
-	if len(ids) == 0 {
-		return out, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	rows, err := s.db.QueryContext(ctx, `
+	queryChunk := func(chunk []any) error {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		rows, err := s.db.QueryContext(ctx, `
 SELECT mmsi, name, call_sign, imo, ship_type, flag, length_m, beam_m, draught_m,
        destination, updated_at, source
-FROM vessel WHERE mmsi IN (`+placeholders+`)`, ids...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		v, err := scanVessel(rows)
+FROM vessel WHERE mmsi IN (`+placeholders+`)`, chunk...)
 		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			v, err := scanVessel(rows)
+			if err != nil {
+				return err
+			}
+			out[v.MMSI] = v
+		}
+		return rows.Err()
+	}
+	for start := 0; start < len(ids); start += maxVesselIDs {
+		end := start + maxVesselIDs
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := queryChunk(ids[start:end]); err != nil {
 			return nil, err
 		}
-		out[v.MMSI] = v
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func queryFixes(ctx context.Context, db *sql.DB, query string, args ...any) ([]core.Fix, error) {

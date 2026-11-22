@@ -25,6 +25,10 @@ import (
 const (
 	// DefaultMaxRAMBytes is the default budget for normal traffic in RAM.
 	DefaultMaxRAMBytes = 100 << 20
+	// DefaultMaxTracks bounds the number of distinct vessels held in the live
+	// view. The newest fixes are not counted by the RAM budget, so a separate
+	// cap is needed to keep lookups and vessel metadata queries bounded.
+	DefaultMaxTracks = 5000
 	// DefaultNormalInterval is the minimum time between stored normal fixes.
 	DefaultNormalInterval = 10 * time.Minute
 	// DefaultFlagInterval is the minimum time between stored fixes for the
@@ -43,6 +47,7 @@ const (
 // defaults so callers can supply a partially filled config.
 type Config struct {
 	MaxRAMBytes    int64
+	MaxTracks      int
 	NormalInterval time.Duration
 	FlagInterval   time.Duration
 	Source         string
@@ -51,6 +56,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		MaxRAMBytes:    DefaultMaxRAMBytes,
+		MaxTracks:      DefaultMaxTracks,
 		NormalInterval: DefaultNormalInterval,
 		FlagInterval:   DefaultFlagInterval,
 		Source:         "digitraffic",
@@ -61,6 +67,9 @@ func (c Config) withDefaults() Config {
 	def := DefaultConfig()
 	if c.MaxRAMBytes <= 0 {
 		c.MaxRAMBytes = def.MaxRAMBytes
+	}
+	if c.MaxTracks <= 0 {
+		c.MaxTracks = def.MaxTracks
 	}
 	if c.NormalInterval <= 0 {
 		c.NormalInterval = def.NormalInterval
@@ -105,6 +114,8 @@ type Stats struct {
 	RAMBytes         int64
 	MaxRAMBytes      int64
 	RAMPositions     int
+	Tracks           int
+	MaxTracks        int
 	PendingAnomalies int
 	FirstFix         time.Time
 	LastFix          time.Time
@@ -272,13 +283,14 @@ func (b *Buffer) Load(ctx context.Context) error {
 		b.savedAt[mmsi] = last.EventTS
 	}
 	b.enforceLimitLocked()
+	b.enforceTrackLimitLocked()
 
 	positions := 0
 	for _, fixes := range byMMSI {
 		positions += len(fixes)
 	}
 	b.log.Printf("loaded previous session data from database: %d positions, %d tracks, %d flags",
-		positions, len(byMMSI), len(anomalies))
+		positions, len(b.latest), len(anomalies))
 	return nil
 }
 
@@ -320,6 +332,12 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		result.PendingAnomalies += one.PendingAnomalies
 	}
 	result.AffectedMMSI = len(affected)
+	// Enforce once per snapshot: sorting all tracks for every fix would make a
+	// large upstream snapshot quadratic. applyFix releases the lock per fix,
+	// so take it again for the shared maps.
+	b.mu.Lock()
+	b.enforceTrackLimitLocked()
+	b.mu.Unlock()
 
 	pruned, err := b.store.Prune(ctx, now)
 	if err != nil {
@@ -567,6 +585,57 @@ func (b *Buffer) enforceLimitLocked() {
 	}
 }
 
+type trackAge struct {
+	mmsi int64
+	at   time.Time
+}
+
+// enforceTrackLimitLocked bounds the number of live tracks. Flagged tracks are
+// kept because their history is evidence; unflagged tracks are the ones the
+// disk-side store can reconstruct on demand. Evicting a track drops only its
+// RAM view, never a persisted row.
+func (b *Buffer) enforceTrackLimitLocked() {
+	if b.cfg.MaxTracks <= 0 || len(b.latest) <= b.cfg.MaxTracks {
+		return
+	}
+	excess := len(b.latest) - b.cfg.MaxTracks
+	victims := make([]trackAge, 0, len(b.latest))
+	for mmsi, f := range b.latest {
+		if !b.flagged[mmsi] {
+			victims = append(victims, trackAge{mmsi: mmsi, at: f.EventTS})
+		}
+	}
+	drop := excess
+	if len(victims) < drop {
+		drop = len(victims) // All remaining tracks are flagged; keep them.
+	}
+	sort.Slice(victims, func(i, j int) bool {
+		if victims[i].at.Equal(victims[j].at) {
+			return victims[i].mmsi < victims[j].mmsi
+		}
+		return victims[i].at.Before(victims[j].at)
+	})
+	for _, victim := range victims[:drop] {
+		b.dropTrackLocked(victim.mmsi)
+	}
+}
+
+func (b *Buffer) dropTrackLocked(mmsi int64) {
+	for _, f := range b.history[mmsi] {
+		b.ramBytes -= approxFixBytes(f)
+	}
+	delete(b.history, mmsi)
+	delete(b.latest, mmsi)
+	delete(b.recent, mmsi)
+	delete(b.lastRecorded, mmsi)
+	delete(b.savedCode, mmsi)
+	delete(b.savedAt, mmsi)
+	delete(b.pendingCode, mmsi)
+	delete(b.currentIncident, mmsi)
+	delete(b.cleanSince, mmsi)
+	delete(b.flagged, mmsi)
+}
+
 // Flush writes every remaining RAM fix and flag result to disk. Called on a
 // graceful shutdown and after a one-shot ingest.
 func (b *Buffer) Flush(ctx context.Context) (int, error) {
@@ -780,9 +849,10 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 
 // Stats reports RAM usage and the merged time span of the live view.
 func (b *Buffer) Stats(ctx context.Context) (Stats, error) {
-	stats := Stats{MaxRAMBytes: b.cfg.MaxRAMBytes}
+	stats := Stats{MaxRAMBytes: b.cfg.MaxRAMBytes, MaxTracks: b.cfg.MaxTracks}
 	b.mu.RLock()
 	stats.RAMBytes = b.ramBytes
+	stats.Tracks = len(b.latest)
 	stats.PendingAnomalies = len(b.anomalies)
 	for _, fixes := range b.history {
 		stats.RAMPositions += len(fixes)

@@ -80,6 +80,7 @@ func serve(args []string) error {
 	addr := fs.String("addr", defaultAddr, "listen address")
 	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
 	maxRAMMB := fs.Int("max-ram-mb", defaultRAMMB, "RAM budget for normal AIS traffic in MiB")
+	maxTracks := fs.Int("max-tracks", traffic.DefaultMaxTracks, "maximum live tracks kept in RAM")
 	retention := fs.Duration("retention", defaultRetention, "position retention")
 	poll := fs.Duration("poll", defaultPoll, "Digitraffic polling interval; 0 disables polling")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window per poll")
@@ -95,7 +96,7 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	buf, err := openTraffic(ctx, st, *maxRAMMB)
+	buf, err := openTraffic(ctx, st, *maxRAMMB, *maxTracks)
 	if err != nil {
 		return err
 	}
@@ -125,7 +126,8 @@ func serve(args []string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("serving %s (db=%s, cap=%d MiB, RAM cap=%d MiB)", *addr, *dbPath, *maxMB, *maxRAMMB)
+		log.Printf("serving %s (db=%s, cap=%d MiB, RAM cap=%d MiB, tracks cap=%d)",
+			*addr, *dbPath, *maxMB, *maxRAMMB, *maxTracks)
 		errCh <- srv.ListenAndServe()
 	}()
 	select {
@@ -146,6 +148,7 @@ func ingestOnce(args []string) error {
 	dbPath := fs.String("db", defaultDB, "SQLite file path")
 	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
 	maxRAMMB := fs.Int("max-ram-mb", defaultRAMMB, "RAM budget for normal AIS traffic in MiB")
+	maxTracks := fs.Int("max-tracks", traffic.DefaultMaxTracks, "maximum live tracks kept in RAM")
 	retention := fs.Duration("retention", defaultRetention, "position retention")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window")
 	fixtureLocations := fs.String("fixture-locations", "", "recorded Digitraffic locations JSON")
@@ -159,7 +162,7 @@ func ingestOnce(args []string) error {
 	}
 	defer st.Close()
 
-	buf, err := openTraffic(context.Background(), st, *maxRAMMB)
+	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks)
 	if err != nil {
 		return err
 	}
@@ -233,12 +236,16 @@ func ingestOnce(args []string) error {
 	return nil
 }
 
-func openTraffic(ctx context.Context, st *store.Store, maxRAMMB int) (*traffic.Buffer, error) {
+func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int) (*traffic.Buffer, error) {
 	if maxRAMMB <= 0 {
 		return nil, fmt.Errorf("max-ram-mb must be positive")
 	}
+	if maxTracks <= 0 {
+		return nil, fmt.Errorf("max-tracks must be positive")
+	}
 	cfg := traffic.DefaultConfig()
 	cfg.MaxRAMBytes = int64(maxRAMMB) << 20
+	cfg.MaxTracks = maxTracks
 	return traffic.Open(ctx, st, cfg)
 }
 
