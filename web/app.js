@@ -18,6 +18,11 @@
   const COORD_DIGITS = 4;
   // Auto-fitting a track keeps a little context instead of zooming to the manual limit.
   const TRACK_FIT_MIN_W = 20;
+  // Markers are drawn at constant on-screen size, so incident zoom is derived
+  // from the distance between the objects that must stay distinguishable.
+  const SHIP_MARKER_SPAN = 20;    // rendered vessel triangle, incl. 1.5x scale
+  const TRACK_DOT_DIAMETER = 6.4; // two ordinary track-point radii
+  const INCIDENT_MAX_VIEW_W = W * 0.5;
   // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
   const LIVE_REFRESH_MS = 5000;
@@ -258,15 +263,17 @@
     refreshOverlays();
   }
 
-  function focusOn(lat, lon, scale = 0.55) {
-    const p = project(lon, lat);
-    state.view.w = W * scale;
-    state.view.h = H * scale;
-    state.view.x = p.x - state.view.w / 2;
-    state.view.y = p.y - state.view.h / 2;
+  function focusProjected(p, width) {
+    const w = Math.max(MIN_VIEW_W, Math.min(W, width));
+    const h = w * H / W;
+    state.view = { x: p.x - w / 2, y: p.y - h / 2, w, h };
     applyView();
     saveState();
     refreshOverlays();
+  }
+
+  function focusOn(lat, lon, scale = 0.55) {
+    focusProjected(project(lon, lat), W * scale);
   }
 
   // Pan to a point without changing the current zoom level.
@@ -312,6 +319,95 @@
     applyView();
     saveState();
     refreshOverlays();
+  }
+
+  // Clicking an incident zooms to the fix that triggered it. A fixed zoom step
+  // cannot work here because markers keep the same on-screen size at every
+  // zoom: the view width has to come from the distance between the objects the
+  // reviewer needs to tell apart.
+  function focusIncident(anomaly) {
+    const pts = anomalyPoints(anomaly);
+    if (!pts) {
+      fitTrack();
+      return;
+    }
+    const target = anomaly.code === "SUSPECTED_COLLISION"
+      ? collisionFocus(anomaly, pts.to)
+      : trackFocus(pts.to);
+    if (target) focusProjected(target.center, target.width);
+    else focusOn(Number(anomaly.evidence.to_lat), Number(anomaly.evidence.to_lon), 0.25);
+  }
+
+  // A collision flag is placed at the midpoint of the close approach. Both
+  // ships and any nearby third vessel must fit without their icons touching.
+  function collisionFocus(anomaly, trigger) {
+    const ev = anomaly.evidence || {};
+    const mmsis = Array.isArray(ev.both_tracks) ? ev.both_tracks.map(Number) : [];
+    let pa = fixNearTime(ev.track_points && ev.track_points.a, ev.cpa_time || anomaly.ended_at);
+    let pb = fixNearTime(ev.track_points && ev.track_points.b, ev.cpa_time || anomaly.ended_at);
+    if (!pa || !pb) {
+      const va = (state.vessels || []).find((v) => v.mmsi === mmsis[0]);
+      const vb = (state.vessels || []).find((v) => v.mmsi === mmsis[1]);
+      if (va) pa = [null, va.lat, va.lon];
+      if (vb) pb = [null, vb.lat, vb.lon];
+    }
+    if (!pa || !pb) return null;
+    const a = project(Number(pa[2]), Number(pa[1]));
+    const b = project(Number(pb[2]), Number(pb[1]));
+    const pairSep = Math.hypot(a.x - b.x, a.y - b.y);
+    if (!(pairSep > 0)) return null;
+    const center = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    let minSep = pairSep;
+    for (const v of state.vessels || []) {
+      if (v.mmsi === mmsis[0] || v.mmsi === mmsis[1]) continue;
+      const p = project(Number(v.lon), Number(v.lat));
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (Math.hypot(p.x - center.x, p.y - center.y) > pairSep * 20 + 20) continue;
+      minSep = Math.min(minSep, Math.hypot(p.x - a.x, p.y - a.y), Math.hypot(p.x - b.x, p.y - b.y));
+    }
+    // 2.5 ship widths of clearance keeps both subjects clear of each other and
+    // of nearby traffic; the lower bound keeps both inside the view even when
+    // a third ship sits between them.
+    const width = W * minSep / (SHIP_MARKER_SPAN * 2.5);
+    return { center, width: Math.max(pairSep * 1.4, Math.min(INCIDENT_MAX_VIEW_W, width)) };
+  }
+
+  function fixNearTime(points, isoTime) {
+    if (!Array.isArray(points) || !points.length) return null;
+    const target = Date.parse(isoTime);
+    if (!Number.isFinite(target)) return points[0];
+    let best = null;
+    let bestDelta = Infinity;
+    for (const p of points) {
+      const delta = Math.abs(Date.parse(p[0]) - target);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  // For track-based flags, zoom until the closest fixes at the trigger are
+  // several dot diameters apart. This also covers the sideslip case, where
+  // closely spaced fixes are otherwise hard to distinguish.
+  function trackFocus(trigger) {
+    const near = (state.track || [])
+      .map((p) => project(Number(p[0]), Number(p[1])))
+      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+      .map((p) => ({ p, d: (p.x - trigger.x) ** 2 + (p.y - trigger.y) ** 2 }))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3)
+      .map((o) => o.p);
+    let spacing = Infinity;
+    for (let i = 0; i < near.length; i++) {
+      for (let j = i + 1; j < near.length; j++) {
+        const d = Math.hypot(near[i].x - near[j].x, near[i].y - near[j].y);
+        if (d > 0) spacing = Math.min(spacing, d);
+      }
+    }
+    if (!Number.isFinite(spacing)) return null;
+    return { center: trigger, width: Math.min(INCIDENT_MAX_VIEW_W, W * spacing / (TRACK_DOT_DIAMETER * 4)) };
   }
 
   // --- SVG helpers ----------------------------------------------------------
@@ -782,7 +878,7 @@
           if (!detail) return;
           state.highlighted = { ...anomaly, mmsi: item.mmsi };
           renderTrack();
-          fitTrack();
+          focusIncident(anomaly);
         });
         el.flagged.append(group);
       }
@@ -836,8 +932,10 @@
           if (latest) {
             state.highlighted = { ...latest, mmsi: item.mmsi };
             renderTrack();
+            focusIncident(latest);
+          } else {
+            fitTrack();
           }
-          fitTrack();
           return;
         }
         selectFlagged(item, latest).catch((err) => console.warn("flagged track selection failed", err));
@@ -882,8 +980,10 @@
     if (flag) {
       state.highlighted = { ...flag, mmsi: item.mmsi };
       renderTrack();
+      focusIncident(flag);
+    } else {
+      fitTrack();
     }
-    fitTrack();
   }
 
   // Reload the selected vessel's detail without changing the view or clearing a
@@ -1044,10 +1144,8 @@
         `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span>`;
       const focus = () => {
         state.highlighted = a;
-        if (Number.isFinite(Number(ev.to_lat))) {
-          focusOn(Number(ev.to_lat), Number(ev.to_lon));
-        }
         renderTrack();
+        focusIncident(a);
       };
       li.addEventListener("click", focus);
       li.addEventListener("keydown", (event) => {
