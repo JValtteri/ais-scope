@@ -66,12 +66,6 @@
         <div class="map-stage">
           <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid meet" tabindex="0"
                role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll or pinch to zoom.">
-            <defs>
-              <marker id="track-arrow" viewBox="0 0 10 10" refX="7" refY="5"
-                      markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">
-                <path d="M0,0 L10,5 L0,10 Z" fill="#9ceaff"></path>
-              </marker>
-            </defs>
             <g id="grid"></g>
             <g id="land"></g>
             <g id="cities"></g>
@@ -81,6 +75,8 @@
             <g id="track-points"></g>
             <g id="vessels"></g>
           </svg>
+
+          <canvas id="track-canvas" aria-hidden="true"></canvas>
 
           <div id="map-status" class="map-status" role="status" aria-live="polite" hidden></div>
 

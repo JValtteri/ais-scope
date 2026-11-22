@@ -130,7 +130,10 @@ The UI has no build step, CDN, or external tiles:
   the current map view are preserved across refreshes. Offscreen vessels,
   flagged tracks and incidents are culled on zoom, viewBox writes are coalesced
   into one per animation frame, and a small badge marks heavier map rebuilds so
-  slow mobile devices stay responsive and show what is happening.
+  slow mobile devices stay responsive and show what is happening. The selected
+  track is painted on a canvas with screen-space point decimation and no
+  decorative glow or per-point arrows; while a gesture is active only a coarse
+  path is drawn and the interactive detail layers return shortly afterwards.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale

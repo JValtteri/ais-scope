@@ -49,6 +49,7 @@
   const el = {
     health: document.getElementById("health"),
     map: document.getElementById("map"),
+    trackCanvas: document.getElementById("track-canvas"),
     mapStatus: document.getElementById("map-status"),
     land: document.getElementById("land"),
     cities: document.getElementById("cities"),
@@ -226,6 +227,7 @@
       const v = state.view;
       el.map.setAttribute("viewBox", `${v.x.toFixed(COORD_DIGITS)} ${v.y.toFixed(COORD_DIGITS)} ${v.w.toFixed(COORD_DIGITS)} ${v.h.toFixed(COORD_DIGITS)}`);
       cullOverlays();
+      drawTrackCanvas();
     });
   }
 
@@ -238,15 +240,9 @@
 
   // Every constant-size decoration reads its scale from this one CSS variable,
   // so a zoom only has to update the variable instead of rebuilding thousands
-  // of SVG nodes. The one exception is the track arrow marker: markerWidth and
-  // markerHeight are plain attributes with no CSS equivalent.
+  // of SVG nodes.
   function applyMarkerScale(s = markerScale()) {
     el.map.style.setProperty("--marker-scale", screenSize(s));
-    const arrow = document.getElementById("track-arrow");
-    if (arrow) {
-      arrow.setAttribute("markerWidth", screenSize(10 * s));
-      arrow.setAttribute("markerHeight", screenSize(10 * s));
-    }
   }
 
   // Re-apply screen-space sizes after a zoom or resize (panning needs none
@@ -261,6 +257,7 @@
       applyMarkerScale(s);
       drawGrid(s);
       cullOverlays();
+      drawTrackCanvas();
     }, 40);
   }
 
@@ -333,6 +330,71 @@
         if (node.style.display !== display) node.style.display = display;
       }
     }
+  }
+
+  // The selected track is painted on a canvas. A wide SVG stroke with a
+  // marker at every vertex has to be re-rasterised in full on every viewBox
+  // change; one screen-space canvas path is much cheaper at deep zoom.
+  const TRACK_COLOR = "#9ceaff";
+  function drawTrackCanvas() {
+    if (!el.trackCanvas) return;
+    const ctx = el.trackCanvas.getContext("2d");
+    if (!ctx) return;
+    const r = mapGeometry();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(r.width));
+    const h = Math.max(1, Math.round(r.height));
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (el.trackCanvas.width !== pw || el.trackCanvas.height !== ph) {
+      el.trackCanvas.width = pw;
+      el.trackCanvas.height = ph;
+    }
+    if (el.trackCanvas.style.width !== `${w}px`) el.trackCanvas.style.width = `${w}px`;
+    if (el.trackCanvas.style.height !== `${h}px`) el.trackCanvas.style.height = `${h}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (state.track.length < 2) return;
+
+    const v = state.view;
+    const scale = viewScale();
+    const offX = (r.width - v.w * scale) / 2;
+    const offY = (r.height - v.h * scale) / 2;
+    const toScreen = (p) => ({ x: (p.x - v.x) * scale + offX, y: (p.y - v.y) * scale + offY });
+    // Keep only points that are visibly apart. During a gesture use a coarser
+    // tolerance so the path has fewer segments while frames are being painted.
+    const tolerance = el.map.classList.contains("gesturing") ? 4 : 1.2;
+    const points = [];
+    let last = null;
+    const add = (point) => {
+      if (!point) return;
+      if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= tolerance) {
+        points.push(point);
+        last = point;
+      }
+    };
+    for (const point of state.track) {
+      const lon = Number(point[0]), lat = Number(point[1]);
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+      add(toScreen(project(lon, lat)));
+    }
+    // Always end exactly at the last fix, even when it was decimated away.
+    const end = state.track[state.track.length - 1];
+    const endScreen = toScreen(project(Number(end[0]), Number(end[1])));
+    if (!last || Math.hypot(endScreen.x - last.x, endScreen.y - last.y) > 0.1) {
+      points.push(endScreen);
+    }
+    if (points.length < 2) return;
+
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+    ctx.lineWidth = tolerance > 2 ? 1.6 : 2.6;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.strokeStyle = TRACK_COLOR;
+    ctx.globalAlpha = selectedTrackStale() ? 0.35 : 1;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
   }
 
   // Cache the map's screen geometry for the duration of a gesture. Calling
@@ -1399,16 +1461,6 @@
     el.tracks.replaceChildren();
     const staleClass = selectedTrackStale() ? " stale" : "";
     if (state.track.length > 1) {
-      const points = state.track
-        .map((p) => project(Number(p[0]), Number(p[1])))
-        .map((p) => `${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}`)
-        .join(" ");
-      // A wider translucent stroke under the track gives the same soft halo as
-      // a drop-shadow filter. CSS/SVG filters are evaluated in user space, so
-      // their blur radius grows with the zoom factor and makes deep zoom crawl.
-      el.tracks.append(svg("polyline", { points, class: `selected-track-glow${staleClass}` }));
-      el.tracks.append(svg("polyline", { points, class: `selected-track${staleClass}` }));
-
       const firstPoint = project(Number(state.track[0][0]), Number(state.track[0][1]));
       el.tracks.append(svg("circle", {
         cx: firstPoint.x, cy: firstPoint.y, class: `track-start${staleClass}`,
@@ -1446,6 +1498,7 @@
     renderTrackPoints();
     renderTriggerSpot();
     renderTrackHits();
+    drawTrackCanvas();
   }
 
   // Mark the exact fix that triggered the highlighted incident. It is drawn
@@ -1554,6 +1607,25 @@
   const pointers = new Map();
   let pinch = null;
 
+  // Progressive rendering: while a gesture is active the canvas draws a
+  // coarser track and CSS hides the interactive detail layers. Restore them
+  // shortly after the last input so the full scene is back once it settles.
+  let gestureTimer = null;
+  function beginGesture() {
+    clearTimeout(gestureTimer);
+    if (!el.map.classList.contains("gesturing")) {
+      el.map.classList.add("gesturing");
+      drawTrackCanvas();
+    }
+  }
+  function endGesture() {
+    clearTimeout(gestureTimer);
+    gestureTimer = setTimeout(() => {
+      el.map.classList.remove("gesturing");
+      drawTrackCanvas();
+    }, 120);
+  }
+
   function pinchMetrics() {
     if (pointers.size < 2) return null;
     const [a, b] = pointers.values();
@@ -1567,6 +1639,7 @@
   el.map.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     mapGeometry(true);
+    beginGesture();
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 1) {
       press = {
@@ -1657,13 +1730,16 @@
       clearTimeout(suppressTimer);
       suppressTimer = setTimeout(() => { ignoreClick = false; }, 0);
     }
+    if (pointers.size === 0) endGesture();
   };
   el.map.addEventListener("pointerup", endPress);
   el.map.addEventListener("pointercancel", endPress);
   el.map.addEventListener("wheel", (event) => {
     event.preventDefault();
+    beginGesture();
     mapGeometry(true);
     zoomAt(event.deltaY > 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
+    endGesture();
   }, { passive: false });
   // Interactive map elements stop propagation; a click that reaches here landed
   // on empty map, so clear the current selection.

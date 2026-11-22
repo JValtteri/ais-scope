@@ -104,7 +104,8 @@ grep -q "LIVE_REFRESH_MS" web/app.js
 grep -q "filter-type-list" "$TMP/index.html"
 grep -q "meter-value" web/styles.css
 grep -q "height: calc(100vh - 3rem)" web/styles.css
-grep -q "selected-track.stale" web/styles.css
+grep -q 'id="track-canvas"' web/index.html
+grep -q "drawTrackCanvas" web/app.js
 grep -q "vessel-marker.stale .vessel-shape { fill-opacity" web/styles.css
 grep -q "non-scaling-stroke" web/styles.css
 grep -q "fill: none" web/styles.css
