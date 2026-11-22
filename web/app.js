@@ -12,8 +12,10 @@
   ];
   const W = 800;
   const H = 600;
-  // Manual zoom can go roughly five 1.3x button steps closer than the old floor.
-  const MIN_VIEW_W = 5;
+  // Manual zoom can go roughly ten 1.3x button steps closer than the old floor.
+  const MIN_VIEW_W = 5 / Math.pow(1.3, 20);
+  // Projected coordinates need sub-pixel precision at the deepest manual zoom.
+  const COORD_DIGITS = 4;
   // Auto-fitting a track keeps a little context instead of zooming to the manual limit.
   const TRACK_FIT_MIN_W = 20;
   // A vessel marker is stale once its last fix is older than twenty minutes.
@@ -203,7 +205,7 @@
   function applyView() {
     clampView();
     const v = state.view;
-    el.map.setAttribute("viewBox", `${v.x.toFixed(2)} ${v.y.toFixed(2)} ${v.w.toFixed(2)} ${v.h.toFixed(2)}`);
+    el.map.setAttribute("viewBox", `${v.x.toFixed(COORD_DIGITS)} ${v.y.toFixed(COORD_DIGITS)} ${v.w.toFixed(COORD_DIGITS)} ${v.h.toFixed(COORD_DIGITS)}`);
     clearTimeout(state.viewDebounce);
     state.viewDebounce = setTimeout(saveState, 200);
   }
@@ -397,7 +399,7 @@
     if (!ring || ring.length < 2) return "";
     return ring.map((point, i) => {
       const p = project(Number(point[0]), Number(point[1]));
-      return `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+      return `${i === 0 ? "M" : "L"}${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}`;
     }).join(" ") + " Z";
   }
 
@@ -425,7 +427,7 @@
       const p = project(lon, lat);
       const group = svg("g", {
         class: "city",
-        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)}) scale(${s.toFixed(4)})`,
+        transform: `translate(${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}) scale(${s.toFixed(4)})`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 1.6, class: "city-dot" }));
       group.append(svg("text", { x: 4, y: -3, class: "city-label" }, name));
@@ -672,7 +674,7 @@
       const group = v.ship_type_group || "unknown";
       const marker = svg("g", {
         // Ship markers are 1.5x the original size so they are easier to click.
-        transform: `translate(${x.toFixed(1)},${y.toFixed(1)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${(s * 1.5).toFixed(4)})`,
+        transform: `translate(${x.toFixed(COORD_DIGITS)},${y.toFixed(COORD_DIGITS)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${(s * 1.5).toFixed(4)})`,
         class: `vessel-marker ${group}${stale ? " stale" : ""}${v.mmsi === state.selected ? " active" : ""}`,
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
@@ -725,7 +727,7 @@
       if (item.points && item.points.length > 1) {
         const points = item.points.map((p) => {
           const q = project(Number(p[0]), Number(p[1]));
-          return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+          return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
         }).join(" ");
         const line = svg("polyline", {
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
@@ -1105,7 +1107,7 @@
     if (state.track.length > 1) {
       const points = state.track
         .map((p) => project(Number(p[0]), Number(p[1])))
-        .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+        .map((p) => `${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}`)
         .join(" ");
       el.tracks.append(svg("polyline", { points, class: `selected-track${staleClass}` }));
 
@@ -1122,7 +1124,7 @@
       // ring, crosshair and label the same size at every zoom level.
       const group = svg("g", {
         class: "current-position",
-        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)}) scale(${s.toFixed(4)})`,
+        transform: `translate(${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}) scale(${s.toFixed(4)})`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 10, class: "current-ring" }));
       group.append(svg("circle", { cx: 0, cy: 0, r: 6, class: "current-dot" }));
@@ -1161,7 +1163,7 @@
       if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
       const p = project(lon, lat);
       const circle = svg("circle", {
-        cx: p.x.toFixed(1), cy: p.y.toFixed(1),
+        cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS),
         r: ((index === last ? 5 : index === current ? 4.2 : 3.2) * s).toFixed(2),
         "data-index": index,
         class: `track-point${index === current ? " selected" : ""}${index === last ? " latest" : ""}`,
@@ -1177,7 +1179,7 @@
   function trackHit(points, label, onClick) {
     const hitPoints = points.map((p) => {
       const q = project(Number(p[0]), Number(p[1]));
-      return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+      return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
     }).join(" ");
     const line = svg("polyline", { points: hitPoints, class: "track-hit" });
     line.append(svg("title", {}, label));
