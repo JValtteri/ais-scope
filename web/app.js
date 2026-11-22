@@ -215,18 +215,37 @@
     state.viewDebounce = setTimeout(saveState, 200);
   }
 
-  // Re-render screen-space decorations after a zoom (panning needs none because
-  // the scale is unchanged). Debounced so wheel zooming stays responsive.
+  // Screen-space sizes must keep their full precision at the deepest zoom,
+  // where markerScale() is a tiny fraction. Rounding these to two or even four
+  // decimals collapses markers and dots to zero size.
+  function screenSize(value) {
+    return String(value);
+  }
+
+  // Every constant-size decoration reads its scale from this one CSS variable,
+  // so a zoom only has to update the variable instead of rebuilding thousands
+  // of SVG nodes. The one exception is the track arrow marker: markerWidth and
+  // markerHeight are plain attributes with no CSS equivalent.
+  function applyMarkerScale(s = markerScale()) {
+    el.map.style.setProperty("--marker-scale", screenSize(s));
+    const arrow = document.getElementById("track-arrow");
+    if (arrow) {
+      arrow.setAttribute("markerWidth", screenSize(10 * s));
+      arrow.setAttribute("markerHeight", screenSize(10 * s));
+    }
+  }
+
+  // Re-apply screen-space sizes after a zoom or resize (panning needs none
+  // because the scale is unchanged). Debounced so wheel zooming stays
+  // responsive. The grid is the only layer still rebuilt here: it has a couple
+  // of dozen nodes and its labels need a screen-space vertical offset.
   let overlayTimer = null;
   function refreshOverlays() {
     clearTimeout(overlayTimer);
     overlayTimer = setTimeout(() => {
       const s = markerScale();
+      applyMarkerScale(s);
       drawGrid(s);
-      renderCities(s);
-      renderVessels();
-      renderFlagged();
-      renderTrack();
     }, 40);
   }
 
@@ -495,16 +514,15 @@
   function drawGrid(s = markerScale()) {
     el.grid.replaceChildren();
     el.grid.append(svg("rect", { x: 0, y: 0, width: W, height: H, class: "grid-line" }));
-    const fontSize = (10 * s).toFixed(1);
     for (let lon = 10; lon <= 30; lon += 5) {
       const { x } = project(lon, BBOX.minLat);
       el.grid.append(svg("line", { x1: x, y1: 0, x2: x, y2: H, class: "grid-line" }));
-      el.grid.append(svg("text", { x: x + 3, y: 14, class: "grid-label", style: `font-size:${fontSize}px` }, `${lon}°E`));
+      el.grid.append(svg("text", { x: x + 3, y: 14, class: "grid-label" }, `${lon}°E`));
     }
     for (let lat = 55; lat <= 65; lat += 5) {
       const { y } = project(BBOX.minLon, lat);
       el.grid.append(svg("line", { x1: 0, y1: y, x2: W, y2: y, class: "grid-line" }));
-      el.grid.append(svg("text", { x: 4, y: y - 4 * s, class: "grid-label", style: `font-size:${fontSize}px` }, `${lat}°N`));
+      el.grid.append(svg("text", { x: 4, y: y - 4 * s, class: "grid-label" }, `${lat}°N`));
     }
   }
 
@@ -534,13 +552,13 @@
     }
   }
 
-  function renderCities(s = markerScale()) {
+  function renderCities() {
     el.cities.replaceChildren();
     for (const [name, lat, lon] of CITIES) {
       const p = project(lon, lat);
       const group = svg("g", {
         class: "city",
-        transform: `translate(${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}) scale(${s.toFixed(4)})`,
+        style: `transform: translate(${p.x.toFixed(COORD_DIGITS)}px, ${p.y.toFixed(COORD_DIGITS)}px) scale(var(--marker-scale))`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 1.6, class: "city-dot" }));
       group.append(svg("text", { x: 4, y: -3, class: "city-label" }, name));
@@ -773,21 +791,14 @@
 
   function renderVessels() {
     el.vessels.replaceChildren();
-    const s = markerScale();
     const vessels = filteredVessels();
-    el.vesselCount.textContent = String(vessels.length);
-    el.vesselCount.title = `${vessels.length} of ${state.vessels.length} vessels shown`;
-    el.vesselList.innerHTML = vessels.length
-      ? ""
-      : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
-
     for (const v of vessels) {
       const { x, y } = project(v.lon, v.lat);
       const stale = v.stale_s > STALE_SECONDS;
       const group = v.ship_type_group || "unknown";
       const marker = svg("g", {
         // Ship markers are 1.5x the original size so they are easier to click.
-        transform: `translate(${x.toFixed(COORD_DIGITS)},${y.toFixed(COORD_DIGITS)}) rotate(${(v.cog_deg ?? 0).toFixed(0)}) scale(${(s * 1.5).toFixed(4)})`,
+        style: `transform: translate(${x.toFixed(COORD_DIGITS)}px, ${y.toFixed(COORD_DIGITS)}px) rotate(${(v.cog_deg ?? 0).toFixed(0)}deg) scale(calc(var(--marker-scale) * 1.5))`,
         class: `vessel-marker ${group}${stale ? " stale" : ""}${v.mmsi === state.selected ? " active" : ""}`,
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
@@ -799,7 +810,20 @@
         else selectVessel(v.mmsi);
       });
       el.vessels.append(marker);
+    }
+    renderVesselList(vessels);
+  }
 
+  // The sidebar list is separate from the marker layer so a zoom (which only
+  // changes marker sizes) never has to rebuild hundreds of list rows.
+  function renderVesselList(vessels = filteredVessels()) {
+    el.vesselCount.textContent = String(vessels.length);
+    el.vesselCount.title = `${vessels.length} of ${state.vessels.length} vessels shown`;
+    el.vesselList.innerHTML = vessels.length
+      ? ""
+      : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
+
+    for (const v of vessels) {
       const li = document.createElement("li");
       li.tabIndex = 0;
       li.className = v.mmsi === state.selected ? "selected" : "";
@@ -835,13 +859,16 @@
 
   function renderFlagged() {
     el.flagged.replaceChildren();
-    const s = markerScale();
     for (const item of filteredFlagged()) {
       if (item.points && item.points.length > 1) {
         const points = item.points.map((p) => {
           const q = project(Number(p[0]), Number(p[1]));
           return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
         }).join(" ");
+        // Flagged tracks opt out of non-scaling-stroke; their CSS stroke and
+        // dash lengths are multiplied by --marker-scale instead. A fixed dash
+        // pattern combined with that vector effect made the browser lay out
+        // more and more dashes the further the viewBox was zoomed in.
         const line = svg("polyline", {
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
         });
@@ -866,7 +893,7 @@
         // Orange trigger spot: same on-screen size as the green start-of-track
         // dot, so it marks a precise fix instead of scaling with severity.
         group.append(svg("circle", {
-          cx: pts.to.x, cy: pts.to.y, r: (3.5 * s).toFixed(2), class: "flag-point",
+          cx: pts.to.x, cy: pts.to.y, class: "flag-point",
         }));
         group.append(svg("title", {},
           `${anomaly.code} · ${anomaly.summary} · severity ${anomaly.severity} · MMSI ${item.mmsi}` +
@@ -1217,26 +1244,21 @@
 
   function renderTrack() {
     el.tracks.replaceChildren();
-    const s = markerScale();
     const staleClass = selectedTrackStale() ? " stale" : "";
-    // userSpaceOnUse markers need only their viewport size re-applied in
-    // inverse zoom units. refX/refY stay in the marker's 0..10 viewBox; scaling
-    // them too would move the arrow's anchor off the path vertex.
-    const arrow = document.getElementById("track-arrow");
-    if (arrow) {
-      arrow.setAttribute("markerWidth", (10 * s).toFixed(2));
-      arrow.setAttribute("markerHeight", (10 * s).toFixed(2));
-    }
     if (state.track.length > 1) {
       const points = state.track
         .map((p) => project(Number(p[0]), Number(p[1])))
         .map((p) => `${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}`)
         .join(" ");
+      // A wider translucent stroke under the track gives the same soft halo as
+      // a drop-shadow filter. CSS/SVG filters are evaluated in user space, so
+      // their blur radius grows with the zoom factor and makes deep zoom crawl.
+      el.tracks.append(svg("polyline", { points, class: `selected-track-glow${staleClass}` }));
       el.tracks.append(svg("polyline", { points, class: `selected-track${staleClass}` }));
 
       const firstPoint = project(Number(state.track[0][0]), Number(state.track[0][1]));
       el.tracks.append(svg("circle", {
-        cx: firstPoint.x, cy: firstPoint.y, r: (3.5 * s).toFixed(2), class: `track-start${staleClass}`,
+        cx: firstPoint.x, cy: firstPoint.y, class: `track-start${staleClass}`,
       }));
     }
 
@@ -1247,7 +1269,7 @@
       // ring, crosshair and label the same size at every zoom level.
       const group = svg("g", {
         class: "current-position",
-        transform: `translate(${p.x.toFixed(COORD_DIGITS)},${p.y.toFixed(COORD_DIGITS)}) scale(${s.toFixed(4)})`,
+        style: `transform: translate(${p.x.toFixed(COORD_DIGITS)}px, ${p.y.toFixed(COORD_DIGITS)}px) scale(var(--marker-scale))`,
       });
       group.append(svg("circle", { cx: 0, cy: 0, r: 10, class: "current-ring" }));
       group.append(svg("circle", { cx: 0, cy: 0, r: 6, class: "current-dot" }));
@@ -1278,11 +1300,9 @@
   function renderTriggerSpot() {
     const ev = state.highlighted?.evidence;
     if (!ev || !Number.isFinite(Number(ev.to_lat)) || !Number.isFinite(Number(ev.to_lon))) return;
-    const s = markerScale();
     const p = project(Number(ev.to_lon), Number(ev.to_lat));
     const spot = svg("circle", {
-      cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS),
-      r: (3.5 * s).toFixed(2), class: "flag-point trigger-spot",
+      cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS), class: "flag-point trigger-spot",
     });
     spot.append(svg("title", {}, `Flagged location · ${state.highlighted.code}`));
     el.trackPoints.append(spot);
@@ -1294,7 +1314,6 @@
   function renderTrackPoints() {
     el.trackPoints.replaceChildren();
     if (state.selected === null || state.track.length < 2) return;
-    const s = markerScale();
     const last = state.track.length - 1;
     const current = state.selectedPoint === null ? last : state.selectedPoint;
     state.track.forEach((point, index) => {
@@ -1302,10 +1321,11 @@
       const lat = Number(point[1]);
       if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
       const p = project(lon, lat);
+      const radius = index === last ? 5 : index === current ? 4.2 : 3.2;
       const circle = svg("circle", {
         cx: p.x.toFixed(COORD_DIGITS), cy: p.y.toFixed(COORD_DIGITS),
-        r: ((index === last ? 5 : index === current ? 4.2 : 3.2) * s).toFixed(2),
         "data-index": index,
+        style: `--point-r: ${radius}px`,
         class: `track-point${index === current ? " selected" : ""}${index === last ? " latest" : ""}`,
       });
       if (state.track.length <= 200) {
@@ -1619,6 +1639,7 @@
   // --- boot -----------------------------------------------------------------
   restoreState();
   applyView();
+  applyMarkerScale();
   drawGrid();
   renderCities();
   Promise.all([
