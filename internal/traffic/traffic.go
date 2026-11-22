@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ais-scope/internal/core"
@@ -171,7 +172,15 @@ type Buffer struct {
 	anomalies   []core.Anomaly
 	incidentSeq int64
 	ramBytes    int64
+
+	// version changes once per applied ingest snapshot. API handlers use it to
+	// generate ETags and to share cached responses until the next snapshot.
+	version atomic.Uint64
 }
+
+// Version identifies the current data snapshot. It is zero until the first
+// ingest, and increases by one for every successful snapshot.
+func (b *Buffer) Version() uint64 { return b.version.Load() }
 
 // New creates an empty buffer. Call Load to rebuild its state from disk, or
 // use Open for both steps.
@@ -356,6 +365,7 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	if err := b.store.SetIngestState(ctx, state); err != nil {
 		return result, err
 	}
+	b.version.Add(1)
 	return result, nil
 }
 
@@ -682,23 +692,34 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 // Fixes returns the merged stored/RAM track for one MMSI. RAM wins on a
 // duplicate key because it holds the freshest version of a fix.
 func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limit int) ([]core.Fix, error) {
-	stored, err := b.store.Fixes(ctx, mmsi, from, to, loadLimit)
+	n := limit
+	if n <= 0 {
+		n = 5000
+	}
+	// Both sources are chronological. Asking for the newest n from each is
+	// enough: the newest n of the union can only come from those subsets.
+	// Loading the entire history and sorting it per request was the main cost
+	// of the map/flags endpoint on small servers.
+	stored, err := b.store.Fixes(ctx, mmsi, from, to, n)
 	if err != nil {
 		return nil, err
 	}
 	b.mu.RLock()
-	live := []core.Fix{}
-	for _, f := range b.history[mmsi] {
-		live = append(live, f)
-	}
+	history := b.history[mmsi]
+	live := make([]core.Fix, 0, len(history)+1)
+	live = append(live, history...)
 	if f, ok := b.latest[mmsi]; ok {
 		live = append(live, f)
+	}
+	sortFixes(live)
+	if len(live) > n {
+		live = live[len(live)-n:]
 	}
 	b.mu.RUnlock()
 	merged := mergeFixes(stored, live)
 	merged = filterFixes(merged, from, to)
-	if limit > 0 && len(merged) > limit {
-		merged = merged[len(merged)-limit:]
+	if len(merged) > n {
+		merged = merged[len(merged)-n:]
 	}
 	return merged, nil
 }
@@ -804,13 +825,26 @@ func (b *Buffer) AllFixes(ctx context.Context, from, to time.Time, maxRows int) 
 
 // Anomalies merges persisted flags with pending RAM-only results.
 func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
-	stored, err := b.store.Anomalies(ctx, from, to, loadLimit)
+	n := limit
+	if n <= 0 {
+		n = 5000
+	}
+	// Over-fetch slightly so merged/deduplicated rows can still fill the cap.
+	// The store already applies ORDER BY started_at DESC LIMIT.
+	fetch := n * 2
+	stored, err := b.store.Anomalies(ctx, from, to, fetch)
 	if err != nil {
 		return nil, err
 	}
 	b.mu.RLock()
 	pending := append([]core.Anomaly{}, b.anomalies...)
 	b.mu.RUnlock()
+	sort.Slice(pending, func(i, j int) bool {
+		return pending[i].StartedAt.Before(pending[j].StartedAt)
+	})
+	if len(pending) > fetch {
+		pending = pending[len(pending)-fetch:]
+	}
 	type anomalyKey struct {
 		mmsi    int64
 		code    string
@@ -841,8 +875,8 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 		}
 		return out[i].StartedAt.After(out[j].StartedAt)
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if len(out) > n {
+		out = out[:n]
 	}
 	return out, nil
 }

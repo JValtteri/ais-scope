@@ -114,6 +114,9 @@
     anomalies: [],
     flagged: [],
     catalog: null,
+    // Bumped by the server on each ingest snapshot; unchanged data needs no
+    // re-fetch of the expensive map endpoints.
+    dataVersion: null,
     highlighted: null,
     activeTab: "vessels",
     filters: {
@@ -475,14 +478,29 @@
     return value === null || value === undefined ? "—" : Number(value).toFixed(digits);
   }
 
-  async function api(path) {
-    const resp = await fetch(path, { cache: "no-store", headers: { Accept: "application/json" } });
+  async function api(path, attempt = 0) {
+    // Let the browser use ETag revalidation instead of forcing a full download.
+    const resp = await fetch(path, { headers: { Accept: "application/json" } });
+    if ((resp.status === 429 || resp.status === 503) && attempt < 2) {
+      const delay = Math.min(2000, Number(resp.headers.get("Retry-After")) * 1000 || 500);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return api(path, attempt + 1);
+    }
     if (!resp.ok) {
       let detail = "";
       try { detail = (await resp.json()).error || ""; } catch (err) { /* non-JSON error */ }
       throw new Error(`${path}: ${resp.status}${detail ? ` — ${detail}` : ""}`);
     }
     return resp.json();
+  }
+
+  // Coalesce identical requests from the poll, playback and selection paths.
+  const inFlight = new Map();
+  function apiOnce(path) {
+    if (inFlight.has(path)) return inFlight.get(path);
+    const request = api(path).finally(() => inFlight.delete(path));
+    inFlight.set(path, request);
+    return request;
   }
 
   function renderCatalog(data) {
@@ -570,6 +588,7 @@
   // --- data loading ---------------------------------------------------------
   async function loadHealth() {
     const health = await api("/api/v1/health");
+    state.dataVersion = health.data_version ?? health.ingest?.snapshots ?? 0;
     const s = health.store;
     const r = health.ram || {};
     const mb = s.db_bytes / (1024 * 1024);
@@ -599,6 +618,7 @@
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
     renderTimeTicks();
+    return health;
   }
 
   function selectedTime() {
@@ -660,14 +680,14 @@
       t,
       limit: "1000",
     });
-    const data = await api(`/api/v1/vessels?${query}`);
+    const data = await apiOnce(`/api/v1/vessels?${query}`);
     state.vessels = data.items || [];
     refreshFilterOptions();
     renderVessels();
   }
 
   async function loadFlags() {
-    const data = await api("/api/v1/map/flags?limit=100");
+    const data = await apiOnce("/api/v1/map/flags?limit=100");
     state.flagged = applyReviewStateToFlags(data).items || [];
     renderFlagged();
     renderFlaggedList();
@@ -1018,9 +1038,9 @@
   // highlighted incident; used by periodic live refreshes.
   async function loadSelection(mmsi, token = selectionToken) {
     const [detail, track, anomalies] = await Promise.all([
-      api(`/api/v1/vessels/${mmsi}`),
-      api(`/api/v1/vessels/${mmsi}/track?limit=5000`),
-      api("/api/v1/anomalies?limit=500"),
+      apiOnce(`/api/v1/vessels/${mmsi}`),
+      apiOnce(`/api/v1/vessels/${mmsi}/track?limit=5000`),
+      apiOnce("/api/v1/anomalies?limit=500"),
     ]);
     if (token !== selectionToken || state.selected !== mmsi) return null;
     const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
@@ -1596,12 +1616,12 @@
     el.play.textContent = "Pause";
     el.play.setAttribute("aria-label", "Pause replay");
     state.timer = setInterval(() => {
-      const next = Math.min(1000, Number(el.slider.value) + 5);
+      const next = Math.min(1000, Number(el.slider.value) + 10);
       el.slider.value = String(next);
       updateTimeLabel();
       loadVessels().catch((err) => console.error(err));
       if (next >= 1000) stopPlayback();
-    }, 200);
+    }, 400);
   });
 
   el.latest.addEventListener("click", () => {
@@ -1704,13 +1724,21 @@
 
   // --- live refresh ---------------------------------------------------------
   let refreshing = false;
+  let loadedVersion = null;
   async function refreshData(force = false) {
     if (refreshing && !force) return;
     refreshing = true;
     try {
       await loadHealth();
-      await Promise.all([loadFlags(), loadVessels()]);
-      if (state.selected !== null) await loadSelection(state.selected);
+      // Ingest is the only thing that changes live data. While its version is
+      // unchanged, the map payloads are byte-for-byte identical, so skip the
+      // expensive endpoints entirely (including selected-vessel details).
+      const changed = loadedVersion === null || state.dataVersion !== loadedVersion;
+      if (force || changed) {
+        await Promise.all([loadFlags(), loadVessels()]);
+        if (state.selected !== null) await loadSelection(state.selected);
+        loadedVersion = state.dataVersion;
+      }
     } finally {
       refreshing = false;
     }
@@ -1744,6 +1772,7 @@
   ])
     .then(loadVessels)
     .then(() => {
+      loadedVersion = state.dataVersion;
       if (state.selected !== null) {
         selectVessel(state.selected, false).catch((err) => console.warn("restore selection failed", err));
       }

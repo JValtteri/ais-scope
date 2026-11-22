@@ -112,7 +112,7 @@ grep -q "db-meter" web/styles.css
 grep -q "ram-bar" web/styles.css
 grep -q "meter-label" web/styles.css
 grep -q "AIS track (selected)" "$TMP/index.html"
-grep -q "s \* 1.5" web/app.js
+grep -Fq 'var(--marker-scale) * 1.5' web/app.js
 grep -q "incidentsOf" web/app.js
 grep -q "markerScale" web/app.js
 grep -q "renderTrackHits" web/app.js

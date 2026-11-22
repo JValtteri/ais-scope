@@ -37,22 +37,42 @@ type Server struct {
 	traffic *traffic.Buffer
 	webDir  string
 	now     func() time.Time
+	version func() uint64
 	rate    *rateLimiter
 	heavy   chan struct{}
+	cache   *responseCache
 }
 
 type Option func(*Server)
 
 // WithTraffic makes the API serve the in-memory live view on top of disk.
-func WithTraffic(b *traffic.Buffer) Option { return func(s *Server) { s.traffic = b } }
+func WithTraffic(b *traffic.Buffer) Option {
+	return func(s *Server) {
+		s.traffic = b
+		s.version = b.Version
+	}
+}
+
+// WithVersion supplies a data-version signal used for cache keys, ETags and
+// the health field clients use to skip unchanged polls. Without it the cache
+// relies on its short TTL alone (store-only test servers use this path).
+func WithVersion(fn func() uint64) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.version = fn
+		}
+	}
+}
 
 func New(st *store.Store, webDir string, opts ...Option) *Server {
 	s := &Server{
-		store:  st,
-		webDir: webDir,
-		now:    time.Now,
-		rate:   newRateLimiter(),
-		heavy:  make(chan struct{}, maxConcurrentHeavy),
+		store:   st,
+		webDir:  webDir,
+		now:     time.Now,
+		version: func() uint64 { return 0 },
+		rate:    newRateLimiter(),
+		heavy:   make(chan struct{}, maxConcurrentHeavy),
+		cache:   newResponseCache(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -63,12 +83,12 @@ func New(st *store.Store, webDir string, opts ...Option) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
-	mux.HandleFunc("GET /api/v1/detectors", s.detectors)
-	mux.HandleFunc("GET /api/v1/vessels", s.heavyOnly(s.vessels))
-	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.vessel)
-	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.heavyOnly(s.track))
-	mux.HandleFunc("GET /api/v1/anomalies", s.heavyOnly(s.anomalies))
-	mux.HandleFunc("GET /api/v1/map/flags", s.heavyOnly(s.flags))
+	mux.HandleFunc("GET /api/v1/detectors", s.cached(s.detectors))
+	mux.HandleFunc("GET /api/v1/vessels", s.cached(s.heavyOnly(s.vessels)))
+	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.cached(s.vessel))
+	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.cached(s.heavyOnly(s.track)))
+	mux.HandleFunc("GET /api/v1/anomalies", s.cached(s.heavyOnly(s.anomalies)))
+	mux.HandleFunc("GET /api/v1/map/flags", s.cached(s.heavyOnly(s.flags)))
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -99,9 +119,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"source":      ais.SourceName,
-		"attribution": Attribution,
+		"status":       "ok",
+		"source":       ais.SourceName,
+		"attribution":  Attribution,
+		"data_version": s.version(),
 		"ingest": map[string]any{
 			"last_success_at": ingest.LastSuccessAt,
 			"last_error":      ingest.LastError,

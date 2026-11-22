@@ -104,7 +104,11 @@ API requests are limited per client IP (60-request burst, then 2/s) and
 expensive map queries are capped at four concurrent requests; health checks use
 a separate read-only SQLite connection so they stay responsive under load.
 Behind a reverse proxy, configure the proxy to preserve client IPs if per-client
-limits are required.
+limits are required. Successful read responses are cached in-process for 15
+seconds, keyed by request URI and the current ingest version, and carry an ETag
+so unchanged data can be revalidated with `304 Not Modified`. Larger JSON
+responses are gzip-compressed when the client accepts it. `/health` reports
+`data_version`, which increases once per applied ingest snapshot.
 
 ### POC map UI
 
@@ -118,10 +122,12 @@ The UI has no build step, CDN, or external tiles:
   `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
-- The UI polls the read API every five seconds and whenever the browser tab
-  becomes visible again, so new RAM positions and incidents appear without a
-  manual refresh. Playback, the selected vessel, and the current map view are
-  preserved across refreshes.
+- The UI checks `/health` every five seconds and whenever the browser tab
+  becomes visible again, and only re-fetches the map endpoints when the
+  reported `data_version` changes (or a review decision forces a refresh).
+  Identical in-flight requests are coalesced and playback steps are throttled
+  to 400 ms so a slow server is not flooded. Playback, the selected vessel, and
+  the current map view are preserved across refreshes.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale

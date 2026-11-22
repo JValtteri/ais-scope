@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -56,6 +57,65 @@ func newTestBuffer(t *testing.T, cfg Config, detector Detector) (*Buffer, *store
 		cfg.MaxRAMBytes = 1 << 20
 	}
 	return New(st, cfg, WithDetector(detector)), st
+}
+
+func TestVersionIncrementsPerSnapshot(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, &stubDetector{})
+	if got := b.Version(); got != 0 {
+		t.Fatalf("initial version = %d, want 0", got)
+	}
+	if _, err := b.Ingest(ctx, []core.Fix{testFix(60, testStart)}, nil, testStart.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Version(); got != 1 {
+		t.Fatalf("version after ingest = %d, want 1", got)
+	}
+}
+
+func TestFixesReturnsNewestBoundedTail(t *testing.T) {
+	ctx := context.Background()
+	b, st := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, &stubDetector{})
+	fixes := make([]core.Fix, 10)
+	for i := range fixes {
+		fixes[i] = testFix(60, testStart.Add(time.Duration(i)*time.Minute))
+	}
+	if _, err := st.UpsertFixes(ctx, fixes); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || !got[0].EventTS.Equal(testStart.Add(7*time.Minute)) ||
+		!got[2].EventTS.Equal(testStart.Add(9*time.Minute)) {
+		t.Fatalf("newest tail = %+v", got)
+	}
+}
+
+func TestAnomaliesReturnsNewestBoundedSet(t *testing.T) {
+	ctx := context.Background()
+	b, st := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, &stubDetector{})
+	codes := []string{"A", "B", "C", "D"}
+	for i, code := range codes {
+		start := testStart.Add(time.Duration(i) * time.Minute)
+		anomaly := core.Anomaly{
+			MMSI: 230000001, Code: code, DetectorVersion: "stub-v1",
+			StartedAt: start, EndedAt: start.Add(time.Second),
+			Severity: 0.5, Confidence: 0.9, Summary: code,
+			Evidence: json.RawMessage(`{}`),
+		}
+		if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{anomaly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Code != "D" || got[1].Code != "C" {
+		t.Fatalf("newest anomalies = %+v", got)
+	}
 }
 
 func diskFixCount(t *testing.T, st *store.Store, mmsi int64) int {

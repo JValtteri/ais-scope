@@ -599,9 +599,20 @@ FROM position WHERE mmsi = ?`
 		query += " AND event_ts <= ?"
 		args = append(args, to.UnixMilli())
 	}
-	query += " ORDER BY event_ts ASC LIMIT ?"
+	// Fetch the newest rows, not the oldest ones: the API asks for a bounded
+	// tail of the track and must not scan/return the whole history just to
+	// discard it in memory.
+	query += " ORDER BY event_ts DESC LIMIT ?"
 	args = append(args, limit)
-	return queryFixes(ctx, s.db, query, args...)
+	fixes, err := queryFixes(ctx, s.db, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the public contract chronological.
+	for i, j := 0, len(fixes)-1; i < j; i, j = i+1, j-1 {
+		fixes[i], fixes[j] = fixes[j], fixes[i]
+	}
+	return fixes, nil
 }
 
 // AllFixes returns bounded fixes in a time window, grouped by MMSI. It is used
