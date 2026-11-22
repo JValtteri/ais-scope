@@ -583,7 +583,7 @@
       ? ` · <span class="source-error" title="${h(health.ingest.last_error)}">source error</span>`
       : "";
     el.health.innerHTML =
-      `<strong>${h(health.source)}</strong> · ${h(s.positions)} stored · ` +
+      `${h(s.positions)} stored · ` +
       `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
       `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
       `<span class="usage-meter" title="Database ${pct.toFixed(0)}% of limit">` +
