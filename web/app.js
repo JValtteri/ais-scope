@@ -1482,14 +1482,18 @@
     // Re-seed the gesture on the next move with whichever pointers remain.
     pinch = null;
 
-    if (press && event.pointerId !== press.id) return;
-    // If a finger of a pinch remains, hand panning back to it.
+    // A finger of a pinch remains: let it take over panning from its current
+    // position and the current view. Keeping the original pointerdown values
+    // would snap the map back to the pre-pinch view on its next move, whichever
+    // of the two fingers happened to lift first.
     if (pointers.size === 1) {
       const [id, p] = pointers.entries().next().value;
       press = { id, x: p.x, y: p.y, vx: state.view.x, vy: state.view.y };
       drag = null;
       return;
     }
+
+    if (press && event.pointerId !== press.id) return;
     press = null;
     if (drag) {
       if (el.map.hasPointerCapture(event.pointerId)) {
