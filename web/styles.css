@@ -270,15 +270,20 @@ dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 .detail-groups {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  /* Keep the 2x2 layout even on narrow displays: auto-fit would collapse to a
+     single column and push the remaining groups into overflowing implicit ones. */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(2, auto);
   grid-auto-flow: column;
   gap: .1rem 1rem;
   align-items: start;
 }
-.detail-group { padding: .1rem 0 .5rem; border-top: 1px solid var(--line); }
+.detail-group { padding: .1rem 0 .5rem; border-top: 1px solid var(--line); min-width: 0; }
 .detail-group:first-child { border-top: 0; }
 .detail-group h3 { margin: .45rem 0 .35rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; }
+.detail-groups dd.age-warning { color: var(--warning); }
+.detail-groups dd.age-danger { color: var(--danger); }
+.detail-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .3rem; }
 .point-controls { display: flex; gap: .3rem; align-items: center; }
 .point-controls button { padding: .2rem .5rem; font-size: .78rem; }
 .point-controls button:disabled { opacity: .4; cursor: default; }

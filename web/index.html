@@ -65,7 +65,7 @@
 
         <div class="map-stage">
           <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid meet" tabindex="0"
-               role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll to zoom.">
+               role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll or pinch to zoom.">
             <defs>
               <marker id="track-arrow" viewBox="0 0 10 10" refX="7" refY="5"
                       markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">
@@ -99,17 +99,20 @@
           </div>
         </div>
 
-        <p class="map-note">Drag to pan, scroll or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
+        <p class="map-note">Drag to pan, scroll, pinch, or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
       </div>
 
       <aside class="sidebar">
         <section class="card detail" id="detail" hidden>
           <div class="section-head">
             <h2>Vessel detail</h2>
-            <div id="point-controls" class="point-controls" hidden>
-              <button id="point-prev" type="button" title="Previous track point" aria-label="Previous track point">←</button>
-              <button id="point-next" type="button" title="Next track point" aria-label="Next track point">→</button>
-              <button id="point-latest" type="button" hidden>Back to latest</button>
+            <div class="detail-actions">
+              <button id="focus-vessel" type="button" title="Center and zoom on vessel" aria-label="Center and zoom on vessel">Center on vessel</button>
+              <div id="point-controls" class="point-controls" hidden>
+                <button id="point-prev" type="button" title="Previous track point" aria-label="Previous track point">←</button>
+                <button id="point-next" type="button" title="Next track point" aria-label="Next track point">→</button>
+                <button id="point-latest" type="button" hidden>Back to latest</button>
+              </div>
             </div>
           </div>
           <div id="past-position-warning" class="past-warning" role="status" hidden>

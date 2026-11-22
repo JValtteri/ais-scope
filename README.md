@@ -110,11 +110,12 @@ limits are required.
 
 The UI has no build step, CDN, or external tiles:
 
-- Pan by dragging, zoom with the wheel, `+`/`−` buttons, or keyboard arrows;
-  `0` resets the view. Manual zoom goes roughly five button steps closer than
-  the track-fit limit. Vessel markers, flags and labels keep a constant screen
-  size while zooming, so dense traffic stays readable. The view, selected
-  vessel, and playhead position are saved in browser `localStorage`.
+- Pan by dragging; zoom with the wheel, a two-finger pinch, `+`/`−` buttons, or
+  keyboard arrows; `0` resets the view. Manual zoom goes roughly five button
+  steps closer than the track-fit limit. Vessel markers, flags and labels keep
+  a constant screen size while zooming, so dense traffic stays readable. The
+  view, selected vessel, and playhead position are saved in browser
+  `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
 - The UI polls the read API every five seconds and whenever the browser tab
@@ -122,18 +123,20 @@ The UI has no build step, CDN, or external tiles:
   manual refresh. Playback, the selected vessel, and the current map view are
   preserved across refreshes.
 - Selecting a vessel on the map or in either list zooms to the tightest level
-  that still shows its entire track, then centres it. Stale tracks are dimmed
-  relative to fresh ones, and stale ship markers keep their ship-type colour at
-  reduced opacity instead of switching to a separate warning colour. Direction
-  arrows, start/current-position indicators and flag evidence remain aligned at
-  every zoom level.
+  that still shows its entire track, then centres it; **Center on vessel** in
+  the detail panel repeats that framing after the map has been moved. Stale
+  tracks are dimmed relative to fresh ones, and stale ship markers keep their
+  ship-type colour at reduced opacity instead of switching to a separate warning
+  colour. Direction arrows, start/current-position indicators and flag evidence
+  remain aligned at every zoom level.
 - Every fix on the selected track has a small clickable marker. Clicking one
   shows the vessel's position report at that time, with a warning that the fix is
   historical; the Prev/Next buttons step through the track and **Back to latest**
   returns to the current position. Details are grouped into Identity, Vessel,
-  Position report and Voyage sections, laid out in two columns when the sidebar
-  has room. Speed/course and coordinates lead each position report. Clicking empty
-  map space or pressing Esc clears the current selection.
+  Position report and Voyage sections in a two-column layout at every sidebar
+  width. Speed/course and coordinates lead each position report, and position
+  age turns orange past 30 minutes and red past 60 minutes. Clicking empty map
+  space or pressing Esc clears the current selection.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
   list with muted styling and are excluded from the tab's pending count. Use
   **Dismiss** in the vessel's incident list to review them. Review decisions are

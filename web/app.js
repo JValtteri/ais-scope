@@ -78,6 +78,7 @@
     detectorCatalog: document.getElementById("detector-catalog"),
     detail: document.getElementById("detail"),
     detailFields: document.getElementById("detail-fields"),
+    focusVessel: document.getElementById("focus-vessel"),
     pointControls: document.getElementById("point-controls"),
     pointPrev: document.getElementById("point-prev"),
     pointNext: document.getElementById("point-next"),
@@ -1027,6 +1028,15 @@
     return detail;
   }
 
+  // Centre and zoom on the selected vessel exactly as first selecting it does.
+  function focusSelectedVessel() {
+    if (state.selected === null) return;
+    if (state.track.length) fitTrack();
+    else if (state.detail.fix) {
+      focusOn(state.detail.fix.lat, state.detail.fix.lon, Math.min(0.5, state.view.w / W));
+    }
+  }
+
   async function selectVessel(mmsi, focus = true) {
     const token = ++selectionToken;
     state.selected = mmsi;
@@ -1041,12 +1051,7 @@
       // A selected track is always centred and fitted unless the view is
       // already closer, in which case fitTrack keeps the zoom. Clicking it
       // again has the same effect after the track has been loaded here.
-      if (focus) {
-        if (state.track.length) fitTrack();
-        else if (detail.fix) {
-          focusOn(detail.fix.lat, detail.fix.lon, Math.min(0.5, state.view.w / W));
-        }
-      }
+      if (focus) focusSelectedVessel();
       return detail;
     } catch (err) {
       if (token !== selectionToken) return null;
@@ -1061,10 +1066,22 @@
 
   let lastDetailMMSI = null;
 
-  function fmtAge(value) {
+  function ageMinutes(value) {
     const ts = typeof value === "number" ? value : Date.parse(value);
-    if (!Number.isFinite(ts)) return "—";
-    return `${fmtNum(Math.max(0, (Date.now() - ts) / 60000), 0)} min`;
+    return Number.isFinite(ts) ? Math.max(0, (Date.now() - ts) / 60000) : null;
+  }
+
+  function fmtAge(value) {
+    const minutes = ageMinutes(value);
+    return minutes === null ? "—" : `${fmtNum(minutes, 0)} min`;
+  }
+
+  // Age colouring uses the same thresholds for live and historical fixes:
+  // past 30 minutes warns, past 60 minutes is dangerously stale.
+  function ageClass(value) {
+    const minutes = ageMinutes(value);
+    if (minutes === null) return "";
+    return minutes > 60 ? "age-danger" : minutes > 30 ? "age-warning" : "";
   }
 
   function selectedPoint() {
@@ -1079,7 +1096,7 @@
         ["Speed / course", `${fmtNum(point[3])} kn / ${fmtNum(point[4])}°`],
         ["Coordinates", `${fmtNum(Number(point[1]), 5)}, ${fmtNum(Number(point[0]), 5)}`],
         ["Time", fmtTime(ts)],
-        ["Position age", fmtAge(ts)],
+        ["Position age", fmtAge(ts), ageClass(ts)],
         ["Track point", `${state.selectedPoint + 1} of ${state.track.length}`],
       ];
     }
@@ -1088,7 +1105,7 @@
       ["Speed / course", `${fmtNum(fix?.sog_kn)} kn / ${fmtNum(fix?.cog_deg)}°`],
       ["Coordinates", fix ? `${fmtNum(fix.lat, 5)}, ${fmtNum(fix.lon, 5)}` : "—"],
       ["Time", fmtTime(fix?.event_ts)],
-      ["Position age", fmtAge(fix?.event_ts)],
+      ["Position age", fmtAge(fix?.event_ts), ageClass(fix?.event_ts)],
     ];
   }
 
@@ -1118,7 +1135,8 @@
     el.detailFields.innerHTML = groups
       .map(([title, fields]) =>
         `<section class="detail-group"><h3>${h(title)}</h3><dl>` +
-        fields.map(([k, v]) => `<dt>${h(k)}</dt><dd>${h(v)}</dd>`).join("") +
+        fields.map(([k, v, cls]) =>
+          `<dt>${h(k)}</dt><dd${cls ? ` class="${h(cls)}"` : ""}>${h(v)}</dd>`).join("") +
         `</dl></section>`)
       .join("");
     el.pastWarning.hidden = !historical;
@@ -1378,17 +1396,70 @@
   let press = null;
   let drag = null;
   let ignoreClick = false;
+  let suppressTimer = null;
   const DRAG_THRESHOLD = 4;
+  // Every active pointer is tracked so a two-finger pinch can zoom around the
+  // gesture midpoint instead of letting the browser handle the touch action.
+  const pointers = new Map();
+  let pinch = null;
+
+  function pinchMetrics() {
+    if (pointers.size < 2) return null;
+    const [a, b] = pointers.values();
+    return {
+      dist: Math.hypot(a.x - b.x, a.y - b.y),
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+    };
+  }
 
   el.map.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    press = {
-      id: event.pointerId,
-      x: event.clientX, y: event.clientY,
-      vx: state.view.x, vy: state.view.y,
-    };
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size === 1) {
+      press = {
+        id: event.pointerId,
+        x: event.clientX, y: event.clientY,
+        vx: state.view.x, vy: state.view.y,
+      };
+      return;
+    }
+    // A second pointer turns the gesture into a pinch. Clicks are suppressed
+    // until every finger is up so the pinch cannot clear the selection.
+    drag = null;
+    el.map.classList.remove("dragging");
+    ignoreClick = true;
+    clearTimeout(suppressTimer);
+    for (const id of pointers.keys()) {
+      if (!el.map.hasPointerCapture(id)) el.map.setPointerCapture(id);
+    }
+    pinch = pinchMetrics();
   });
   el.map.addEventListener("pointermove", (event) => {
+    if (!pointers.has(event.pointerId)) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (pointers.size >= 2) {
+      const next = pinchMetrics();
+      if (!pinch || !next) {
+        pinch = next;
+        return;
+      }
+      if (pinch.dist > 0 && next.dist > 0) {
+        // Fingers spreading zooms in; pinching together zooms out. Zoom about
+        // the previous midpoint, then follow any movement of that midpoint.
+        zoomAt(pinch.dist / next.dist, pinch.x, pinch.y);
+        const ctm = el.map.getScreenCTM();
+        if (ctm && ctm.a !== 0 && ctm.d !== 0) {
+          state.view.x -= (next.x - pinch.x) / ctm.a;
+          state.view.y -= (next.y - pinch.y) / ctm.d;
+          applyView();
+        }
+      }
+      pinch = next;
+      return;
+    }
+
     if (!press || event.pointerId !== press.id) return;
     const dx = event.clientX - press.x;
     const dy = event.clientY - press.y;
@@ -1407,7 +1478,18 @@
     applyView();
   });
   const endPress = (event) => {
+    pointers.delete(event.pointerId);
+    // Re-seed the gesture on the next move with whichever pointers remain.
+    pinch = null;
+
     if (press && event.pointerId !== press.id) return;
+    // If a finger of a pinch remains, hand panning back to it.
+    if (pointers.size === 1) {
+      const [id, p] = pointers.entries().next().value;
+      press = { id, x: p.x, y: p.y, vx: state.view.x, vy: state.view.y };
+      drag = null;
+      return;
+    }
     press = null;
     if (drag) {
       if (el.map.hasPointerCapture(event.pointerId)) {
@@ -1415,9 +1497,13 @@
       }
       drag = null;
       ignoreClick = true;
-      setTimeout(() => { ignoreClick = false; }, 0);
     }
     el.map.classList.remove("dragging");
+    // Clear click suppression only after the click that follows pointerup.
+    if (pointers.size === 0 && ignoreClick) {
+      clearTimeout(suppressTimer);
+      suppressTimer = setTimeout(() => { ignoreClick = false; }, 0);
+    }
   };
   el.map.addEventListener("pointerup", endPress);
   el.map.addEventListener("pointercancel", endPress);
@@ -1454,6 +1540,7 @@
     event.stopPropagation();
     selectTrackPoint(Number(circle.getAttribute("data-index")));
   });
+  el.focusVessel.addEventListener("click", focusSelectedVessel);
   el.pointPrev.addEventListener("click", () => stepTrackPoint(-1));
   el.pointNext.addEventListener("click", () => stepTrackPoint(1));
   el.pointLatest.addEventListener("click", showLatestPoint);
