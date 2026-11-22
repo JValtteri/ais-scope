@@ -70,6 +70,10 @@ type Anomaly struct {
 	// separated by a clean fix. The UI lists only the first finding per
 	// incident but still highlights every flagged point on the map.
 	IncidentID int64
+	// RelatedMMSI is set for pair events (identity conflicts, correlated
+	// jumps, suspected collisions). The lower MMSI stays in MMSI so the pair
+	// has a stable, symmetric identity.
+	RelatedMMSI int64
 }
 
 // BBox is [minLon, minLat, maxLon, maxLat].

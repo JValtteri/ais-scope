@@ -33,8 +33,10 @@ const (
 
 	approxFixOverhead     = 192
 	approxAnomalyOverhead = 256
-	recentWindow          = 3
-	loadLimit             = 1_000_000
+	// recentWindow holds enough raw fixes for the 5–10 minute detector
+	// windows (sideslip, motion, speed, and dark gap need several samples).
+	recentWindow = 32
+	loadLimit    = 1_000_000
 )
 
 // Config controls storage resolution and the RAM budget. Zero values use the
@@ -78,6 +80,12 @@ type Detector interface {
 	Evaluate([]core.Fix) []core.Anomaly
 }
 
+// BatchDetector covers findings that need a fleet-wide window, such as
+// correlated jumps, identity conflicts, and suspected collisions.
+type BatchDetector interface {
+	Evaluate(map[int64][]core.Fix, map[int64]core.Vessel) []core.Anomaly
+}
+
 // Result reports what one ingest batch did. Only the counters the API and logs
 // need are exported; the details stay in the store and the buffer.
 type Result struct {
@@ -104,17 +112,29 @@ type Stats struct {
 
 type Option func(*Buffer)
 
-func WithDetector(d Detector) Option       { return func(b *Buffer) { b.detector = d } }
+// WithDetector replaces the per-vessel detector. A custom detector implies
+// full control, so the default cross-vessel batch is disabled as well.
+func WithDetector(d Detector) Option {
+	return func(b *Buffer) { b.detector = d; b.batchDetector = nil }
+}
+
+// WithBatchDetector installs a cross-vessel stage in addition to the
+// per-vessel detector.
+func WithBatchDetector(d BatchDetector) Option {
+	return func(b *Buffer) { b.batchDetector = d }
+}
+
 func WithClock(fn func() time.Time) Option { return func(b *Buffer) { b.now = fn } }
 func WithLogger(l *log.Logger) Option      { return func(b *Buffer) { b.log = l } }
 
 // Buffer is safe for concurrent use: the ingestor writes while the API reads.
 type Buffer struct {
-	store    *store.Store
-	cfg      Config
-	detector Detector
-	log      *log.Logger
-	now      func() time.Time
+	store         *store.Store
+	cfg           Config
+	detector      Detector
+	batchDetector BatchDetector
+	log           *log.Logger
+	now           func() time.Time
 
 	mu sync.RWMutex
 
@@ -148,7 +168,8 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 	b := &Buffer{
 		store:           st,
 		cfg:             cfg.withDefaults(),
-		detector:        detector.NewTeleport(detector.DefaultTeleportConfig()),
+		detector:        detector.NewDefaultSet(),
+		batchDetector:   detector.NewDefaultBatch(),
 		log:             log.Default(),
 		now:             time.Now,
 		latest:          map[int64]core.Fix{},
@@ -278,10 +299,16 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		}
 		result.Vessels = n
 	}
+	batchFindings := b.runBatch(fixes, vessels)
+	byMMSI := map[int64][]core.Anomaly{}
+	for _, a := range batchFindings {
+		byMMSI[a.MMSI] = append(byMMSI[a.MMSI], a)
+	}
+
 	affected := map[int64]bool{}
 	for _, f := range fixes {
 		affected[f.MMSI] = true
-		one, err := b.applyFix(ctx, f)
+		one, err := b.applyFix(ctx, f, byMMSI[f.MMSI])
 		if err != nil {
 			return result, err
 		}
@@ -314,7 +341,42 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	return result, nil
 }
 
-func (b *Buffer) applyFix(ctx context.Context, f core.Fix) (Result, error) {
+// runBatch evaluates cross-vessel detectors over the snapshot plus the raw
+// per-vessel windows already in RAM. Findings are aligned with the newest fix
+// for each MMSI so the normal incident and sampling rules still apply.
+func (b *Buffer) runBatch(fixes []core.Fix, vessels []core.Vessel) []core.Anomaly {
+	if b.batchDetector == nil || len(fixes) == 0 {
+		return nil
+	}
+	tracks := map[int64][]core.Fix{}
+	b.mu.RLock()
+	for mmsi, recent := range b.recent {
+		tracks[mmsi] = append(tracks[mmsi], recent...)
+	}
+	b.mu.RUnlock()
+	for _, f := range fixes {
+		tracks[f.MMSI] = append(tracks[f.MMSI], f)
+	}
+	metadata := map[int64]core.Vessel{}
+	for _, v := range vessels {
+		metadata[v.MMSI] = v
+	}
+	latest := map[int64]time.Time{}
+	for _, f := range fixes {
+		if f.EventTS.After(latest[f.MMSI]) {
+			latest[f.MMSI] = f.EventTS
+		}
+	}
+	out := []core.Anomaly{}
+	for _, a := range b.batchDetector.Evaluate(tracks, metadata) {
+		if at, ok := latest[a.MMSI]; ok {
+			out = append(out, detector.NormaliseForFix(a, at))
+		}
+	}
+	return out
+}
+
+func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.Anomaly) (Result, error) {
 	var result Result
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -333,7 +395,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix) (Result, error) {
 		window = window[len(window)-recentWindow:]
 	}
 	found := []core.Anomaly{}
-	for _, a := range b.detector.Evaluate(window) {
+	for _, a := range append(b.detector.Evaluate(window), batchFindings...) {
 		if a.EndedAt.Equal(f.EventTS) {
 			found = append(found, a)
 		}

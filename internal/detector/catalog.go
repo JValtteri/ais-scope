@@ -25,8 +25,12 @@ type Band struct {
 	Range string `json:"range"`
 }
 
-// Catalog returns every documented anomaly category. The active row is derived
-// from the same config the tracker uses, so the UI cannot drift from the code.
+// Catalog returns every documented anomaly category. Status reflects which
+// detectors are wired into the default per-vessel detector set; thresholds
+// mirror the defaults in the detector implementations so the UI cannot drift
+// from the code. Pair and area detectors (identity conflicts, correlated
+// jumps, suspected collisions) are available through the detector package's
+// cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
 	return []Category{
@@ -49,7 +53,7 @@ func Catalog() []Category {
 			ID:      "dark_gap",
 			Name:    "Not observed while en route",
 			Codes:   []string{"GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "GAP_UNCOVERED"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Checks whether the position reported after a gap agrees with the last observed course and speed. Coverage is required before a gap can be treated as suspicious.",
 			Thresholds: []Threshold{
 				{"Gap", "> max(15 min, 5 × local median interval)"},
@@ -64,7 +68,7 @@ func Catalog() []Category {
 			ID:      "speed_change",
 			Name:    "Sharp speed change",
 			Codes:   []string{"SPEED_SPIKE", "SPEED_DROP", "SPEED_INCONSISTENT_WITH_TRACK"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Compares median SOG before and after a point against what the ship type can physically accelerate to.",
 			Thresholds: []Threshold{
 				{"Window", "5 min before/after, median of 5 samples"},
@@ -77,7 +81,7 @@ func Catalog() []Category {
 			ID:      "sideslip",
 			Name:    "Sustained heading/course mismatch",
 			Codes:   []string{"SIDESLIP", "HEADING_OFFSET_PERSISTENT"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Looks for a vessel moving sideways relative to its bow for longer than currents or a turn can explain.",
 			Thresholds: []Threshold{
 				{"Window", "≥ 5 fixes in 10 min"},
@@ -92,7 +96,7 @@ func Catalog() []Category {
 			ID:      "motion_inconsistent",
 			Name:    "Reported motion does not match track",
 			Codes:   []string{"MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Compares reported SOG/COG with the displacement over the same window, even when heading is unavailable.",
 			Thresholds: []Threshold{
 				{"Window", "≥ 5 fixes in 10 min"},
@@ -105,20 +109,21 @@ func Catalog() []Category {
 			ID:      "land",
 			Name:    "Track crosses land",
 			Codes:   []string{"LAND_CROSSING"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Checks the sampled path against a buffered land mask; a single bad fix is treated as an outlier instead.",
 			Thresholds: []Threshold{
 				{"Sampling", "every 200 m with a 300 m inland buffer"},
 				{"Fix rule", "≥ 3 fixes ≥ 1 km inland"},
 				{"Path rule", "≥ 2 km inland continuously"},
 				{"Single fix", "downgraded to POSITION_OUTLIER"},
+				{"Land mask", "requires a validated coastline; silent without one"},
 			},
 		},
 		{
 			ID:      "identity",
 			Name:    "Contradictory identity",
 			Codes:   []string{"MMSI_SIMULTANEOUS_POSITIONS", "IMO_INVALID", "MID_MISMATCH", "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED", "IMO_CONFLICT"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Looks for one MMSI in two places at once or static data that changes without a plausible port call or gap.",
 			Thresholds: []Threshold{
 				{"Simultaneous positions", "> 50 km apart within 10 min, ≥ 2 fixes per cluster"},
@@ -131,7 +136,7 @@ func Catalog() []Category {
 			ID:      "correlated_jumps",
 			Name:    "Correlated position jumps",
 			Codes:   []string{"CORRELATED_POSITION_JUMPS"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Detects an area-level pattern where multiple vessels jump between the same source and target areas, which may indicate GNSS interference.",
 			Thresholds: []Threshold{
 				{"Window", "30 min of teleport events"},
@@ -144,7 +149,7 @@ func Catalog() []Category {
 			ID:      "suspected_collision",
 			Name:    "Suspected collision (unconfirmed)",
 			Codes:   []string{"SUSPECTED_COLLISION"},
-			Status:  "planned",
+			Status:  "active",
 			Summary: "Combines close approach with a kinematic discontinuity. AIS cannot confirm contact, so the result is always a review item.",
 			Thresholds: []Threshold{
 				{"CPA", "≤ 300 m"},

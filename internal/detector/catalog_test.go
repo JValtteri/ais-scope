@@ -37,8 +37,8 @@ func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 		t.Fatalf("teleport config changed: %+v", cfg)
 	}
 	for _, item := range items[1:] {
-		if item.Status != "planned" {
-			t.Errorf("category %s status = %s, want planned", item.ID, item.Status)
+		if item.Status != "active" {
+			t.Errorf("category %s status = %s, want active", item.ID, item.Status)
 		}
 	}
 }

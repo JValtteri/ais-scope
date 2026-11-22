@@ -130,7 +130,7 @@ func (s *Server) detectors(w http.ResponseWriter, r *http.Request) {
 		"items":          items,
 		"active":         active,
 		"severity_bands": detector.SeverityBands(),
-		"note":           "The POC runs only the active detector. Other thresholds are from the design catalog and are not yet evaluated.",
+		"note":           "Per-vessel detectors run on live tracks; cross-vessel detectors require a fleet window and are available through the detector API.",
 	})
 }
 

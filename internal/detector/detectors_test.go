@@ -1,0 +1,394 @@
+package detector
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"ais-scope/internal/core"
+)
+
+func withMMSI(mmsi int64) func(*core.Fix) {
+	return func(f *core.Fix) { f.MMSI = mmsi }
+}
+
+func withCOG(v float64) func(*core.Fix) {
+	return func(f *core.Fix) { f.COG = core.Ptr(v) }
+}
+
+func withHDG(v float64) func(*core.Fix) {
+	return func(f *core.Fix) { f.Heading = core.Ptr(v) }
+}
+
+func withROT(v float64) func(*core.Fix) {
+	return func(f *core.Fix) { f.ROT = core.Ptr(v) }
+}
+
+func codes(found []core.Anomaly) []string {
+	out := []string{}
+	for _, a := range found {
+		out = append(out, a.Code)
+	}
+	return out
+}
+
+func wantCode(t *testing.T, found []core.Anomaly, code string) core.Anomaly {
+	t.Helper()
+	for _, a := range found {
+		if a.Code == code {
+			return a
+		}
+	}
+	t.Fatalf("got %v, want %s", codes(found), code)
+	return core.Anomaly{}
+}
+
+func trackMovingEast(count int, stepS float64, startS float64, lat, lon, sog, cog float64, opts ...func(*core.Fix)) []core.Fix {
+	out := []core.Fix{}
+	stepLon := sog * 0.514444 * stepS / 111320 / math.Cos(lat*math.Pi/180)
+	for i := 0; i < count; i++ {
+		seconds := startS + float64(i)*stepS
+		longitude := lon + float64(i)*stepLon
+		out = append(out, fix(seconds, lat, longitude, append([]func(*core.Fix){withSOG(sog), withCOG(cog), withHDG(cog)}, opts...)...))
+	}
+	return out
+}
+
+func TestDarkGapProjectionDeviationIsFlagged(t *testing.T) {
+	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
+	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59.5, 20.2, 10, 0)...)
+	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
+	a := wantCode(t, dets, "GAP_PROJECTION_DEVIATION")
+	ev := evidence(t, a)
+	if ev["projection_error_km"].(float64) < 20 {
+		t.Fatalf("projection error too small: %v", ev)
+	}
+	if ev["coverage_ok"] != true || a.Confidence < 0.5 {
+		t.Fatalf("covered gap should keep confidence: %+v / %v", a, ev)
+	}
+	if a.Summary == "" {
+		t.Fatal("summary must be human readable")
+	}
+}
+
+func TestDarkGapInUncoveredAreaIsDowngraded(t *testing.T) {
+	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
+	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59.5, 20.2, 10, 0)...)
+	dets := NewDarkGap(DefaultDarkGapConfig()).EvaluateWith(tr, Uncovered, NoPort)
+	a := wantCode(t, dets, "GAP_UNCOVERED")
+	if a.Severity > 0.3 {
+		t.Fatalf("uncovered gap severity = %.2f, want <= 0.3", a.Severity)
+	}
+}
+
+func TestDarkGapAtBerthIsSuppressed(t *testing.T) {
+	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
+	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59, 20.2, 1, 90)...)
+	port := func(lat, lon float64, at time.Time) bool { return at.After(t0.Add(time.Hour)) }
+	dets := NewDarkGap(DefaultDarkGapConfig()).EvaluateWith(tr, Covered, port)
+	a := wantCode(t, dets, "GAP_AT_BERTH")
+	if a.Severity > 0.3 {
+		t.Fatalf("berth gap severity = %.2f, want low", a.Severity)
+	}
+}
+
+func TestDarkGapWithNormalIntervalIsNotFlagged(t *testing.T) {
+	tr := trackMovingEast(10, 30, 0, 59, 20, 12, 90)
+	if dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("ordinary reporting produced %v", codes(dets))
+	}
+}
+
+func TestSpeedDropIsFlagged(t *testing.T) {
+	tr := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
+		trackMovingEast(5, 30, 150, 59, 20.022, 2, 90)...)
+	dets := NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(tr)
+	a := wantCode(t, dets, "SPEED_DROP")
+	if a.Severity < 0.3 || a.Confidence < 0.6 {
+		t.Fatalf("speed drop = %+v", a)
+	}
+	if evidence(t, a)["corroborated"] != true {
+		t.Fatalf("track should corroborate the drop: %v", evidence(t, a))
+	}
+}
+
+func TestSpeedSpikeIsFlagged(t *testing.T) {
+	tr := append(trackMovingEast(5, 30, 0, 59, 20, 3, 90),
+		trackMovingEast(5, 30, 150, 59, 20.001, 16, 90)...)
+	wantCode(t, NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(tr), "SPEED_SPIKE")
+}
+
+func TestUncorroboratedSpeedChangeIsDowngraded(t *testing.T) {
+	tr := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
+		trackMovingEast(5, 30, 150, 59, 20.045, 16, 90, withSOG(2))...)
+	a := wantCode(t, NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(tr), "SPEED_INCONSISTENT_WITH_TRACK")
+	if a.Severity > 0.35 {
+		t.Fatalf("uncorroborated severity = %.2f, want <= 0.35", a.Severity)
+	}
+}
+
+func TestSpeedChangeDuringTurnIsNotFlagged(t *testing.T) {
+	tr := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
+		trackMovingEast(5, 30, 150, 59, 20.022, 2, 90, withROT(25))...)
+	if dets := NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("turn produced %v", codes(dets))
+	}
+}
+
+func TestSteadySpeedIsNotFlagged(t *testing.T) {
+	tr := trackMovingEast(12, 30, 0, 59, 20, 12, 90)
+	if dets := NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("steady speed produced %v", codes(dets))
+	}
+}
+
+func TestSustainedSideslipIsFlagged(t *testing.T) {
+	tr := trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))
+	dets := NewSideslip(DefaultSideslipConfig()).Evaluate(tr)
+	a := wantCode(t, dets, "SIDESLIP")
+	ev := evidence(t, a)
+	if math.Abs(ev["median_crab_deg"].(float64)-38) > 1 {
+		t.Fatalf("crab = %v, want ~38", ev["median_crab_deg"])
+	}
+}
+
+func TestConstantHeadingBiasIsSensorNotice(t *testing.T) {
+	tr := trackMovingEast(480, 60, 0, 59, 20, 10, 122, withHDG(90))
+	dets := NewSideslip(DefaultSideslipConfig()).Evaluate(tr)
+	a := wantCode(t, dets, "HEADING_OFFSET_PERSISTENT")
+	if a.Severity >= 0.5 {
+		t.Fatalf("persistent bias severity = %.2f, want low", a.Severity)
+	}
+}
+
+func TestTurnIsNotSideslip(t *testing.T) {
+	tr := []core.Fix{}
+	for i := 0; i < 20; i++ {
+		cog := 90 + float64(i)
+		tr = append(tr, fix(float64(i)*30, 59, 20+float64(i)*0.002,
+			withSOG(10), withCOG(cog), withHDG(90), withROT(2)))
+	}
+	if dets := NewSideslip(DefaultSideslipConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("turn produced %v", codes(dets))
+	}
+}
+
+func TestMotionSpeedMismatchIsFlagged(t *testing.T) {
+	tr := trackMovingEast(10, 30, 0, 59, 20, 10, 90, withSOG(2))
+	a := wantCode(t, NewMotionInconsistent(DefaultMotionConfig()).Evaluate(tr), "MOTION_SPEED_MISMATCH")
+	if evidence(t, a)["speed_error_kn"].(float64) < 3 {
+		t.Fatalf("speed error too small: %v", evidence(t, a))
+	}
+}
+
+func TestMotionDirectionMismatchIsFlagged(t *testing.T) {
+	tr := []core.Fix{}
+	for i := 0; i < 10; i++ {
+		tr = append(tr, fix(float64(i)*30, 59+float64(i)*0.001, 20,
+			withSOG(8), withCOG(90)))
+	}
+	wantCode(t, NewMotionInconsistent(DefaultMotionConfig()).Evaluate(tr), "MOTION_DIRECTION_MISMATCH")
+}
+
+func TestMotionOnNormalTrackIsNotFlagged(t *testing.T) {
+	tr := trackMovingEast(10, 30, 0, 59, 20, 10, 90)
+	if dets := NewMotionInconsistent(DefaultMotionConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("normal track produced %v", codes(dets))
+	}
+}
+
+func TestMotionAcrossGapIsNotFlagged(t *testing.T) {
+	tr := trackMovingEast(5, 30, 0, 59, 20, 10, 90)
+	tr = append(tr, trackMovingEast(5, 30, 600, 59, 20.1, 10, 90)...)
+	if dets := NewMotionInconsistent(DefaultMotionConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("gapped track produced %v", codes(dets))
+	}
+}
+
+func squareIsland() Polygon {
+	return Polygon{{20, 59}, {21, 59}, {21, 60}, {20, 60}}
+}
+
+func TestLandCrossingIsFlagged(t *testing.T) {
+	tr := []core.Fix{
+		fix(0, 59.5, 20.5),
+		fix(30, 59.5002, 20.5),
+		fix(60, 59.5004, 20.5),
+	}
+	dets := NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(tr)
+	a := wantCode(t, dets, "LAND_CROSSING")
+	if a.Severity < 0.5 {
+		t.Fatalf("land severity = %.2f", a.Severity)
+	}
+}
+
+func TestSingleLandFixIsDowngraded(t *testing.T) {
+	tr := []core.Fix{fix(0, 59.5, 20.5)}
+	a := wantCode(t, NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(tr), "POSITION_OUTLIER")
+	if a.Severity > 0.3 {
+		t.Fatalf("single fix severity = %.2f, want low", a.Severity)
+	}
+}
+
+func TestLandWithoutMaskIsQuiet(t *testing.T) {
+	tr := []core.Fix{fix(0, 59.5, 20.5), fix(30, 59.5, 20.5)}
+	if dets := NewLand(DefaultLandConfig()).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("maskless detector produced %v", codes(dets))
+	}
+}
+
+func TestSimultaneousPositionsAreFlagged(t *testing.T) {
+	tr := []core.Fix{
+		fix(0, 59, 24), fix(30, 59.001, 24.001),
+		fix(60, 40, -3), fix(90, 40.001, -3.001),
+	}
+	a := wantCode(t, NewIdentity(DefaultIdentityConfig()).Evaluate(tr), "MMSI_SIMULTANEOUS_POSITIONS")
+	if a.Severity < 0.8 || len(evidence(t, a)["alternating_times"].([]any)) != 4 {
+		t.Fatalf("simultaneous finding = %+v", a)
+	}
+}
+
+func TestStaticIdentityChecks(t *testing.T) {
+	previous := core.Vessel{MMSI: 230000001, IMO: core.Ptr(int64(9074729)), Flag: "FI",
+		ShipType: core.Ptr(70), LengthM: core.Ptr(100.0), BeamM: core.Ptr(20.0),
+		Name: "ONE", CallSign: "ABC", UpdatedAt: t0}
+	current := previous
+	current.IMO = core.Ptr(int64(9074720))
+	current.Flag = "SE"
+	current.LengthM = core.Ptr(150.0)
+	current.ShipType = core.Ptr(80)
+	current.Name = "TWO"
+	current.UpdatedAt = t0.Add(30 * time.Minute)
+	dets := NewIdentity(DefaultIdentityConfig()).EvaluateVessel(previous, current)
+	want := []string{"IMO_INVALID", "MID_MISMATCH", "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED"}
+	got := codes(dets)
+	if len(got) != len(want) {
+		t.Fatalf("static checks = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("static checks = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestIMOConflictAcrossVessels(t *testing.T) {
+	vessels := map[int64]core.Vessel{
+		230000001: {MMSI: 230000001, IMO: core.Ptr(int64(9074729)), UpdatedAt: t0},
+		230000002: {MMSI: 230000002, IMO: core.Ptr(int64(9074729)), UpdatedAt: t0},
+	}
+	tracks := map[int64][]core.Fix{
+		230000001: {fix(0, 59, 24, withMMSI(230000001))},
+		230000002: {fix(30, 40, -3, withMMSI(230000002))},
+	}
+	dets := NewIdentity(DefaultIdentityConfig()).EvaluateFleet(tracks, vessels)
+	a := wantCode(t, dets, "IMO_CONFLICT")
+	if a.RelatedMMSI != 230000002 || a.MMSI != 230000001 {
+		t.Fatalf("pair ordering = %d/%d", a.MMSI, a.RelatedMMSI)
+	}
+}
+
+func teleportEvent(mmsi int64, offsetS float64, fromLat, fromLon, toLat, toLon float64) TeleportEvent {
+	return TeleportEvent{
+		MMSI: mmsi, StartedAt: t0.Add(time.Duration(offsetS) * time.Second),
+		EndedAt: t0.Add(time.Duration(offsetS+10) * time.Second),
+		FromLat: fromLat, FromLon: fromLon, ToLat: toLat, ToLon: toLon, Severity: 0.8,
+	}
+}
+
+func TestCorrelatedJumpsNeedThreeVessels(t *testing.T) {
+	d := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig())
+	events := []TeleportEvent{
+		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
+		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
+		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
+	}
+	dets := d.Evaluate(events)
+	a := wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
+	if a.Severity < 0.85 || evidence(t, a)["vessel_count"] != float64(3) {
+		t.Fatalf("cluster finding = %+v", a)
+	}
+	if len(d.Evaluate(events[:2])) != 0 {
+		t.Fatal("two vessels must not form a cluster")
+	}
+}
+
+func TestCorrelatedJumpsFromTeleportAnomalies(t *testing.T) {
+	anomalies := []core.Anomaly{}
+	for i, mmsi := range []int64{1, 2, 3} {
+		tr := []core.Fix{
+			fix(0, 59, 24, withMMSI(mmsi)),
+			fix(10, 59.1, 24.001, withMMSI(mmsi)),
+		}
+		tr[0].EventTS = t0.Add(time.Duration(i) * time.Second)
+		tr[1].EventTS = t0.Add(time.Duration(i+10) * time.Second)
+		anomalies = append(anomalies, NewTeleport(DefaultTeleportConfig()).Evaluate(tr)...)
+	}
+	dets := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).EvaluateAnomalies(anomalies)
+	wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
+}
+
+func closePair() ([]core.Fix, []core.Fix) {
+	a := []core.Fix{
+		fix(0, 59.0000, 20.0000, withMMSI(230000001), withSOG(12), withCOG(90), withHDG(90)),
+		fix(60, 59.0000, 20.0065, withMMSI(230000001), withSOG(12), withCOG(90), withHDG(90)),
+		fix(120, 59.0000, 20.0066, withMMSI(230000001), withSOG(1), withCOG(90), withHDG(90)),
+	}
+	b := []core.Fix{
+		fix(0, 59.0008, 20.0128, withMMSI(230000002), withSOG(11), withCOG(250), withHDG(250)),
+		fix(60, 59.0008, 20.0068, withMMSI(230000002), withSOG(9), withCOG(250), withHDG(250)),
+		fix(120, 59.0008, 20.0025, withMMSI(230000002), withSOG(8), withCOG(300), withHDG(300)),
+	}
+	return a, b
+}
+
+func TestSuspectedCollisionPairIsSymmetric(t *testing.T) {
+	a, b := closePair()
+	d := NewSuspectedCollision(DefaultCollisionConfig())
+	for _, pair := range [][2][]core.Fix{{a, b}, {b, a}} {
+		dets := d.EvaluatePair(pair[0], pair[1], Covered, NoPort)
+		x := wantCode(t, dets, "SUSPECTED_COLLISION")
+		if x.MMSI != 230000001 || x.RelatedMMSI != 230000002 {
+			t.Fatalf("pair ordering = %d/%d", x.MMSI, x.RelatedMMSI)
+		}
+		if x.Severity < 0.6 || x.Confidence > 0.9 {
+			t.Fatalf("collision finding = %+v", x)
+		}
+		ev := evidence(t, x)
+		if ev["cpa_m"] == nil || ev["both_tracks"] == nil {
+			t.Fatalf("collision evidence = %v", ev)
+		}
+	}
+}
+
+func TestClosePassWithoutKinematicsIsNotFlagged(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].SOG = core.Ptr(10.0)
+	}
+	for i := range b {
+		b[i].SOG = core.Ptr(10.0)
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("benign pass produced %v", codes(dets))
+	}
+}
+
+func TestCollisionAtBerthIsSuppressed(t *testing.T) {
+	a, b := closePair()
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, InPort); len(dets) != 0 {
+		t.Fatalf("berth produced %v", codes(dets))
+	}
+}
+
+func TestDefaultSetAggregatesDetectors(t *testing.T) {
+	tr := trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))
+	dets := NewDefaultSet().Evaluate(tr)
+	wantCode(t, dets, "SIDESLIP")
+	if len(dets) == 0 {
+		t.Fatal("set produced no findings")
+	}
+	if dets := NewDefaultSet().Evaluate(nil); len(dets) != 0 {
+		t.Fatalf("empty track produced %v", codes(dets))
+	}
+}

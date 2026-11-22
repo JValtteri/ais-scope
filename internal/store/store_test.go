@@ -98,7 +98,8 @@ func TestAnomaliesUpsertIsIdempotent(t *testing.T) {
 		StartedAt: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC),
 		EndedAt:   time.Date(2026, 3, 1, 12, 0, 10, 0, time.UTC),
 		Severity:  0.9, Confidence: 0.8, Summary: "test",
-		Evidence: json.RawMessage(`{"distance_m":1000}`),
+		RelatedMMSI: 230000002,
+		Evidence:    json.RawMessage(`{"distance_m":1000}`),
 	}
 	for i := 0; i < 2; i++ {
 		if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{a}); err != nil {
@@ -112,6 +113,9 @@ func TestAnomaliesUpsertIsIdempotent(t *testing.T) {
 	var evidence map[string]any
 	if err := json.Unmarshal(rows[0].Evidence, &evidence); err != nil || evidence["distance_m"] != float64(1000) {
 		t.Fatalf("evidence = %s, err = %v", rows[0].Evidence, err)
+	}
+	if rows[0].RelatedMMSI != 230000002 {
+		t.Fatalf("related_mmsi = %d, want 230000002", rows[0].RelatedMMSI)
 	}
 }
 

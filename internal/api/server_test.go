@@ -93,7 +93,7 @@ func TestDetectorCatalog(t *testing.T) {
 		t.Fatalf("category count = %v", body["count"])
 	}
 	active, ok := body["active"].([]any)
-	if !ok || len(active) != 1 || active[0] != detector.TeleportDetector {
+	if !ok || len(active) != 9 || active[0] != detector.TeleportDetector {
 		t.Fatalf("active detectors = %v", body["active"])
 	}
 	items, ok := body["items"].([]any)

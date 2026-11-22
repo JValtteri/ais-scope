@@ -75,6 +75,16 @@ stored ends the incident, so a brief clean gap does not split a jamming event
 into several incidents. The map draws every saved anomalous position, while the
 review list under vessel details shows only the first flag of each incident.
 
+All detector families in the catalog are implemented. Per-vessel detectors
+(teleport, dark gap, speed change, sideslip, motion mismatch, identity, and
+land) run on each incoming fix; cross-vessel detectors (fleet identity
+conflicts, correlated jumps, and suspected collisions) run on a fleet-wide
+window during ingest. The land detector needs a validated coastline mask and
+stays silent until one is supplied, because the bundled shoreline is only a
+rendering layer. Every finding carries a detector version, a human-readable
+summary, and the numbers used to reach it; suspected collisions are always
+labelled unconfirmed.
+
 The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
 for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
 their history for one year. These limits are set with CLI flags only; there is

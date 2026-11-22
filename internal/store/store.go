@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS anomaly (
     summary          TEXT NOT NULL,
     evidence         TEXT NOT NULL,
     incident_id      INTEGER NOT NULL DEFAULT 0,
+    related_mmsi     INTEGER NOT NULL DEFAULT 0,
     UNIQUE (mmsi, code, detector_version, started_at, ended_at)
 );
 CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
@@ -161,7 +162,7 @@ func journalLimit(maxBytes int64) int64 {
 func (s *Store) migrate() error {
 	for table, columns := range map[string][]string{
 		"position": {"flag_code"},
-		"anomaly":  {"incident_id"},
+		"anomaly":  {"incident_id", "related_mmsi"},
 	} {
 		names, err := s.tableColumns(table)
 		if err != nil {
@@ -174,7 +175,7 @@ func (s *Store) migrate() error {
 			def := "INTEGER"
 			if column == "flag_code" {
 				def = "TEXT NOT NULL DEFAULT ''"
-			} else if column == "incident_id" {
+			} else if column == "incident_id" || column == "related_mmsi" {
 				def = "INTEGER NOT NULL DEFAULT 0"
 			}
 			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, def)); err != nil {
@@ -334,8 +335,8 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO anomaly
- (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id, related_mmsi)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
  severity=excluded.severity, confidence=excluded.confidence,
  summary=excluded.summary, evidence=excluded.evidence`)
@@ -350,7 +351,7 @@ ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
 		}
 		_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
 			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
-			a.Confidence, a.Summary, string(evidence), a.IncidentID)
+			a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI)
 		if err != nil {
 			return 0, fmt.Errorf("upsert anomaly %d: %w", a.MMSI, err)
 		}
@@ -503,7 +504,7 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		limit = 500
 	}
 	query := `SELECT id, mmsi, code, detector_version, started_at, ended_at,
-	                 severity, confidence, summary, evidence, incident_id
+	                 severity, confidence, summary, evidence, incident_id, related_mmsi
 	          FROM anomaly WHERE 1 = 1`
 	args := []any{}
 	if !from.IsZero() {
@@ -527,7 +528,8 @@ func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([
 		var started, ended int64
 		var evidence string
 		if err := rows.Scan(&a.ID, &a.MMSI, &a.Code, &a.DetectorVersion, &started,
-			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &a.IncidentID); err != nil {
+			&ended, &a.Severity, &a.Confidence, &a.Summary, &evidence, &a.IncidentID,
+			&a.RelatedMMSI); err != nil {
 			return nil, err
 		}
 		a.StartedAt = time.UnixMilli(started).UTC()

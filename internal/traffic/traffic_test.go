@@ -227,6 +227,42 @@ func TestShortCleanGapStaysInOneIncident(t *testing.T) {
 	}
 }
 
+func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "traffic.db"), 100<<20, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	b := New(st, DefaultConfig())
+
+	fixes := []core.Fix{}
+	for i, mmsi := range []int64{230000001, 230000002, 230000003} {
+		base := testStart.Add(time.Duration(i) * time.Second)
+		from := testFix(60, base)
+		from.MMSI = mmsi
+		from.SOG = core.Ptr(12.0)
+		to := testFix(60.1, base.Add(10*time.Second))
+		to.MMSI = mmsi
+		to.SOG = core.Ptr(12.0)
+		fixes = append(fixes, from, to)
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := map[string]bool{}
+	for _, a := range anomalies {
+		codes[a.Code] = true
+	}
+	if !codes["TELEPORT"] || !codes["CORRELATED_POSITION_JUMPS"] {
+		t.Fatalf("detector codes = %v, want teleport and correlated jumps", codes)
+	}
+}
+
 func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	ctx := context.Background()
 	// Room for roughly three fixes in history.
