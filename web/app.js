@@ -49,6 +49,7 @@
   const el = {
     health: document.getElementById("health"),
     map: document.getElementById("map"),
+    mapStatus: document.getElementById("map-status"),
     land: document.getElementById("land"),
     cities: document.getElementById("cities"),
     grid: document.getElementById("grid"),
@@ -195,7 +196,7 @@
   // wide container; compensate for that base scale so markers keep their
   // original on-screen size instead of shrinking with the fitted map.
   function markerScale() {
-    const rect = el.map.getBoundingClientRect();
+    const rect = mapGeometry();
     const zoomInverse = state.view.w / W;
     if (!rect.width || !rect.height) return zoomInverse;
     const fitScale = Math.min(rect.width / W, rect.height / H);
@@ -211,12 +212,21 @@
     v.y = Math.max(-40, Math.min(H - v.h + 40, v.y));
   }
 
+  // Gesture handlers can update the view many times per frame. Coalesce the
+  // viewBox writes into one animation frame so the browser lays out the SVG
+  // scene once instead of once per pointermove.
+  let viewFrame = 0;
   function applyView() {
     clampView();
-    const v = state.view;
-    el.map.setAttribute("viewBox", `${v.x.toFixed(COORD_DIGITS)} ${v.y.toFixed(COORD_DIGITS)} ${v.w.toFixed(COORD_DIGITS)} ${v.h.toFixed(COORD_DIGITS)}`);
     clearTimeout(state.viewDebounce);
     state.viewDebounce = setTimeout(saveState, 200);
+    if (viewFrame) return;
+    viewFrame = requestAnimationFrame(() => {
+      viewFrame = 0;
+      const v = state.view;
+      el.map.setAttribute("viewBox", `${v.x.toFixed(COORD_DIGITS)} ${v.y.toFixed(COORD_DIGITS)} ${v.w.toFixed(COORD_DIGITS)} ${v.h.toFixed(COORD_DIGITS)}`);
+      cullOverlays();
+    });
   }
 
   // Screen-space sizes must keep their full precision at the deepest zoom,
@@ -250,16 +260,109 @@
       const s = markerScale();
       applyMarkerScale(s);
       drawGrid(s);
+      cullOverlays();
     }, 40);
   }
 
-  // Convert a screen point into viewBox coordinates. getScreenCTM accounts for
-  // preserveAspectRatio letterboxing, which a plain bounding-box ratio does not.
+  // A small hint for work that can stall a phone. Showing it before a long
+  // synchronous render lets the browser paint the badge first.
+  function showMapStatus(text) {
+    if (!el.mapStatus) return;
+    el.mapStatus.textContent = text;
+    el.mapStatus.hidden = false;
+  }
+  function hideMapStatus() {
+    if (!el.mapStatus) return;
+    el.mapStatus.hidden = true;
+  }
+  function afterPaint() {
+    return new Promise((resolve) => {
+      // A background tab never fires rAF; fall back to a timer so loads still
+      // complete instead of waiting for a paint that will not happen.
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      requestAnimationFrame(() => requestAnimationFrame(finish));
+      setTimeout(finish, 100);
+    });
+  }
+  // Let the badge paint before the synchronous SVG work starts; otherwise the
+  // browser cannot show it until the main thread is free again.
+  async function withMapStatus(text, work) {
+    showMapStatus(text);
+    await afterPaint();
+    try {
+      return work();
+    } finally {
+      // Hide only after the new scene has been painted, so the badge never
+      // disappears while the map is still rebuilding.
+      await afterPaint();
+      hideMapStatus();
+    }
+  }
+
+  // Projected bounding box of a set of track points or already-projected
+  // points, stored on overlay groups so a zoom can hide offscreen detail
+  // without touching each of the thousands of anomaly nodes inside them.
+  function overlayBBox(points) {
+    if (!points || !points.length) return "";
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const point of points) {
+      const p = Array.isArray(point) ? project(Number(point[0]), Number(point[1])) : point;
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (!Number.isFinite(minX)) return "";
+    return [minX, minY, maxX, maxY].map((n) => n.toFixed(COORD_DIGITS)).join(",");
+  }
+
+  function cullOverlays() {
+    const v = state.view;
+    const margin = 24 * markerScale();
+    const minX = v.x - margin, maxX = v.x + v.w + margin;
+    const minY = v.y - margin, maxY = v.y + v.h + margin;
+    for (const layer of [el.vessels, el.flagged, el.trackHits]) {
+      for (const node of layer.children) {
+        const raw = node.getAttribute("data-bbox");
+        if (!raw) continue;
+        const [x0, y0, x1, y1] = raw.split(",").map(Number);
+        const visible = x1 >= minX && x0 <= maxX && y1 >= minY && y0 <= maxY;
+        const display = visible ? "" : "none";
+        if (node.style.display !== display) node.style.display = display;
+      }
+    }
+  }
+
+  // Cache the map's screen geometry for the duration of a gesture. Calling
+  // getScreenCTM() on every pointermove forces a synchronous layout of the
+  // whole SVG scene, which is what makes pinch zoom stutter on phones.
+  let mapGeom = null;
+  function mapGeometry(refresh = false) {
+    if (refresh || !mapGeom) {
+      const r = el.map.getBoundingClientRect();
+      mapGeom = { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
+    return mapGeom;
+  }
+  function viewScale() {
+    const r = mapGeometry();
+    return Math.min(r.width / state.view.w, r.height / state.view.h) || 1;
+  }
+
+  // Convert a screen point into viewBox coordinates. This is the same mapping
+  // as getScreenCTM().inverse() for the xMidYMid meet aspect ratio, but uses
+  // the cached rectangle so no layout is forced mid-gesture.
   function clientToView(clientX, clientY) {
-    const point = el.map.createSVGPoint();
-    point.x = clientX;
-    point.y = clientY;
-    return point.matrixTransform(el.map.getScreenCTM().inverse());
+    const r = mapGeometry();
+    const scale = viewScale();
+    const offX = (r.width - state.view.w * scale) / 2;
+    const offY = (r.height - state.view.h * scale) / 2;
+    return {
+      x: state.view.x + (clientX - r.left - offX) / scale,
+      y: state.view.y + (clientY - r.top - offY) / scale,
+    };
   }
 
   function zoomAt(factor, clientX, clientY) {
@@ -689,10 +792,12 @@
   async function loadFlags() {
     const data = await apiOnce("/api/v1/map/flags?limit=100");
     state.flagged = applyReviewStateToFlags(data).items || [];
-    renderFlagged();
-    renderFlaggedList();
-    renderTimeTicks();
-    refreshFilterOptions();
+    await withMapStatus("Rendering flagged tracks…", () => {
+      renderFlagged();
+      renderFlaggedList();
+      renderTimeTicks();
+      refreshFilterOptions();
+    });
   }
 
   // --- rendering ------------------------------------------------------------
@@ -817,9 +922,12 @@
       const { x, y } = project(v.lon, v.lat);
       const stale = v.stale_s > STALE_SECONDS;
       const group = v.ship_type_group || "unknown";
+      const xy = x.toFixed(COORD_DIGITS);
+      const yy = y.toFixed(COORD_DIGITS);
       const marker = svg("g", {
+        "data-bbox": `${xy},${yy},${xy},${yy}`,
         // Ship markers are 1.5x the original size so they are easier to click.
-        style: `transform: translate(${x.toFixed(COORD_DIGITS)}px, ${y.toFixed(COORD_DIGITS)}px) rotate(${(v.cog_deg ?? 0).toFixed(0)}deg) scale(calc(var(--marker-scale) * 1.5))`,
+        style: `transform: translate(${xy}px, ${yy}px) rotate(${(v.cog_deg ?? 0).toFixed(0)}deg) scale(calc(var(--marker-scale) * 1.5))`,
         class: `vessel-marker ${group}${stale ? " stale" : ""}${v.mmsi === state.selected ? " active" : ""}`,
       });
       marker.append(svg("path", { d: "M0,-7 L4,6 L0,3 L-4,6 Z", class: "vessel-shape" }));
@@ -833,6 +941,7 @@
       el.vessels.append(marker);
     }
     renderVesselList(vessels);
+    cullOverlays();
   }
 
   // The sidebar list is separate from the marker layer so a zoom (which only
@@ -892,6 +1001,7 @@
         // more and more dashes the further the viewBox was zoomed in.
         const line = svg("polyline", {
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
+          "data-bbox": overlayBBox(item.points),
         });
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
@@ -907,7 +1017,10 @@
       for (const anomaly of item.anomalies || []) {
         const pts = anomalyPoints(anomaly);
         if (!pts) continue;
-        const group = svg("g", { class: `flag-event${anomaly.reviewed ? " reviewed" : ""}` });
+        const group = svg("g", {
+          class: `flag-event${anomaly.reviewed ? " reviewed" : ""}`,
+          "data-bbox": overlayBBox([pts.from, pts.to]),
+        });
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
         }));
@@ -1044,7 +1157,9 @@
     ]);
     if (token !== selectionToken || state.selected !== mmsi) return null;
     const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
-    renderDetail(detail.vessel, detail.fix, track, relevant);
+    await withMapStatus("Rendering track…", () => {
+      renderDetail(detail.vessel, detail.fix, track, relevant);
+    });
     return detail;
   }
 
@@ -1374,12 +1489,15 @@
     });
   }
 
-  function trackHit(points, label, onClick) {
+  function trackHit(points, label, onClick, kind = "") {
     const hitPoints = points.map((p) => {
       const q = project(Number(p[0]), Number(p[1]));
       return `${q.x.toFixed(COORD_DIGITS)},${q.y.toFixed(COORD_DIGITS)}`;
     }).join(" ");
-    const line = svg("polyline", { points: hitPoints, class: "track-hit" });
+    const line = svg("polyline", {
+      points: hitPoints, class: "track-hit", "data-bbox": overlayBBox(points),
+      "data-hit": kind,
+    });
     line.append(svg("title", {}, label));
     line.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -1391,25 +1509,38 @@
 
   // Invisible wide strokes live above the visible tracks but below vessel
   // markers. Flagged hits are added last so they win where tracks overlap.
+  // They are expensive to build (thousands of points), so keep them across
+  // track-point steps and only rebuild when the flagged set or filters change.
+  let flaggedHitKey = null;
   function renderTrackHits() {
-    el.trackHits.replaceChildren();
+    for (const node of Array.from(el.trackHits.children)) {
+      if (node.getAttribute("data-hit") === "selected") node.remove();
+    }
+    const items = filteredFlagged().filter((item) => item.points && item.points.length >= 2);
+    const key = items.map((item) => `${item.mmsi}:${item.reviewed ? 1 : 0}`).join("|");
+    if (key !== flaggedHitKey) {
+      flaggedHitKey = key;
+      el.trackHits.replaceChildren();
+      for (const item of items) {
+        el.trackHits.append(trackHit(
+          item.points,
+          `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`,
+          () => item.mmsi === state.selected && state.track.length
+            ? Promise.resolve(fitTrack())
+            : selectFlagged(item),
+          "flagged",
+        ));
+      }
+    }
     if (state.selected !== null && state.track.length > 1) {
-      el.trackHits.append(trackHit(
+      el.trackHits.prepend(trackHit(
         state.track,
         `Selected track · MMSI ${state.selected} · click to fit`,
         () => { fitTrack(); return Promise.resolve(); },
+        "selected",
       ));
     }
-    for (const item of filteredFlagged()) {
-      if (!item.points || item.points.length < 2) continue;
-      el.trackHits.append(trackHit(
-        item.points,
-        `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`,
-        () => item.mmsi === state.selected && state.track.length
-          ? Promise.resolve(fitTrack())
-          : selectFlagged(item),
-      ));
-    }
+    cullOverlays();
   }
 
   // --- interaction ----------------------------------------------------------
@@ -1435,6 +1566,7 @@
 
   el.map.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    mapGeometry(true);
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 1) {
       press = {
@@ -1469,12 +1601,10 @@
         // Fingers spreading zooms in; pinching together zooms out. Zoom about
         // the previous midpoint, then follow any movement of that midpoint.
         zoomAt(pinch.dist / next.dist, pinch.x, pinch.y);
-        const ctm = el.map.getScreenCTM();
-        if (ctm && ctm.a !== 0 && ctm.d !== 0) {
-          state.view.x -= (next.x - pinch.x) / ctm.a;
-          state.view.y -= (next.y - pinch.y) / ctm.d;
-          applyView();
-        }
+        const scale = viewScale();
+        state.view.x -= (next.x - pinch.x) / scale;
+        state.view.y -= (next.y - pinch.y) / scale;
+        applyView();
       }
       pinch = next;
       return;
@@ -1491,10 +1621,9 @@
       el.map.setPointerCapture(event.pointerId);
       el.map.classList.add("dragging");
     }
-    const ctm = el.map.getScreenCTM();
-    if (!ctm || ctm.a === 0 || ctm.d === 0) return;
-    state.view.x = drag.vx - (event.clientX - drag.x) / ctm.a;
-    state.view.y = drag.vy - (event.clientY - drag.y) / ctm.d;
+    const scale = viewScale();
+    state.view.x = drag.vx - (event.clientX - drag.x) / scale;
+    state.view.y = drag.vy - (event.clientY - drag.y) / scale;
     applyView();
   });
   const endPress = (event) => {
@@ -1533,6 +1662,7 @@
   el.map.addEventListener("pointercancel", endPress);
   el.map.addEventListener("wheel", (event) => {
     event.preventDefault();
+    mapGeometry(true);
     zoomAt(event.deltaY > 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
   }, { passive: false });
   // Interactive map elements stop propagation; a click that reaches here landed
@@ -1568,7 +1698,10 @@
   el.pointPrev.addEventListener("click", () => stepTrackPoint(-1));
   el.pointNext.addEventListener("click", () => stepTrackPoint(1));
   el.pointLatest.addEventListener("click", showLatestPoint);
-  window.addEventListener("resize", () => refreshOverlays());
+  window.addEventListener("resize", () => {
+    mapGeom = null;
+    refreshOverlays();
+  });
 
   const tabs = [
     [el.tabVessels, "vessels"],
@@ -1633,10 +1766,12 @@
   });
 
   // --- filters --------------------------------------------------------------
-  function applyFilters() {
+  async function applyFilters() {
     renderVessels();
-    renderFlagged();
-    renderFlaggedList();
+    await withMapStatus("Updating map…", () => {
+      renderFlagged();
+      renderFlaggedList();
+    });
   }
 
   function toggleFilterMenu(open, returnFocus = false) {

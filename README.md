@@ -127,7 +127,10 @@ The UI has no build step, CDN, or external tiles:
   reported `data_version` changes (or a review decision forces a refresh).
   Identical in-flight requests are coalesced and playback steps are throttled
   to 400 ms so a slow server is not flooded. Playback, the selected vessel, and
-  the current map view are preserved across refreshes.
+  the current map view are preserved across refreshes. Offscreen vessels,
+  flagged tracks and incidents are culled on zoom, viewBox writes are coalesced
+  into one per animation frame, and a small badge marks heavier map rebuilds so
+  slow mobile devices stay responsive and show what is happening.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale

@@ -324,6 +324,14 @@ svg#map .flagged-track { vector-effect: none; }
   stroke-width: 3px; pointer-events: none;
 }
 .city-dot { fill: #6d879b; stroke: none; }
+/* Small, non-blocking hint for work that can stall a slow mobile device. */
+.map-status {
+  position: absolute; top: .6rem; left: 50%; transform: translateX(-50%);
+  z-index: 4; padding: .35rem .7rem; border-radius: 999px;
+  background: rgba(6, 19, 27, .92); border: 1px solid var(--line);
+  color: var(--text); font-size: .78rem; pointer-events: none; white-space: nowrap;
+}
+.map-status[hidden] { display: none; }
 /* Wider invisible stroke so thin track lines are easy to click. */
 .track-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 .flag-segment { stroke: var(--warning); stroke-width: 2.6; opacity: .9; }
