@@ -65,6 +65,10 @@
   const GAP_DASH_CODES = new Set([
     "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_UNCOVERED",
   ]);
+  const DARK_GAP_CODES = new Set([
+    "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED",
+    "GAP_UNCOVERED", "GAP_AT_BERTH",
+  ]);
   // Storage and API timestamps stay UTC; displayed times are converted to the
   // browser's local zone. Today's date is redundant, and the compact playhead
   // ticks omit the zone to keep the timeline readable.
@@ -1315,18 +1319,67 @@
     return segments.filter((seg) => seg.length >= 2);
   }
 
+  // Great-circle initial bearing, matching core.BearingDeg on the API side.
+  function bearingDeg(lat1, lon1, lat2, lon2) {
+    const rad = Math.PI / 180;
+    const p1 = lat1 * rad, p2 = lat2 * rad, dLon = (lon2 - lon1) * rad;
+    const y = Math.sin(dLon) * Math.cos(p2);
+    const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dLon);
+    return ((Math.atan2(y, x) / rad) + 360) % 360;
+  }
+
+  function wrap180(deg) {
+    return ((deg + 180) % 360 + 360) % 360 - 180;
+  }
+
+  // For a dark gap, work out the course and average speed that would get the
+  // vessel from its last observed fix to its reappearance, then compare them
+  // with the pre-gap course and speed. Those deltas explain the gap's projected-
+  // position deviation. This is deliberately different from the detector's
+  // course_change_deg, which is just the observed before/after COG contrast.
+  function gapDeltas(ev) {
+    const num = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
+    const fromLat = num(ev.from_lat), fromLon = num(ev.from_lon);
+    const toLat = num(ev.to_lat), toLon = num(ev.to_lon);
+    const cog = num(ev.cog_before_deg), sog = num(ev.sog_before_kn);
+    const implied = num(ev.implied_avg_kn);
+    const course = fromLat !== null && fromLon !== null && toLat !== null &&
+      toLon !== null && cog !== null
+      ? wrap180(bearingDeg(fromLat, fromLon, toLat, toLon) - cog)
+      : null;
+    return {
+      course,
+      speed: implied !== null && sog !== null ? implied - sog : null,
+      sog, implied,
+    };
+  }
+
   // The compact metadata line under each incident card. Collision findings do
   // not carry the teleport distance/implied-speed fields, so they get their own
   // kinematics: speed at the close approach and the observed deltas.
   function incidentEvidenceLine(a) {
     const ev = a.evidence || {};
     const when = `${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)}`;
+    const signed = (v, digits) => v === null ? "—" :
+      `${v > 0 ? "+" : ""}${v.toFixed(digits)}`;
     if (a.code === "SUSPECTED_COLLISION") {
       return `${when} · CPA ${fmtNum(ev.cpa_m, 0)} m · ` +
         `SOG at event ${fmtNum(ev.pre_sog_kn, 1)} kn · ` +
         `Δspeed ${fmtNum(ev.speed_change_kn, 1)} kn · ` +
         `Δcourse ${fmtNum(ev.course_change_deg, 0)}° · ` +
         `Δslip ${fmtNum(ev.sideslip_change_deg, 0)}° · ${h(a.detector_version)}`;
+    }
+    if (DARK_GAP_CODES.has(a.code)) {
+      const d = gapDeltas(ev);
+      const gapSeconds = Number(ev.gap_s);
+      const gap = Number.isFinite(gapSeconds) ? fmtNum(gapSeconds / 60, 0) : "—";
+      if (a.code === "GAP_AT_BERTH") {
+        return `${when} · gap ${gap} min · alongside · ${h(a.detector_version)}`;
+      }
+      return `${when} · gap ${gap} min · ` +
+        `Δcourse ${signed(d.course, 0)}° · ` +
+        `Δspeed ${signed(d.speed, 1)} kn (${fmtNum(d.sog, 1)}→${fmtNum(d.implied, 1)} kn) · ` +
+        `${fmtNum(ev.projection_error_km, 1)} km off projection · ${h(a.detector_version)}`;
     }
     return `${when} · ${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
       `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}`;
