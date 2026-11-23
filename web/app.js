@@ -32,6 +32,10 @@
   // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
   const LIVE_REFRESH_MS = 5000;
+  // Only the stretches of track within an hour of an incident are drawn. Both
+  // ends of an incident get the full hour, so a long-running finding keeps its
+  // approach and aftermath on the map.
+  const INCIDENT_TRACK_WINDOW_MS = 60 * 60 * 1000;
   const SHIP_TYPES = [
     ["cargo", "Cargo"], ["tanker", "Tanker"], ["passenger", "Passenger"],
     ["fishing", "Fishing"], ["tug", "Tug"], ["military", "Military"],
@@ -428,8 +432,12 @@
         if (node.style.display !== display) node.style.display = display;
         if (visible && layer === el.flagged) {
           if (node._flagKind === "track" && node._flagPoints) {
+            // _flagPoints is one entry per time window; clip each run on its
+            // own so the gaps between incidents stay gaps.
             const d = clipTrackPoints
-              ? flagTrackPath(node._flagPoints, minX, minY, maxX, maxY)
+              ? node._flagPoints
+                .map((seg) => flagTrackPath(seg, minX, minY, maxX, maxY))
+                .filter(Boolean).join(" ")
               : node._flagFullPath;
             if (d && node.getAttribute("d") !== d) node.setAttribute("d", d);
           }
@@ -506,10 +514,13 @@
     }
     for (const flag of visibleFlaggedNodes) {
       if (flag.kind === "track" && flag.points) {
-        markers.push({
-          kind: "flagTrack", points: flag.points,
-          color: flag.color, opacity: flag.opacity ?? 0.7,
-        });
+        for (const seg of flag.points) {
+          if (seg.length < 2) continue;
+          markers.push({
+            kind: "flagTrack", points: seg,
+            color: flag.color, opacity: flag.opacity ?? 0.7,
+          });
+        }
       } else {
         markers.push({
           kind: "flag", x: flag.x, y: flag.y, color: flag.color,
@@ -1253,6 +1264,57 @@
       .sort((a, b) => incidentTime(b) - incidentTime(a));
   }
 
+  // Merge the +/- 1h windows around a vessel's incidents. Overlapping windows
+  // are joined so a continuous run of fixes stays a single segment instead of
+  // being cut at each incident boundary.
+  function incidentTrackWindows(item) {
+    const windows = [];
+    for (const a of incidentsOf(item)) {
+      const started = Date.parse(a?.started_at);
+      if (!Number.isFinite(started)) continue;
+      const ended = Date.parse(a?.ended_at);
+      const to = (Number.isFinite(ended) ? ended : started) + INCIDENT_TRACK_WINDOW_MS;
+      windows.push([started - INCIDENT_TRACK_WINDOW_MS, to]);
+    }
+    windows.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const w of windows) {
+      const last = merged[merged.length - 1];
+      if (last && w[0] <= last[1]) last[1] = Math.max(last[1], w[1]);
+      else merged.push([...w]);
+    }
+    return merged;
+  }
+
+  // Keep only the parts of a flagged vessel's track that fall inside an
+  // incident window. Each segment stays as raw [lon, lat, unix_ms] points so
+  // the timestamp survives until every consumer has seen the clip. Separate
+  // segments must never be joined by the renderer: there can be hours of
+  // unshown movement between two incidents.
+  function incidentTrackSegments(item) {
+    const points = item?.points || [];
+    if (points.length < 2) return [];
+    const windows = incidentTrackWindows(item);
+    if (!windows.length) return [];
+    const segments = [];
+    let current = null;
+    for (const p of points) {
+      const ts = Number(p?.[2]);
+      const inside = Number.isFinite(ts) &&
+        windows.some(([from, to]) => ts >= from && ts <= to);
+      if (!inside) {
+        current = null;
+        continue;
+      }
+      if (!current) {
+        current = [];
+        segments.push(current);
+      }
+      current.push(p);
+    }
+    return segments.filter((seg) => seg.length >= 2);
+  }
+
   // The compact metadata line under each incident card. Collision findings do
   // not carry the teleport distance/implied-speed fields, so they get their own
   // kinematics: speed at the close approach and the observed deltas.
@@ -1457,27 +1519,33 @@
   function renderFlagged() {
     el.flagged.replaceChildren();
     for (const item of filteredFlagged()) {
-      if (item.points && item.points.length > 1) {
-        const viewPoints = item.points.map((p) =>
-          project(Number(p[0]), Number(p[1])));
-        const points = viewPoints.map((q) =>
-          `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`).join(" ");
+      // Draw only the parts of the track close to an incident. Distant incidents
+      // produce separate runs; joining them would draw a straight line across
+      // hours of unshown movement.
+      const segments = incidentTrackSegments(item);
+      if (segments.length) {
+        const viewSegments = segments.map((seg) => seg.map((p) =>
+          project(Number(p[0]), Number(p[1]))));
+        const pathOf = (pts) => "M" + pts.map((q) =>
+          `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`).join("L");
+        const d = viewSegments.map(pathOf).join(" ");
         // Flagged tracks opt out of non-scaling-stroke; their CSS stroke and
         // dash lengths are multiplied by --marker-scale instead. A fixed dash
         // pattern combined with that vector effect made the browser lay out
         // more and more dashes the further the viewBox was zoomed in. cullOverlays()
         // replaces this full path with just its visible segments when zoomed in.
         const line = svg("path", {
-          d: `M${points}`, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
-          "data-bbox": overlayBBox(item.points),
+          d, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
+          "data-bbox": overlayBBox(segments.flat()),
         });
         line._flagKind = "track";
         line._flagColor = flagColor(item.reviewed, "track");
-        line._flagPoints = viewPoints;
-        line._flagFullPath = `M${points}`;
+        line._flagPoints = viewSegments;
+        line._flagFullPath = d;
         line._flagOpacity = item.reviewed ? 0.45 : 0.7;
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
+          ` · track shown ±1 h around incidents` +
           (item.reviewed ? " · reviewed" : " · pending review")));
         line.addEventListener("click", (event) => {
           event.stopPropagation();
@@ -2069,19 +2137,22 @@
       if (node.getAttribute("data-hit") === "selected") node.remove();
     }
     const items = filteredFlagged().filter((item) => item.points && item.points.length >= 2);
-    const key = items.map((item) => `${item.mmsi}:${item.reviewed ? 1 : 0}`).join("|");
+    // Include the incident windows in the cache key: the drawn track (and so
+    // its hit area) changes when the underlying incidents change.
+    const key = items.map((item) =>
+      `${item.mmsi}:${item.reviewed ? 1 : 0}:` +
+      incidentTrackWindows(item).map(([from, to]) => `${from}-${to}`).join(",")).join("|");
     if (key !== flaggedHitKey) {
       flaggedHitKey = key;
       el.trackHits.replaceChildren();
       for (const item of items) {
-        el.trackHits.append(trackHit(
-          item.points,
-          `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`,
-          () => item.mmsi === state.selected && state.track.length
-            ? Promise.resolve(fitTrack())
-            : selectFlagged(item),
-          "flagged",
-        ));
+        const label = `${item.flag_emoji} ${item.name || item.mmsi} · select flagged track`;
+        const onClick = () => item.mmsi === state.selected && state.track.length
+          ? Promise.resolve(fitTrack())
+          : selectFlagged(item);
+        for (const seg of incidentTrackSegments(item)) {
+          el.trackHits.append(trackHit(seg, label, onClick, "flagged"));
+        }
       }
     }
     if (state.selected !== null && state.track.length > 1) {

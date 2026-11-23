@@ -11,8 +11,8 @@
   --warning: #f2b366;
   --danger: #ef7d7d;
   /* Evidence-line colours: unobserved/deviated gaps and teleports. */
-  --gap-line: #c9a0f0;
-  --teleport-line: #efdc6b;
+  --gap-line: #4b4bef;
+  --teleport-line: #7d7def;
   /* Ship-type colours are shared by markers, filters and the legend. */
   --type-cargo: #63c7d6;
   --type-tanker: #c9a0f0;
