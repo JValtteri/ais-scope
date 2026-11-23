@@ -92,7 +92,7 @@ if grep -q "<footer>" "$TMP/index.html"; then
 fi
 grep -q "point-latest" "$TMP/index.html"
 grep -q "past-position-warning" "$TMP/index.html"
-grep -q "xMidYMid meet" "$TMP/index.html"
+grep -q "xMidYMid slice" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
 grep -q "filter-menu" "$TMP/index.html"
 grep -q "about-toggle" "$TMP/index.html"

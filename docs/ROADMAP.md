@@ -66,8 +66,8 @@ exposed. Tracks with a flag keep their positions until their flagged retention
 expires. All of this is still offline, read-only from the API, and has no auth
 layer.
 
-A small follow-up restores the original ship marker size in wide letterboxed
-map containers, changes the default serve polling interval to one minute, logs
+A small follow-up restores the original ship marker size in wide map containers,
+changes the default serve polling interval to one minute, logs
 Digitraffic HTTP 429 responses (including `Retry-After`) to the server log, and
 displays UI/log times in the local timezone with the zone labelled. Stored and
 API timestamps remain UTC.

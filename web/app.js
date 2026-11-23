@@ -200,16 +200,16 @@
   }
 
   // The viewBox magnifies markers when zoomed, so scale their local geometry by
-  // the inverse zoom. preserveAspectRatio="meet" can letterbox the map inside a
-  // wide container; compensate for that base scale so markers keep their
-  // original on-screen size instead of shrinking with the fitted map.
+  // the inverse zoom. preserveAspectRatio="slice" covers the whole map element
+  // and crops the longer axis; compensate for that base scale so markers keep
+  // their original on-screen size on both wide and tall viewports.
   function markerScale() {
     const rect = mapGeometry();
     const zoomInverse = state.view.w / W;
     if (!rect.width || !rect.height) return zoomInverse;
-    const fitScale = Math.min(rect.width / W, rect.height / H);
-    if (fitScale <= 0) return zoomInverse;
-    return zoomInverse * (rect.width / W) / fitScale;
+    const coverScale = Math.max(rect.width / W, rect.height / H);
+    if (coverScale <= 0) return zoomInverse;
+    return zoomInverse * (rect.width / W) / coverScale;
   }
 
   function clampView() {
@@ -264,8 +264,7 @@
   // digits a slow drag changes nothing until it jumps, which looks like a stall.
   // Keep the last digit below half a pixel at the current scale.
   function coordDigits() {
-    const r = mapGeometry();
-    const scale = Math.min(r.width / state.view.w, r.height / state.view.h) || 1;
+    const scale = viewScale();
     return Math.max(COORD_DIGITS, Math.min(MAX_COORD_DIGITS, Math.ceil(Math.log10(scale)) + 2));
   }
 
@@ -391,8 +390,7 @@
   function cullOverlays() {
     const v = state.view;
     // Culling works in viewBox units, so the margin must be derived from the
-    // viewBox-to-screen scale. markerScale() also includes the aspect-ratio
-    // compensation used for marker geometry and under-margins narrow viewports.
+    // actual viewBox-to-screen scale, which is largest along the covered axis.
     const margin = 24 / viewScale();
     const minX = v.x - margin, maxX = v.x + v.w + margin;
     const minY = v.y - margin, maxY = v.y + v.h + margin;
@@ -714,11 +712,13 @@
   }
   function viewScale() {
     const r = mapGeometry();
-    return Math.min(r.width / state.view.w, r.height / state.view.h) || 1;
+    // "slice" scales by the larger ratio so the viewBox covers the whole SVG
+    // viewport; the excess is clipped instead of leaving letterbox bars.
+    return Math.max(r.width / state.view.w, r.height / state.view.h) || 1;
   }
 
   // Convert a screen point into viewBox coordinates. This is the same mapping
-  // as getScreenCTM().inverse() for the xMidYMid meet aspect ratio, but uses
+  // as getScreenCTM().inverse() for the xMidYMid slice aspect ratio, but uses
   // the cached rectangle so no layout is forced mid-gesture.
   function clientToView(clientX, clientY) {
     const r = mapGeometry();

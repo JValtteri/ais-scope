@@ -118,8 +118,9 @@ The UI has no build step, CDN, or external tiles:
   keyboard arrows; `0` resets the view. Manual zoom goes roughly five button
   steps closer than the track-fit limit. Vessel markers, flags and labels keep
   a constant screen size while zooming, so dense traffic stays readable. The
-  view, selected vessel, and playhead position are saved in browser
-  `localStorage`.
+  map view covers the whole map panel on wide and narrow windows; the excess is
+  cropped instead of leaving empty letterbox bars. The view, selected vessel,
+  and playhead position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
 - The UI checks `/health` every five seconds and whenever the browser tab
