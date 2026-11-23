@@ -1,0 +1,345 @@
+// Package replay rebuilds the incident table from the positions kept in the
+// database. It is used by the "reevaluate" command to bring databases written
+// by older detector versions up to date with the present rules.
+package replay
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"ais-scope/internal/core"
+	"ais-scope/internal/detector"
+	"ais-scope/internal/store"
+)
+
+// DefaultMaxFixes bounds a single migration. The store applies the same limit
+// during live batch evaluation; a larger value needs an explicit flag.
+const DefaultMaxFixes = 1_000_000
+
+// Progress describes one update from a re-evaluation run. Total counts vessel
+// tracks (the objects being re-evaluated), not individual findings.
+type Progress struct {
+	Done    int
+	Total   int
+	Fixes   int
+	Elapsed time.Duration
+}
+
+// Reporter receives progress updates. It is called from the same goroutine as
+// Run, so it must not block.
+type Reporter func(Progress)
+
+type Options struct {
+	MaxFixes int
+	DryRun   bool
+}
+
+type Result struct {
+	Vessels   int
+	Fixes     int
+	Findings  int
+	Replaced  int
+	FlagCodes int
+	DryRun    bool
+}
+
+// Run re-evaluates every stored vessel track with the current detector set and
+// replaces the anomaly table with the result. The detectors are pure functions
+// of a complete track, so replaying the whole history does not need the RAM
+// window the live ingester uses.
+func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (Result, error) {
+	var result Result
+	if opts.MaxFixes <= 0 {
+		opts.MaxFixes = DefaultMaxFixes
+	}
+	result.DryRun = opts.DryRun
+
+	stats, err := st.Stats(ctx)
+	if err != nil {
+		return result, fmt.Errorf("read store stats: %w", err)
+	}
+	result.Replaced = stats.Anomalies
+	nextID, err := st.MaxIncidentID(ctx)
+	if err != nil {
+		return result, fmt.Errorf("read incident ids: %w", err)
+	}
+
+	// Ask for one extra row so a truncated load cannot silently migrate only
+	// part of a large database.
+	tracks, err := st.AllFixes(ctx, time.Time{}, time.Time{}, opts.MaxFixes+1)
+	if err != nil {
+		return result, fmt.Errorf("load positions: %w", err)
+	}
+	totalFixes := 0
+	for _, fixes := range tracks {
+		totalFixes += len(fixes)
+	}
+	if totalFixes > opts.MaxFixes {
+		return result, fmt.Errorf("database has more than %d positions; increase -max-fixes", opts.MaxFixes)
+	}
+
+	ids := make([]int64, 0, len(tracks))
+	for mmsi, fixes := range tracks {
+		if mmsi == 0 || len(fixes) == 0 {
+			continue
+		}
+		sort.Slice(fixes, func(i, j int) bool { return fixes[i].EventTS.Before(fixes[j].EventTS) })
+		ids = append(ids, mmsi)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	result.Vessels = len(ids)
+	result.Fixes = totalFixes
+	total := len(ids)
+
+	start := time.Now()
+	set := detector.NewDefaultSet()
+	findings := []core.Anomaly{}
+	for i, mmsi := range ids {
+		findings = append(findings, set.Evaluate(tracks[mmsi])...)
+		if report != nil {
+			report(Progress{Done: i + 1, Total: total, Fixes: totalFixes, Elapsed: time.Since(start)})
+		}
+	}
+
+	// Cross-vessel findings need the whole fleet at once. They are deduplicated
+	// against the per-vessel findings below, since the batch stage also runs
+	// teleport detectors for its correlated-jump rule.
+	anyIDs := make([]any, 0, len(ids))
+	for _, id := range ids {
+		anyIDs = append(anyIDs, id)
+	}
+	vessels, err := st.VesselsByMMSI(ctx, anyIDs)
+	if err != nil {
+		return result, fmt.Errorf("load vessel metadata: %w", err)
+	}
+	findings = append(findings, detector.NewDefaultBatch().Evaluate(tracks, vessels)...)
+	findings = alignAndDeduplicate(tracks, findings)
+	findings = applyCooldown(findings, 60*time.Minute)
+	findings, flagCodes := assignIncidents(tracks, findings, nextID)
+
+	result.Findings = len(findings)
+	result.FlagCodes = len(flagCodes)
+	if opts.DryRun {
+		return result, nil
+	}
+	n, err := st.ReplaceIncidents(ctx, findings, flagCodes)
+	if err != nil {
+		return result, fmt.Errorf("replace incidents: %w", err)
+	}
+	result.Findings = n
+	return result, nil
+}
+
+type anomalyKey struct {
+	mmsi    int64
+	code    string
+	version string
+	started int64
+	ended   int64
+}
+
+// alignAndDeduplicate places every finding on the stored fix that carried it,
+// the same normalisation the live ingester applies, and drops findings the
+// batch stage repeated from a per-vessel detector.
+func alignAndDeduplicate(tracks map[int64][]core.Fix, findings []core.Anomaly) []core.Anomaly {
+	aligned := make([]core.Anomaly, 0, len(findings))
+	for _, a := range findings {
+		fixes := tracks[a.MMSI]
+		if len(fixes) == 0 {
+			continue
+		}
+		i := sort.Search(len(fixes), func(i int) bool {
+			return fixes[i].EventTS.After(a.EndedAt)
+		}) - 1
+		if i < 0 {
+			i = 0
+		}
+		a.EndedAt = fixes[i].EventTS
+		if a.StartedAt.After(a.EndedAt) {
+			a.StartedAt = a.EndedAt
+		}
+		aligned = append(aligned, a)
+	}
+	sort.Slice(aligned, func(i, j int) bool {
+		if aligned[i].MMSI != aligned[j].MMSI {
+			return aligned[i].MMSI < aligned[j].MMSI
+		}
+		if !aligned[i].EndedAt.Equal(aligned[j].EndedAt) {
+			return aligned[i].EndedAt.Before(aligned[j].EndedAt)
+		}
+		if aligned[i].Code != aligned[j].Code {
+			return aligned[i].Code < aligned[j].Code
+		}
+		return aligned[i].StartedAt.Before(aligned[j].StartedAt)
+	})
+	seen := map[anomalyKey]bool{}
+	out := aligned[:0]
+	for _, a := range aligned {
+		key := anomalyKey{a.MMSI, a.Code, a.DetectorVersion,
+			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, a)
+	}
+	return out
+}
+
+// assignIncidents rebuilds incident ids and flag codes the way the live buffer
+// does: a new id starts on the first finding of a new signature, and a stored
+// clean position closes the previous incident.
+func assignIncidents(tracks map[int64][]core.Fix, findings []core.Anomaly, nextID int64) ([]core.Anomaly, []store.FlagCodeUpdate) {
+	byMMSI := map[int64][]int{}
+	byFix := map[int64]map[int64][]int{}
+	for i, a := range findings {
+		byMMSI[a.MMSI] = append(byMMSI[a.MMSI], i)
+		if byFix[a.MMSI] == nil {
+			byFix[a.MMSI] = map[int64][]int{}
+		}
+		key := a.EndedAt.UnixMilli()
+		byFix[a.MMSI][key] = append(byFix[a.MMSI][key], i)
+	}
+
+	updates := []store.FlagCodeUpdate{}
+	for _, mmsi := range sortedKeys(byMMSI) {
+		pending := ""
+		clean := false
+		flagged := false
+		var current int64
+		for _, fix := range tracks[mmsi] {
+			atFix := byFix[mmsi][fix.EventTS.UnixMilli()]
+			codes := map[string]bool{}
+			for _, i := range atFix {
+				codes[findings[i].Code] = true
+			}
+			signature := ""
+			if len(codes) > 0 {
+				list := make([]string, 0, len(codes))
+				for code := range codes {
+					list = append(list, code)
+				}
+				sort.Strings(list)
+				signature = strings.Join(list, ",")
+			}
+
+			flagCode := ""
+			switch {
+			case signature != "":
+				if clean || pending != signature {
+					nextID++
+					current = nextID
+				}
+				for _, i := range atFix {
+					findings[i].IncidentID = current
+				}
+				clean = false
+				pending = signature
+				flagged = true
+				flagCode = signature
+			case flagged:
+				clean = true
+				pending = ""
+			}
+			if flagCode != fix.FlagCode {
+				updates = append(updates, store.FlagCodeUpdate{
+					MMSI: mmsi, EventTS: fix.EventTS, Code: flagCode,
+				})
+			}
+		}
+	}
+	return findings, updates
+}
+
+// applyCooldown enforces the same 60-minute no-anomaly rule as the live
+// traffic buffer. Teleport and simultaneous-position findings are suppressed
+// until the vessel has been quiet for the full cooldown; any other emitted
+// finding counts as anomalous activity and extends the quiet period.
+func applyCooldown(findings []core.Anomaly, cooldown time.Duration) []core.Anomaly {
+	if cooldown <= 0 {
+		return findings
+	}
+	byMMSI := map[int64][]core.Anomaly{}
+	for _, a := range findings {
+		byMMSI[a.MMSI] = append(byMMSI[a.MMSI], a)
+	}
+	out := make([]core.Anomaly, 0, len(findings))
+	for _, mmsi := range sortedMMSIs(byMMSI) {
+		list := byMMSI[mmsi]
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].EndedAt.Equal(list[j].EndedAt) {
+				return list[i].EndedAt.Before(list[j].EndedAt)
+			}
+			if !list[i].StartedAt.Equal(list[j].StartedAt) {
+				return list[i].StartedAt.Before(list[j].StartedAt)
+			}
+			return list[i].Code < list[j].Code
+		})
+		var lastAnomaly time.Time
+		cooling := false
+		for _, a := range list {
+			key := cooldownFamily(a)
+			if lastAnomaly.IsZero() || !a.EndedAt.Before(lastAnomaly.Add(cooldown)) {
+				cooling = false
+			}
+			if key != "" && cooling {
+				// Suppressed cooldown-family findings still count as anomalous
+				// activity, extending the quiet period required to reopen.
+				lastAnomaly = a.EndedAt
+				continue
+			}
+			out = append(out, a)
+			lastAnomaly = a.EndedAt
+			if key != "" {
+				cooling = true
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MMSI != out[j].MMSI {
+			return out[i].MMSI < out[j].MMSI
+		}
+		if !out[i].EndedAt.Equal(out[j].EndedAt) {
+			return out[i].EndedAt.Before(out[j].EndedAt)
+		}
+		if out[i].Code != out[j].Code {
+			return out[i].Code < out[j].Code
+		}
+		return out[i].StartedAt.Before(out[j].StartedAt)
+	})
+	return out
+}
+
+func cooldownFamily(a core.Anomaly) string {
+	switch {
+	case a.Code == "MMSI_SIMULTANEOUS_POSITIONS":
+		return "simultaneous"
+	case a.Code == "TELEPORT":
+		return "teleport"
+	case a.Code == "POSITION_OUTLIER" && a.DetectorVersion == detector.TeleportVersion:
+		return "teleport"
+	default:
+		return ""
+	}
+}
+
+func sortedKeys(m map[int64][]int) []int64 {
+	out := make([]int64, 0, len(m))
+	for key := range m {
+		out = append(out, key)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func sortedMMSIs[T any](m map[int64][]T) []int64 {
+	out := make([]int64, 0, len(m))
+	for key := range m {
+		out = append(out, key)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}

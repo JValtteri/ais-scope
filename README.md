@@ -105,6 +105,13 @@ batch. WAL journaling keeps committed data durable across restarts; the byte
 budget counts the database and its WAL/shared-memory files. The one-shot
 `ingest` command flushes before exiting because it has no long-running shutdown.
 
+To bring an older database up to the current detector rules, stop the server and
+run `ais-scope reevaluate --db data/ais-scope.db`. It replays every stored
+position with the present per-vessel and cross-vessel detectors, replaces the
+anomaly table in one transaction, and updates position flag codes. The command
+prints a progress indicator with object count, percent complete, and ETA. Use
+`--dry-run` to preview the result without writing.
+
 API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event

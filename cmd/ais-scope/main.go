@@ -19,6 +19,7 @@ import (
 	"ais-scope/internal/api"
 	"ais-scope/internal/core"
 	"ais-scope/internal/ingest"
+	"ais-scope/internal/replay"
 	"ais-scope/internal/store"
 	"ais-scope/internal/traffic"
 )
@@ -51,6 +52,8 @@ func main() {
 		err = serve(os.Args[2:])
 	case "ingest":
 		err = ingestOnce(os.Args[2:])
+	case "reevaluate":
+		err = reevaluate(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -67,8 +70,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: ais-scope <command> [options]
 
 Commands:
-  serve   Run the API, static UI, and background Digitraffic polling
-  ingest  Ingest one snapshot (live, or from recorded fixture files)
+  serve       Run the API, static UI, and background Digitraffic polling
+  ingest      Ingest one snapshot (live, or from recorded fixture files)
+  reevaluate  Re-run present detector rules over all stored positions
 
 Run 'ais-scope <command> -h' for command options.`)
 }
@@ -234,6 +238,80 @@ func ingestOnce(args []string) error {
 		result.Fixes, result.Vessels, result.Anomalies, result.Pruned,
 		stats.DBBytes, stats.MaxDBBytes)
 	return nil
+}
+
+func reevaluate(args []string) error {
+	fs := flag.NewFlagSet("reevaluate", flag.ExitOnError)
+	dbPath := fs.String("db", defaultDB, "SQLite file path")
+	maxMB := fs.Int("max-db-mb", defaultMaxMB, "database size cap in MiB (absolute max 1000)")
+	retention := fs.Duration("retention", defaultRetention, "position retention used for the opened store")
+	maxFixes := fs.Int("max-fixes", replay.DefaultMaxFixes, "maximum positions to load for re-evaluation")
+	dryRun := fs.Bool("dry-run", false, "report what would change without writing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := openStore(*dbPath, *maxMB, *retention)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	log.Printf("re-evaluating incidents in %s with current detector rules", *dbPath)
+	result, err := replay.Run(ctx, st, replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun}, func(p replay.Progress) {
+		fmt.Fprintf(os.Stderr, "\r%s", formatProgress(p))
+	})
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return err
+	}
+	action := "replaced"
+	if result.DryRun {
+		action = "would replace"
+	}
+	log.Printf("reevaluation complete: %d vessels, %d positions, %d findings %s %d stored anomalies, %d flag codes updated",
+		result.Vessels, result.Fixes, result.Findings, action, result.Replaced, result.FlagCodes)
+	return nil
+}
+
+func formatProgress(p replay.Progress) string {
+	total := p.Total
+	if total <= 0 {
+		return "re-evaluating... 0 objects (0%)"
+	}
+	done := p.Done
+	if done < 0 {
+		done = 0
+	}
+	if done > total {
+		done = total
+	}
+	pct := 100 * float64(done) / float64(total)
+	eta := "estimating"
+	if done > 0 && p.Elapsed > 0 {
+		remaining := time.Duration(float64(p.Elapsed) * float64(total-done) / float64(done))
+		eta = "ETA " + formatDuration(remaining)
+	}
+	return fmt.Sprintf("re-evaluating... %d/%d objects (%.1f%%), %s", done, total, pct, eta)
+}
+
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Round(time.Second)
+	h := int(d / time.Hour)
+	m := int((d % time.Hour) / time.Minute)
+	s := int((d % time.Minute) / time.Second)
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%dm%02ds", m, s)
+	}
+	return fmt.Sprintf("%ds", s)
 }
 
 func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int) (*traffic.Buffer, error) {

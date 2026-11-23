@@ -901,6 +901,17 @@ func (b *Buffer) AllFixes(ctx context.Context, from, to time.Time, maxRows int) 
 	return b.store.AllFixes(ctx, from, to, maxRows)
 }
 
+// ResetIncidents clears all live anomaly and incident state after the
+// on-disk incident table has been replaced. The caller is responsible for
+// stopping ingestion before this call so no snapshot is half-evaluated.
+func (b *Buffer) ResetIncidents(ctx context.Context) error {
+	if err := b.Load(ctx); err != nil {
+		return err
+	}
+	b.version.Add(1)
+	return nil
+}
+
 // Anomalies merges persisted flags with pending RAM-only results.
 func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
 	n := limit

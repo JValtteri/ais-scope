@@ -447,6 +447,29 @@ ON CONFLICT(mmsi) DO UPDATE SET
 	return len(vessels), nil
 }
 
+const insertAnomalySQL = `
+INSERT INTO anomaly
+ (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id, related_mmsi)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
+ severity=excluded.severity, confidence=excluded.confidence,
+ summary=excluded.summary, evidence=excluded.evidence,
+ incident_id=excluded.incident_id, related_mmsi=excluded.related_mmsi`
+
+func insertAnomaly(ctx context.Context, stmt *sql.Stmt, a core.Anomaly) error {
+	evidence := a.Evidence
+	if len(evidence) == 0 {
+		evidence = json.RawMessage(`{}`)
+	}
+	_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
+		a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
+		a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI)
+	if err != nil {
+		return fmt.Errorf("insert anomaly %d: %w", a.MMSI, err)
+	}
+	return nil
+}
+
 // UpsertAnomalies stores detector results idempotently.
 func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (int, error) {
 	if len(anomalies) == 0 {
@@ -457,33 +480,81 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 		return 0, err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO anomaly
- (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id, related_mmsi)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
- severity=excluded.severity, confidence=excluded.confidence,
- summary=excluded.summary, evidence=excluded.evidence`)
+	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
 	for _, a := range anomalies {
-		evidence := a.Evidence
-		if len(evidence) == 0 {
-			evidence = json.RawMessage(`{}`)
-		}
-		_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
-			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
-			a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI)
-		if err != nil {
-			return 0, fmt.Errorf("upsert anomaly %d: %w", a.MMSI, err)
+		if err := insertAnomaly(ctx, stmt, a); err != nil {
+			return 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return len(anomalies), nil
+}
+
+// FlagCodeUpdate refreshes the flag signature stored alongside a position.
+// Keeping it in step with the anomaly table prevents the live buffer from
+// restoring stale incident state on the next restart.
+type FlagCodeUpdate struct {
+	MMSI    int64
+	EventTS time.Time
+	Code    string
+}
+
+// ReplaceIncidents atomically swaps all stored findings for a freshly
+// re-evaluated set and refreshes the flag codes of the positions they came
+// from. A failed migration therefore never leaves the database half-updated.
+func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, flagCodes []FlagCodeUpdate) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM anomaly"); err != nil {
+		return 0, fmt.Errorf("delete old anomalies: %w", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, a := range anomalies {
+		if err := insertAnomaly(ctx, stmt, a); err != nil {
+			return 0, err
+		}
+	}
+	for _, update := range flagCodes {
+		ts := update.EventTS.UnixMilli()
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE position SET flag_code=? WHERE mmsi=? AND event_ts=?",
+			update.Code, update.MMSI, ts); err != nil {
+			return 0, fmt.Errorf("update position flag code: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE latest_position SET flag_code=? WHERE mmsi=? AND event_ts=?",
+			update.Code, update.MMSI, ts); err != nil {
+			return 0, fmt.Errorf("update latest flag code: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(anomalies), nil
+}
+
+// MaxIncidentID returns the highest incident id currently stored. Re-evaluation
+// continues from it so a browser's review markers never silently move to a
+// different incident.
+func (s *Store) MaxIncidentID(ctx context.Context) (int64, error) {
+	var maxID int64
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(incident_id), 0) FROM anomaly").Scan(&maxID); err != nil {
+		return 0, err
+	}
+	return maxID, nil
 }
 
 // Latest returns the newest fix per MMSI at or before at, limited to bbox.
