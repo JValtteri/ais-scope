@@ -149,7 +149,9 @@ button:focus-visible, input:focus-visible, li:focus-visible, svg#map:focus-visib
 }
 .menu-actions { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .4rem; }
 
-.map-stage { position: relative; flex: 1; min-height: 0; }
+/* Clip the canvas stand-ins to the map even while its bitmap is translated
+   during a long pan, so they never paint over the surrounding UI. */
+.map-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; border-radius: 6px; }
 svg#map {
   width: 100%; height: 100%; background: #0a121a; border-radius: 6px;
   border: 1px solid var(--line); touch-action: none; cursor: grab; display: block;
@@ -164,7 +166,7 @@ svg#map.dragging { cursor: grabbing; }
 /* Canvas sits above the SVG so the track is never hidden by the opaque map
    background. It is transparent to pointer events; interaction stays in SVG. */
 #track-canvas {
-  position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  position: absolute; inset: 0; z-index: 2; pointer-events: none; border-radius: 6px;
 }
 /* While zooming or panning, drop the expensive detail layers: hundreds of
    vessel and incident groups have to be re-laid out on every viewBox change.

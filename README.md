@@ -134,7 +134,8 @@ The UI has no build step, CDN, or external tiles:
   track is painted on a canvas with screen-space point decimation and no
   decorative glow or per-point arrows. During a pan the canvas bitmap is simply
   translated and culling is deferred to the end of the gesture; the heavy vessel
-  and incident SVG layers are replaced by cheap canvas dots. The current-position
+  and incident SVG layers are replaced by screen-space canvas ship silhouettes
+  in their real ship-type colours, clipped to the map. The current-position
   ring fades by opacity alone instead of animating its SVG radius, and the
   viewBox gains precision as the zoom deepens so slow drags do not quantise to
   screen-pixel jumps. Full detail returns shortly after the gesture ends.

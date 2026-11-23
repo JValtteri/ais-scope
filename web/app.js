@@ -353,28 +353,61 @@
   // marker at every vertex has to be re-rasterised in full on every viewBox
   // change; one screen-space canvas path is much cheaper at deep zoom.
   const TRACK_COLOR = "#9ceaff";
-  const VESSEL_DOT_COLOR = "#63c7d6";
-  const FLAG_DOT_COLOR = "#ef7d7d";
+  const FALLBACK_SHIP_COLOR = "#8fa8bb";
+  const SHIP_PATH = [[0, -7], [4, 6], [0, 3], [-4, 6]];
   const canvasShift = { x: 0, y: 0 };
-  // Positions of the SVG markers hidden during a gesture, captured once so
-  // they can be drawn as cheap dots without walking thousands of nodes a frame.
-  let gestureDots = null;
+  const shipColors = new Map();
+  // Stand-ins for the SVG layers hidden during a gesture, captured once so the
+  // canvas can draw the same ship silhouettes and colours without restyling
+  // thousands of nodes on every frame.
+  let gestureMarkers = null;
 
-  function buildGestureDots() {
-    const dots = [];
-    const collect = (layer, color) => {
-      for (const node of layer.children) {
-        if (node.style.display === "none") continue;
-        const raw = node.getAttribute("data-bbox");
-        if (!raw) continue;
-        const parts = raw.split(",").map(Number);
-        if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) continue;
-        dots.push({ x: (parts[0] + parts[2]) / 2, y: (parts[1] + parts[3]) / 2, color });
+  function shipTypeColor(group) {
+    if (!shipColors.has(group)) {
+      const value = getComputedStyle(document.documentElement)
+        .getPropertyValue(`--type-${group}`).trim();
+      shipColors.set(group, value || FALLBACK_SHIP_COLOR);
+    }
+    return shipColors.get(group);
+  }
+
+  function buildGestureMarkers() {
+    const markers = [];
+    for (const v of filteredVessels()) {
+      const p = project(v.lon, v.lat);
+      markers.push({
+        kind: "ship", x: p.x, y: p.y,
+        color: shipTypeColor(v.ship_type_group || "unknown"),
+        heading: v.cog_deg ?? 0,
+        stale: v.stale_s > STALE_SECONDS,
+        active: v.mmsi === state.selected,
+      });
+    }
+    for (const node of el.flagged.children) {
+      if (node.style.display === "none") continue;
+      const raw = node.getAttribute("data-bbox");
+      if (!raw) continue;
+      const parts = raw.split(",").map(Number);
+      if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) continue;
+      // Read the resolved colour from the real SVG shape so reviewed and
+      // incident markers keep their own colour instead of a generic dot.
+      // A flagged track is itself the shape; an incident group wraps a line
+      // and a dot, so read the colour from its first drawing child.
+      const shape = node.tagName.toLowerCase() === "polyline"
+        ? node
+        : node.querySelector("line, circle, path, polygon");
+      let color = FALLBACK_SHIP_COLOR;
+      if (shape) {
+        const style = getComputedStyle(shape);
+        const candidate = style.stroke !== "none" ? style.stroke : style.fill;
+        if (candidate && candidate !== "none") color = candidate;
       }
-    };
-    collect(el.vessels, VESSEL_DOT_COLOR);
-    collect(el.flagged, FLAG_DOT_COLOR);
-    return dots;
+      markers.push({
+        kind: "flag", x: (parts[0] + parts[2]) / 2, y: (parts[1] + parts[3]) / 2,
+        color,
+      });
+    }
+    return markers;
   }
 
   function resetTrackCanvasShift() {
@@ -424,14 +457,40 @@
     const offY = (r.height - v.h * scale) / 2;
     const toScreen = (p) => ({ x: (p.x - v.x) * scale + offX, y: (p.y - v.y) * scale + offY });
 
-    if (gestureDots && gestureDots.length) {
-      for (const dot of gestureDots) {
-        const s = toScreen(dot);
-        if (s.x < -8 || s.y < -8 || s.x > w + 8 || s.y > h + 8) continue;
-        ctx.fillStyle = dot.color;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
-        ctx.fill();
+    if (gestureMarkers && gestureMarkers.length) {
+      // Same on-screen size as the SVG ship icon: local geometry is scaled by
+      // --marker-scale * 1.5 in view units, then by the viewBox-to-screen scale.
+      const shipScale = markerScale() * 1.5 * scale;
+      for (const marker of gestureMarkers) {
+        const s = toScreen(marker);
+        if (s.x < -24 || s.y < -24 || s.x > w + 24 || s.y > h + 24) continue;
+        if (marker.kind === "ship") {
+          ctx.save();
+          ctx.translate(s.x, s.y);
+          ctx.rotate((Number(marker.heading) || 0) * Math.PI / 180);
+          ctx.scale(shipScale, shipScale);
+          ctx.beginPath();
+          ctx.moveTo(SHIP_PATH[0][0], SHIP_PATH[0][1]);
+          for (let i = 1; i < SHIP_PATH.length; i++) ctx.lineTo(SHIP_PATH[i][0], SHIP_PATH[i][1]);
+          ctx.closePath();
+          ctx.globalAlpha = marker.stale ? 0.38 : 1;
+          ctx.fillStyle = marker.color;
+          ctx.fill();
+          ctx.globalAlpha = marker.stale ? 0.55 : 1;
+          ctx.lineWidth = marker.active ? 2 : 1;
+          ctx.strokeStyle = marker.active ? "#fff" : "#06131b";
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          ctx.fillStyle = marker.color;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y - 4);
+          ctx.lineTo(s.x + 4, s.y);
+          ctx.lineTo(s.x, s.y + 4);
+          ctx.lineTo(s.x - 4, s.y);
+          ctx.closePath();
+          ctx.fill();
+        }
       }
     }
 
@@ -1694,7 +1753,7 @@
     clearTimeout(gestureTimer);
     if (!el.map.classList.contains("gesturing")) {
       el.map.classList.add("gesturing");
-      gestureDots = buildGestureDots();
+      gestureMarkers = buildGestureMarkers();
       drawTrackCanvas();
     }
   }
@@ -1702,7 +1761,7 @@
     clearTimeout(gestureTimer);
     gestureTimer = setTimeout(() => {
       panningCanvas = false;
-      gestureDots = null;
+      gestureMarkers = null;
       el.map.classList.remove("gesturing");
       drawTrackCanvas();
       cullOverlays();

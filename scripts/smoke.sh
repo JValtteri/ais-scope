@@ -108,7 +108,9 @@ grep -q 'id="track-canvas"' web/index.html
 grep -q "drawTrackCanvas" web/app.js
 grep -q "coordDigits" web/app.js
 grep -q "shiftTrackCanvas" web/app.js
-grep -q "buildGestureDots" web/app.js
+grep -q "buildGestureMarkers" web/app.js
+grep -q "SHIP_PATH" web/app.js
+grep -q "min-height: 0; overflow: hidden" web/styles.css
 grep -q 'svg#map.gesturing #vessels' web/styles.css
 grep -q 'svg#map.gesturing .current-ring' web/styles.css
 grep -q "0% { opacity: .9; }" web/styles.css
