@@ -110,6 +110,8 @@
             <div><span class="key key-point"></span> track point (click for historic fix)</div>
             <div><span class="key key-flag-track"></span> track with incident</div>
             <div><span class="key key-reviewed"></span> reviewed track</div>
+            <div><span class="key key-teleport"></span> teleport</div>
+            <div><span class="key key-gap"></span> gap deviation / unobserved gap</div>
             <div><span class="key key-flag-event"></span> anomalous fix</div>
           </div>
         </div>
@@ -139,18 +141,24 @@
             <button id="dismiss-incidents" type="button" class="dismiss-button" hidden>Dismiss</button>
           </div>
           <ul id="anomaly-list" class="anomaly-list"></ul>
+          <button id="expand-incidents" type="button" class="expand-incidents"
+                  aria-controls="anomaly-list" aria-expanded="false" hidden></button>
         </section>
 
         <section class="card">
           <h2 class="sr-only">Track lists</h2>
-          <div class="tabs" role="tablist" aria-label="Sidebar panels">
+          <div class="tabs track-tabs" role="tablist" aria-label="Sidebar panels">
             <button id="tab-vessels" class="tab" type="button" role="tab"
                     aria-selected="true" aria-controls="panel-vessels">Vessels
               <span id="vessel-count" class="count">0</span>
             </button>
             <button id="tab-flagged" class="tab" type="button" role="tab"
-                    aria-selected="false" aria-controls="panel-flagged" tabindex="-1">Flagged
-              <span class="badge"><span id="flagged-count">0</span><span class="sr-only"> flagged tracks</span></span>
+                    aria-selected="false" aria-controls="panel-flagged" tabindex="-1">High priority
+              <span class="badge"><span id="flagged-count">0</span><span class="sr-only"> high-priority flagged tracks</span></span>
+            </button>
+            <button id="tab-flagged-low" class="tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="panel-flagged-low" tabindex="-1">Lower priority
+              <span class="badge"><span id="flagged-count-low">0</span><span class="sr-only"> lower-priority flagged tracks</span></span>
             </button>
             <button id="tab-thresholds" class="tab" type="button" role="tab"
                     aria-selected="false" aria-controls="panel-thresholds" tabindex="-1">Thresholds</button>
@@ -160,6 +168,9 @@
           </div>
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>
             <ul id="flagged-list" class="vessel-list" aria-live="polite"></ul>
+          </div>
+          <div id="panel-flagged-low" role="tabpanel" aria-labelledby="tab-flagged-low" hidden>
+            <ul id="flagged-list-low" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-thresholds" role="tabpanel" aria-labelledby="tab-thresholds" hidden>
             <div id="detector-catalog" class="catalog" aria-live="polite">Loading thresholds…</div>

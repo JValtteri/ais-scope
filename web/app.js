@@ -40,6 +40,27 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STATE_KEY = "ais-scope.view.v1";
   const REVIEW_KEY = "ais-scope.review.v1";
+  // Incident cards are collapsed by default so a vessel with a long review
+  // history does not push the track lists off the bottom of the sidebar.
+  const INCIDENT_PREVIEW = 3;
+  // The three detector families that deserve a reviewer's attention first.
+  // Everything else (jumps, gaps, speed changes, land, encounters, …) is the
+  // lower-priority tab.
+  const HIGH_PRIORITY_CODES = new Set([
+    // Sustained course/speed mismatch
+    "SIDESLIP", "HEADING_OFFSET_PERSISTENT",
+    "MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH",
+    // Contradictory identity
+    "MMSI_SIMULTANEOUS_POSITIONS", "IMO_INVALID", "MID_MISMATCH",
+    "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED", "IMO_CONFLICT",
+    // Suspected collision
+    "SUSPECTED_COLLISION",
+  ]);
+  // Gap findings and teleports get their own dashed evidence-line colours so
+  // they stand out from ordinary solid anomaly segments on the map.
+  const GAP_DASH_CODES = new Set([
+    "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_UNCOVERED",
+  ]);
   // Storage and API timestamps stay UTC; displayed times are converted to the
   // browser's local zone. Today's date is redundant, and the compact playhead
   // ticks omit the zone to keep the timeline readable.
@@ -77,12 +98,16 @@
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
     flaggedCount: document.getElementById("flagged-count"),
+    flaggedCountLow: document.getElementById("flagged-count-low"),
     flaggedList: document.getElementById("flagged-list"),
+    flaggedListLow: document.getElementById("flagged-list-low"),
     tabVessels: document.getElementById("tab-vessels"),
     tabFlagged: document.getElementById("tab-flagged"),
+    tabFlaggedLow: document.getElementById("tab-flagged-low"),
     tabThresholds: document.getElementById("tab-thresholds"),
     panelVessels: document.getElementById("panel-vessels"),
     panelFlagged: document.getElementById("panel-flagged"),
+    panelFlaggedLow: document.getElementById("panel-flagged-low"),
     panelThresholds: document.getElementById("panel-thresholds"),
     detectorCatalog: document.getElementById("detector-catalog"),
     detail: document.getElementById("detail"),
@@ -94,6 +119,7 @@
     pointLatest: document.getElementById("point-latest"),
     pastWarning: document.getElementById("past-position-warning"),
     anomalyList: document.getElementById("anomaly-list"),
+    expandIncidents: document.getElementById("expand-incidents"),
     dismissIncidents: document.getElementById("dismiss-incidents"),
     filterToggle: document.getElementById("filter-toggle"),
     filterMenu: document.getElementById("filter-menu"),
@@ -128,6 +154,7 @@
     dataVersion: null,
     highlighted: null,
     activeTab: "vessels",
+    incidentsExpanded: false,
     filters: {
       query: "", flag: "", types: [], minSog: null, maxAgeMin: 60,
       staleOnly: false, flaggedOnly: false,
@@ -1208,6 +1235,41 @@
     return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
   }
 
+  function isHighPriorityIncident(a) {
+    return HIGH_PRIORITY_CODES.has(a?.code);
+  }
+
+  function incidentTime(a) {
+    const ts = Date.parse(a?.ended_at || a?.started_at);
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  // The detail list shows one card per incident, newest first. Sorting here as
+  // well as filtering keeps the three-card preview stable even if the API
+  // ordering changes.
+  function sortedIncidents(anomalies) {
+    return anomalies
+      .filter((a) => a.first_in_incident !== false)
+      .sort((a, b) => incidentTime(b) - incidentTime(a));
+  }
+
+  // The compact metadata line under each incident card. Collision findings do
+  // not carry the teleport distance/implied-speed fields, so they get their own
+  // kinematics: speed at the close approach and the observed deltas.
+  function incidentEvidenceLine(a) {
+    const ev = a.evidence || {};
+    const when = `${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)}`;
+    if (a.code === "SUSPECTED_COLLISION") {
+      return `${when} · CPA ${fmtNum(ev.cpa_m, 0)} m · ` +
+        `SOG at event ${fmtNum(ev.pre_sog_kn, 1)} kn · ` +
+        `Δspeed ${fmtNum(ev.speed_change_kn, 1)} kn · ` +
+        `Δcourse ${fmtNum(ev.course_change_deg, 0)}° · ` +
+        `Δslip ${fmtNum(ev.sideslip_change_deg, 0)}° · ${h(a.detector_version)}`;
+    }
+    return `${when} · ${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
+      `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}`;
+  }
+
   function applyReviewState(a) {
     a.reviewed = reviewedIncidents.has(a.incident_key);
     return a;
@@ -1383,12 +1445,13 @@
     };
   }
 
-  // Teleport evidence uses the standard dashed incident-track style. Other
-  // incident types keep the solid orange segment that marks the exact jump.
-  function evidenceSegmentClass(anomaly, reviewed = false) {
-    return anomaly?.code === "TELEPORT"
-      ? `flagged-track${reviewed ? " reviewed" : ""}`
-      : "flag-segment";
+  // Gap deviations and unobserved gaps get purple dashed segments, teleports
+  // yellow dashed ones. Everything else keeps the solid orange segment that
+  // marks the exact flagged fix. Review state is handled by the parent group.
+  function evidenceSegmentClass(anomaly) {
+    if (GAP_DASH_CODES.has(anomaly?.code)) return "gap-segment";
+    if (anomaly?.code === "TELEPORT") return "teleport-segment";
+    return "flag-segment";
   }
 
   function renderFlagged() {
@@ -1435,7 +1498,7 @@
         group._flagColor = flagColor(anomaly.reviewed, "event");
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y,
-          class: evidenceSegmentClass(anomaly, anomaly.reviewed),
+          class: evidenceSegmentClass(anomaly),
         }));
         // Orange trigger spot: same on-screen size as the green start-of-track
         // dot, so it marks a precise fix instead of scaling with severity.
@@ -1466,6 +1529,7 @@
     const panels = [
       [tab === "vessels", el.tabVessels, el.panelVessels],
       [tab === "flagged", el.tabFlagged, el.panelFlagged],
+      [tab === "flagged-low", el.tabFlaggedLow, el.panelFlaggedLow],
       [tab === "thresholds", el.tabThresholds, el.panelThresholds],
     ];
     for (const [active, button, panel] of panels) {
@@ -1475,20 +1539,37 @@
     }
   }
 
+  // A track with any high-priority incident belongs in the high tab; the lower
+  // tab keeps tracks whose incidents are all low priority. That way each vessel
+  // appears once, under its most important finding.
   function renderFlaggedList() {
-    const pending = state.flagged.filter((item) => !item.reviewed).length;
-    el.flaggedCount.textContent = String(pending);
-    el.flaggedCount.parentElement.classList.toggle("empty", pending === 0);
     const visible = filteredFlagged();
-    el.flaggedList.innerHTML = visible.length
-      ? ""
-      : state.flagged.length
-        ? `<li>No flagged tracks match the current filters.</li>`
-        : `<li>No flagged tracks in the stored window.</li>`;
+    const groups = {
+      flagged: visible.filter((item) => incidentsOf(item).some(isHighPriorityIncident)),
+      "flagged-low": visible.filter((item) => !incidentsOf(item).some(isHighPriorityIncident)),
+    };
+    for (const [tab, countEl] of [["flagged", el.flaggedCount], ["flagged-low", el.flaggedCountLow]]) {
+      const pending = groups[tab].filter((item) => !item.reviewed).length;
+      countEl.textContent = String(pending);
+      countEl.parentElement.classList.toggle("empty", pending === 0);
+    }
+    renderFlaggedPanel(el.flaggedList, groups.flagged, "high");
+    renderFlaggedPanel(el.flaggedListLow, groups["flagged-low"], "lower");
+  }
 
-    const ordered = visible.sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
+  function renderFlaggedPanel(list, items, priority) {
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("li");
+      empty.textContent = state.flagged.length
+        ? `No ${priority}-priority flagged tracks match the current filters.`
+        : "No flagged tracks in the stored window.";
+      list.append(empty);
+      return;
+    }
+    const ordered = [...items].sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
     for (const item of ordered) {
-      const flags = incidentsOf(item);
+      const flags = sortedIncidents(incidentsOf(item));
       const latest = flags[0];
       const li = document.createElement("li");
       li.tabIndex = 0;
@@ -1524,7 +1605,7 @@
           choose();
         }
       });
-      el.flaggedList.append(li);
+      list.append(li);
     }
   }
 
@@ -1731,23 +1812,37 @@
     state.anomalies = anomalies;
     state.detail = { vessel, fix, anomalies };
     el.detail.hidden = false;
-    // The sidebar scrolls independently; bring the detail panel into view when
-    // the selection changes, but leave it alone on refreshes of the same ship.
+    // Bring the detail panel into view when the selection changes, but leave
+    // the sidebar scroll alone on refreshes of the same ship. A new vessel
+    // starts with its incident list collapsed again.
     if (lastDetailMMSI !== vessel.mmsi) {
       lastDetailMMSI = vessel.mmsi;
+      state.incidentsExpanded = false;
       el.detail.scrollIntoView({ behavior: "smooth", block: "start" });
     }
     renderDetailFields();
 
     // Every flagged point is drawn on the track, but the review list shows
     // only the first flag of each incident.
-    const incidents = anomalies.filter((a) => a.first_in_incident !== false);
+    renderIncidents(anomalies);
+    renderTrack();
+  }
+
+  function renderIncidents(anomalies) {
+    const incidents = sortedIncidents(anomalies);
     el.dismissIncidents.hidden = !incidents.some((a) => !a.reviewed);
-    el.anomalyList.innerHTML = incidents.length
-      ? ""
-      : `<li>No incidents for this vessel in the stored window.</li>`;
-    incidents.forEach((a) => {
-      const ev = a.evidence || {};
+    renderIncidentList(el.anomalyList, incidents);
+  }
+
+  function renderIncidentList(list, incidents) {
+    list.replaceChildren();
+    const shown = state.incidentsExpanded ? incidents : incidents.slice(0, INCIDENT_PREVIEW);
+    if (!incidents.length) {
+      const empty = document.createElement("li");
+      empty.textContent = "No incidents for this vessel in the stored window.";
+      list.append(empty);
+    }
+    for (const a of shown) {
       const li = document.createElement("li");
       li.tabIndex = 0;
       if (a.reviewed) li.className = "reviewed";
@@ -1762,9 +1857,7 @@
         (other
           ? `<button type="button" class="related-vessel" data-mmsi="${h(String(relatedMMSI))}">Other vessel: ${h(other)}</button><br>`
           : "") +
-        `<span class="evidence">${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)} · ` +
-        `${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
-        `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span>`;
+        `<span class="evidence">${incidentEvidenceLine(a)}</span>`;
       const relatedButton = li.querySelector("button.related-vessel");
       if (relatedButton) {
         relatedButton.addEventListener("click", (event) => {
@@ -1790,9 +1883,15 @@
           focus();
         }
       });
-      el.anomalyList.append(li);
-    });
-    renderTrack();
+      list.append(li);
+    }
+    el.expandIncidents.hidden = incidents.length <= INCIDENT_PREVIEW;
+    if (!el.expandIncidents.hidden) {
+      el.expandIncidents.textContent = state.incidentsExpanded
+        ? `Show ${INCIDENT_PREVIEW} newest`
+        : `Show all ${incidents.length} incidents`;
+      el.expandIncidents.setAttribute("aria-expanded", String(state.incidentsExpanded));
+    }
   }
 
   // The newest fix is represented by null so a live refresh can keep an older
@@ -1830,12 +1929,14 @@
     state.track = [];
     state.anomalies = [];
     state.detail = { vessel: null, fix: null, anomalies: [] };
+    state.incidentsExpanded = false;
     lastDetailMMSI = null;
     el.detail.hidden = true;
     el.detailFields.replaceChildren();
     el.pointControls.hidden = true;
     el.pastWarning.hidden = true;
     el.anomalyList.replaceChildren();
+    el.expandIncidents.hidden = true;
     el.dismissIncidents.hidden = true;
     saveState();
     renderVessels();
@@ -2205,6 +2306,7 @@
   const tabs = [
     [el.tabVessels, "vessels"],
     [el.tabFlagged, "flagged"],
+    [el.tabFlaggedLow, "flagged-low"],
     [el.tabThresholds, "thresholds"],
   ];
   tabs.forEach(([tab, id], index) => {
@@ -2220,6 +2322,11 @@
       setActiveTab(next[1]);
       next[0].focus();
     });
+  });
+
+  el.expandIncidents.addEventListener("click", () => {
+    state.incidentsExpanded = !state.incidentsExpanded;
+    renderIncidents(state.detail.anomalies || []);
   });
 
   el.slider.addEventListener("input", () => {
