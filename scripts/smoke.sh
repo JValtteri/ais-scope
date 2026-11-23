@@ -114,6 +114,11 @@ grep -q "Do not enter the optimized render on pointerdown" web/app.js
 grep -q "const overlayBoxes = new WeakMap" web/app.js
 grep -q "flagPalette" web/app.js
 grep -q 'ctx.lineJoin = "miter"' web/app.js
+grep -q "Incident stand-ins first; ships are drawn last" web/app.js
+grep -q "const margin = 24 / viewScale()" web/app.js
+grep -q "shipScale" web/app.js
+grep -q "(marker.active ? 2 : 1) / shipScale" web/app.js
+grep -q "setLineDash" web/app.js
 grep -q "min-height: 0; overflow: hidden" web/styles.css
 grep -q 'svg#map.gesturing #vessels' web/styles.css
 grep -q 'svg#map.gesturing .current-ring' web/styles.css

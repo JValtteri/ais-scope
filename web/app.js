@@ -351,7 +351,10 @@
 
   function cullOverlays() {
     const v = state.view;
-    const margin = 24 * markerScale();
+    // Culling works in viewBox units, so the margin must be derived from the
+    // viewBox-to-screen scale. markerScale() also includes the aspect-ratio
+    // compensation used for marker geometry and under-margins narrow viewports.
+    const margin = 24 / viewScale();
     const minX = v.x - margin, maxX = v.x + v.w + margin;
     const minY = v.y - margin, maxY = v.y + v.h + margin;
     const visibleFlags = [];
@@ -366,8 +369,11 @@
         if (visible && layer === el.flagged) {
           visibleFlags.push({
             node,
+            kind: node._flagKind,
             x: (x0 + box[2]) / 2, y: (y0 + box[3]) / 2,
             color: node._flagColor || FALLBACK_SHIP_COLOR,
+            points: node._flagPoints,
+            opacity: node._flagOpacity,
           });
         }
       }
@@ -418,7 +424,7 @@
     // Skip offscreen ships here instead of building objects that the draw
     // loop immediately discards; this keeps dense areas cheap to enter.
     const view = state.view;
-    const margin = 24 * markerScale();
+    const margin = 24 / viewScale();
     const minX = view.x - margin, maxX = view.x + view.w + margin;
     const minY = view.y - margin, maxY = view.y + view.h + margin;
     for (const v of filteredVessels()) {
@@ -433,9 +439,16 @@
       });
     }
     for (const flag of visibleFlaggedNodes) {
-      markers.push({
-        kind: "flag", x: flag.x, y: flag.y, color: flag.color,
-      });
+      if (flag.kind === "track" && flag.points) {
+        markers.push({
+          kind: "flagTrack", points: flag.points,
+          color: flag.color, opacity: flag.opacity ?? 0.7,
+        });
+      } else {
+        markers.push({
+          kind: "flag", x: flag.x, y: flag.y, color: flag.color,
+        });
+      }
     }
     return markers;
   }
@@ -486,85 +499,120 @@
     const offX = (r.width - v.w * scale) / 2;
     const offY = (r.height - v.h * scale) / 2;
     const toScreen = (p) => ({ x: (p.x - v.x) * scale + offX, y: (p.y - v.y) * scale + offY });
+    const baseMarkerScale = markerScale();
+
+    // Flagged tracks are dashed in the normal view. Drawing them with a screen-
+    // space dash pattern avoids the SVG dash blowup at deep zoom, and keeping
+    // them on the canvas lets all of #flagged stay hidden during a gesture.
+    if (gestureMarkers && gestureMarkers.length) {
+      const flagScale = baseMarkerScale * scale;
+      for (const marker of gestureMarkers) {
+        if (marker.kind !== "flagTrack" || !marker.points || marker.points.length < 2) continue;
+        ctx.save();
+        ctx.lineWidth = 1.6 * flagScale;
+        ctx.setLineDash([5 * flagScale, 4 * flagScale]);
+        ctx.lineJoin = "miter";
+        ctx.lineCap = "butt";
+        ctx.strokeStyle = marker.color;
+        ctx.globalAlpha = marker.opacity;
+        ctx.beginPath();
+        let started = false;
+        for (const point of marker.points) {
+          const s = toScreen(point);
+          if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+          if (!started) { ctx.moveTo(s.x, s.y); started = true; }
+          else ctx.lineTo(s.x, s.y);
+        }
+        if (started) ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Paint the selected track next. In the normal view #vessels sits above
+    // the track layers, so the gesture stand-ins must follow the same order.
+    if (state.track.length >= 2) {
+      // Keep only points that are visibly apart. During a gesture use a coarser
+      // tolerance so the path has fewer segments while frames are being painted.
+      const tolerance = el.map.classList.contains("gesturing") ? 4 : 1.2;
+      const points = [];
+      let last = null;
+      const add = (point) => {
+        if (!point) return;
+        if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= tolerance) {
+          points.push(point);
+          last = point;
+        }
+      };
+      for (const point of state.track) {
+        const lon = Number(point[0]), lat = Number(point[1]);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+        add(toScreen(project(lon, lat)));
+      }
+      // Always end exactly at the last fix, even when it was decimated away.
+      const end = state.track[state.track.length - 1];
+      const endScreen = toScreen(project(Number(end[0]), Number(end[1])));
+      if (!last || Math.hypot(endScreen.x - last.x, endScreen.y - last.y) > 0.1) {
+        points.push(endScreen);
+      }
+      if (points.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+        ctx.lineWidth = tolerance > 2 ? 1.6 : 2.6;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.strokeStyle = TRACK_COLOR;
+        ctx.globalAlpha = selectedTrackStale() ? 0.35 : 1;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
 
     if (gestureMarkers && gestureMarkers.length) {
       // Same on-screen size as the SVG ship icon: local geometry is scaled by
       // --marker-scale * 1.5 in view units, then by the viewBox-to-screen scale.
-      const shipScale = markerScale() * 1.5 * scale;
+      const shipScale = baseMarkerScale * 1.5 * scale;
+      // Incident stand-ins first; ships are drawn last, matching the SVG layer
+      // order where #vessels sits above #flagged and #track-points.
       for (const marker of gestureMarkers) {
+        if (marker.kind !== "flag") continue;
         const s = toScreen(marker);
         if (s.x < -24 || s.y < -24 || s.x > w + 24 || s.y > h + 24) continue;
-        if (marker.kind === "ship") {
-          ctx.save();
-          ctx.translate(s.x, s.y);
-          ctx.rotate((Number(marker.heading) || 0) * Math.PI / 180);
-          ctx.scale(shipScale, shipScale);
-          ctx.beginPath();
-          ctx.moveTo(SHIP_PATH[0][0], SHIP_PATH[0][1]);
-          for (let i = 1; i < SHIP_PATH.length; i++) ctx.lineTo(SHIP_PATH[i][0], SHIP_PATH[i][1]);
-          ctx.closePath();
-          ctx.globalAlpha = marker.stale ? 0.38 : 1;
-          ctx.fillStyle = marker.color;
-          ctx.fill();
-          ctx.globalAlpha = marker.stale ? 0.55 : 1;
-          // Match the SVG path's default joins/caps; round joins from the
-          // track stroke make the outline look thicker at the arrowhead.
-          ctx.lineJoin = "miter";
-          ctx.lineCap = "butt";
-          ctx.lineWidth = marker.active ? 2 : 1;
-          ctx.strokeStyle = marker.active ? "#fff" : "#06131b";
-          ctx.stroke();
-          ctx.restore();
-        } else {
-          ctx.fillStyle = marker.color;
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y - 4);
-          ctx.lineTo(s.x + 4, s.y);
-          ctx.lineTo(s.x, s.y + 4);
-          ctx.lineTo(s.x - 4, s.y);
-          ctx.closePath();
-          ctx.fill();
-        }
+        ctx.fillStyle = marker.color;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y - 4);
+        ctx.lineTo(s.x + 4, s.y);
+        ctx.lineTo(s.x, s.y + 4);
+        ctx.lineTo(s.x - 4, s.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+      for (const marker of gestureMarkers) {
+        if (marker.kind !== "ship") continue;
+        const s = toScreen(marker);
+        if (s.x < -24 || s.y < -24 || s.x > w + 24 || s.y > h + 24) continue;
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate((Number(marker.heading) || 0) * Math.PI / 180);
+        ctx.scale(shipScale, shipScale);
+        ctx.beginPath();
+        ctx.moveTo(SHIP_PATH[0][0], SHIP_PATH[0][1]);
+        for (let i = 1; i < SHIP_PATH.length; i++) ctx.lineTo(SHIP_PATH[i][0], SHIP_PATH[i][1]);
+        ctx.closePath();
+        ctx.globalAlpha = marker.stale ? 0.38 : 1;
+        ctx.fillStyle = marker.color;
+        ctx.fill();
+        ctx.globalAlpha = marker.stale ? 0.55 : 1;
+        // SVG paths use non-scaling-stroke, so their 1px outline stays 1px on
+        // screen. Divide by the canvas transform to get the same result.
+        ctx.lineJoin = "miter";
+        ctx.lineCap = "butt";
+        ctx.lineWidth = (marker.active ? 2 : 1) / shipScale;
+        ctx.strokeStyle = marker.active ? "#fff" : "#06131b";
+        ctx.stroke();
+        ctx.restore();
       }
     }
-
-    if (state.track.length < 2) return;
-
-    // Keep only points that are visibly apart. During a gesture use a coarser
-    // tolerance so the path has fewer segments while frames are being painted.
-    const tolerance = el.map.classList.contains("gesturing") ? 4 : 1.2;
-    const points = [];
-    let last = null;
-    const add = (point) => {
-      if (!point) return;
-      if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= tolerance) {
-        points.push(point);
-        last = point;
-      }
-    };
-    for (const point of state.track) {
-      const lon = Number(point[0]), lat = Number(point[1]);
-      if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
-      add(toScreen(project(lon, lat)));
-    }
-    // Always end exactly at the last fix, even when it was decimated away.
-    const end = state.track[state.track.length - 1];
-    const endScreen = toScreen(project(Number(end[0]), Number(end[1])));
-    if (!last || Math.hypot(endScreen.x - last.x, endScreen.y - last.y) > 0.1) {
-      points.push(endScreen);
-    }
-    if (points.length < 2) return;
-
-    ctx.beginPath();
-    ctx.moveTo(points[0].x, points[0].y);
-    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-    ctx.lineWidth = tolerance > 2 ? 1.6 : 2.6;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.strokeStyle = TRACK_COLOR;
-    ctx.globalAlpha = selectedTrackStale() ? 0.35 : 1;
-    ctx.stroke();
-    ctx.globalAlpha = 1;
   }
 
   // Cache the map's screen geometry for the duration of a gesture. Calling
@@ -1223,10 +1271,10 @@
     el.flagged.replaceChildren();
     for (const item of filteredFlagged()) {
       if (item.points && item.points.length > 1) {
-        const points = item.points.map((p) => {
-          const q = project(Number(p[0]), Number(p[1]));
-          return `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`;
-        }).join(" ");
+        const viewPoints = item.points.map((p) =>
+          project(Number(p[0]), Number(p[1])));
+        const points = viewPoints.map((q) =>
+          `${q.x.toFixed(coordDigits())},${q.y.toFixed(coordDigits())}`).join(" ");
         // Flagged tracks opt out of non-scaling-stroke; their CSS stroke and
         // dash lengths are multiplied by --marker-scale instead. A fixed dash
         // pattern combined with that vector effect made the browser lay out
@@ -1235,7 +1283,10 @@
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
           "data-bbox": overlayBBox(item.points),
         });
+        line._flagKind = "track";
         line._flagColor = flagColor(item.reviewed, "track");
+        line._flagPoints = viewPoints;
+        line._flagOpacity = item.reviewed ? 0.45 : 0.7;
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
           (item.reviewed ? " · reviewed" : " · pending review")));
@@ -1254,6 +1305,7 @@
           class: `flag-event${anomaly.reviewed ? " reviewed" : ""}`,
           "data-bbox": overlayBBox([pts.from, pts.to]),
         });
+        group._flagKind = "event";
         group._flagColor = flagColor(anomaly.reviewed, "event");
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",

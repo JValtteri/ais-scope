@@ -140,10 +140,13 @@ The UI has no build step, CDN, or external tiles:
   canvas bitmap is simply translated and culling is deferred to the end of the
   gesture; the heavy vessel and incident SVG layers are replaced by screen-space
   canvas ship silhouettes in their real ship-type colours, clipped to the map.
-  The current-position ring fades by opacity alone instead of animating its SVG
-  radius, and the viewBox gains precision as the zoom deepens so slow drags do
-  not quantise to screen-pixel jumps. Full detail returns shortly after the
-  gesture ends.
+  Stand-ins follow the normal layer order — flagged dashes, selected track,
+  incident markers, then ships — and use screen-space stroke widths and dash
+  patterns. Culling margins are derived from the viewBox-to-screen scale so they
+  stay correct on wide, narrow and square viewports. The current-position ring
+  fades by opacity alone instead of animating its SVG radius, and the viewBox
+  gains precision as the zoom deepens so slow drags do not quantise to
+  screen-pixel jumps. Full detail returns shortly after the gesture ends.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale
