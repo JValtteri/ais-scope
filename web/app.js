@@ -332,21 +332,47 @@
     return [minX, minY, maxX, maxY].map((n) => n.toFixed(coordDigits())).join(",");
   }
 
+  // Kept in sync by cullOverlays() so a gesture never has to walk thousands of
+  // hidden nodes again just to parse their boxes and colours.
+  let visibleFlaggedNodes = [];
+  const overlayBoxes = new WeakMap();
+
+  function parsedOverlayBox(node) {
+    let box = overlayBoxes.get(node);
+    if (!box) {
+      const raw = node.getAttribute("data-bbox");
+      if (!raw) return null;
+      box = raw.split(",").map(Number);
+      if (box.length < 4 || box.some((n) => !Number.isFinite(n))) return null;
+      overlayBoxes.set(node, box);
+    }
+    return box;
+  }
+
   function cullOverlays() {
     const v = state.view;
     const margin = 24 * markerScale();
     const minX = v.x - margin, maxX = v.x + v.w + margin;
     const minY = v.y - margin, maxY = v.y + v.h + margin;
+    const visibleFlags = [];
     for (const layer of [el.vessels, el.flagged, el.trackHits]) {
       for (const node of layer.children) {
-        const raw = node.getAttribute("data-bbox");
-        if (!raw) continue;
-        const [x0, y0, x1, y1] = raw.split(",").map(Number);
+        const box = parsedOverlayBox(node);
+        if (!box) continue;
+        const [x0, y0, x1, y1] = box;
         const visible = x1 >= minX && x0 <= maxX && y1 >= minY && y0 <= maxY;
         const display = visible ? "" : "none";
         if (node.style.display !== display) node.style.display = display;
+        if (visible && layer === el.flagged) {
+          visibleFlags.push({
+            node,
+            x: (x0 + box[2]) / 2, y: (y0 + box[3]) / 2,
+            color: node._flagColor || FALLBACK_SHIP_COLOR,
+          });
+        }
       }
     }
+    visibleFlaggedNodes = visibleFlags;
   }
 
   // The selected track is painted on a canvas. A wide SVG stroke with a
@@ -371,10 +397,33 @@
     return shipColors.get(group);
   }
 
+  // Flagged stand-ins use the same palette as the SVG layers. Resolve the CSS
+  // variables once, and store the chosen colour on each node while it is
+  // rendered, so entering a gesture never has to read thousands of DOM nodes.
+  let flagPalette = null;
+  function flagColor(reviewed, kind) {
+    if (!flagPalette) {
+      const style = getComputedStyle(document.documentElement);
+      flagPalette = {
+        track: style.getPropertyValue("--danger").trim() || "#ef7d7d",
+        event: style.getPropertyValue("--warning").trim() || "#f2b366",
+        reviewed: "#799a91",
+      };
+    }
+    return reviewed ? flagPalette.reviewed : flagPalette[kind];
+  }
+
   function buildGestureMarkers() {
     const markers = [];
+    // Skip offscreen ships here instead of building objects that the draw
+    // loop immediately discards; this keeps dense areas cheap to enter.
+    const view = state.view;
+    const margin = 24 * markerScale();
+    const minX = view.x - margin, maxX = view.x + view.w + margin;
+    const minY = view.y - margin, maxY = view.y + view.h + margin;
     for (const v of filteredVessels()) {
       const p = project(v.lon, v.lat);
+      if (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY) continue;
       markers.push({
         kind: "ship", x: p.x, y: p.y,
         color: shipTypeColor(v.ship_type_group || "unknown"),
@@ -383,28 +432,9 @@
         active: v.mmsi === state.selected,
       });
     }
-    for (const node of el.flagged.children) {
-      if (node.style.display === "none") continue;
-      const raw = node.getAttribute("data-bbox");
-      if (!raw) continue;
-      const parts = raw.split(",").map(Number);
-      if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) continue;
-      // Read the resolved colour from the real SVG shape so reviewed and
-      // incident markers keep their own colour instead of a generic dot.
-      // A flagged track is itself the shape; an incident group wraps a line
-      // and a dot, so read the colour from its first drawing child.
-      const shape = node.tagName.toLowerCase() === "polyline"
-        ? node
-        : node.querySelector("line, circle, path, polygon");
-      let color = FALLBACK_SHIP_COLOR;
-      if (shape) {
-        const style = getComputedStyle(shape);
-        const candidate = style.stroke !== "none" ? style.stroke : style.fill;
-        if (candidate && candidate !== "none") color = candidate;
-      }
+    for (const flag of visibleFlaggedNodes) {
       markers.push({
-        kind: "flag", x: (parts[0] + parts[2]) / 2, y: (parts[1] + parts[3]) / 2,
-        color,
+        kind: "flag", x: flag.x, y: flag.y, color: flag.color,
       });
     }
     return markers;
@@ -477,6 +507,10 @@
           ctx.fillStyle = marker.color;
           ctx.fill();
           ctx.globalAlpha = marker.stale ? 0.55 : 1;
+          // Match the SVG path's default joins/caps; round joins from the
+          // track stroke make the outline look thicker at the arrowhead.
+          ctx.lineJoin = "miter";
+          ctx.lineCap = "butt";
           ctx.lineWidth = marker.active ? 2 : 1;
           ctx.strokeStyle = marker.active ? "#fff" : "#06131b";
           ctx.stroke();
@@ -1201,6 +1235,7 @@
           points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
           "data-bbox": overlayBBox(item.points),
         });
+        line._flagColor = flagColor(item.reviewed, "track");
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +
           (item.reviewed ? " · reviewed" : " · pending review")));
@@ -1219,6 +1254,7 @@
           class: `flag-event${anomaly.reviewed ? " reviewed" : ""}`,
           "data-bbox": overlayBBox([pts.from, pts.to]),
         });
+        group._flagColor = flagColor(anomaly.reviewed, "event");
         group.append(svg("line", {
           x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
         }));
@@ -1243,6 +1279,7 @@
       }
     }
     renderTrackHits();
+    cullOverlays();
   }
 
   function setActiveTab(tab) {
@@ -1752,19 +1789,26 @@
   function beginGesture() {
     clearTimeout(gestureTimer);
     if (!el.map.classList.contains("gesturing")) {
-      el.map.classList.add("gesturing");
+      // Build the stand-ins before hiding the SVG layers. getComputedStyle in
+      // the builders would otherwise force a full restyle of every marker
+      // under the newly changed .gesturing rule, which is the slow part of
+      // entering the optimized render in dense views.
       gestureMarkers = buildGestureMarkers();
       drawTrackCanvas();
+      el.map.classList.add("gesturing");
     }
   }
   function endGesture() {
     clearTimeout(gestureTimer);
     gestureTimer = setTimeout(() => {
       panningCanvas = false;
+      // Decide what is visible while the layers are still hidden. Revealing
+      // them first makes Chromium lay out thousands of nodes that culling is
+      // about to hide again, which is especially costly at deep zoom.
+      cullOverlays();
       gestureMarkers = null;
       el.map.classList.remove("gesturing");
       drawTrackCanvas();
-      cullOverlays();
     }, 120);
   }
 
@@ -1780,8 +1824,11 @@
 
   el.map.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    // Do not enter the optimized render on pointerdown: hiding the marker
+    // layers before pointerup changes the click target, so a plain click on a
+    // ship never reaches its handler. Start it only when a drag or pinch
+    // actually begins.
     mapGeometry(true);
-    beginGesture();
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 1) {
       press = {
@@ -1795,6 +1842,7 @@
     // until every finger is up so the pinch cannot clear the selection.
     drag = null;
     panningCanvas = false;
+    beginGesture();
     el.map.classList.remove("dragging");
     ignoreClick = true;
     clearTimeout(suppressTimer);
@@ -1836,6 +1884,7 @@
       drag = { x: press.x, y: press.y, vx: press.vx, vy: press.vy };
       el.map.setPointerCapture(event.pointerId);
       el.map.classList.add("dragging");
+      beginGesture();
       panningCanvas = true;
     }
     const scale = viewScale();
@@ -1878,7 +1927,7 @@
       clearTimeout(suppressTimer);
       suppressTimer = setTimeout(() => { ignoreClick = false; }, 0);
     }
-    if (pointers.size === 0) endGesture();
+    if (pointers.size === 0 && el.map.classList.contains("gesturing")) endGesture();
   };
   el.map.addEventListener("pointerup", endPress);
   el.map.addEventListener("pointercancel", endPress);

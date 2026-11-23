@@ -132,13 +132,18 @@ The UI has no build step, CDN, or external tiles:
   into one per animation frame, and a small badge marks heavier map rebuilds so
   slow mobile devices stay responsive and show what is happening. The selected
   track is painted on a canvas with screen-space point decimation and no
-  decorative glow or per-point arrows. During a pan the canvas bitmap is simply
-  translated and culling is deferred to the end of the gesture; the heavy vessel
-  and incident SVG layers are replaced by screen-space canvas ship silhouettes
-  in their real ship-type colours, clipped to the map. The current-position
-  ring fades by opacity alone instead of animating its SVG radius, and the
-  viewBox gains precision as the zoom deepens so slow drags do not quantise to
-  screen-pixel jumps. Full detail returns shortly after the gesture ends.
+  decorative glow or per-point arrows. The optimized render starts only when a
+  drag or pinch actually begins, so a click still reaches the ship, flag or
+  track underneath. Its stand-ins are built and painted before the SVG layers
+  are hidden, with marker colours and boxes cached at render time, so entering
+  the mode does not force a full restyle of thousands of nodes. During a pan the
+  canvas bitmap is simply translated and culling is deferred to the end of the
+  gesture; the heavy vessel and incident SVG layers are replaced by screen-space
+  canvas ship silhouettes in their real ship-type colours, clipped to the map.
+  The current-position ring fades by opacity alone instead of animating its SVG
+  radius, and the viewBox gains precision as the zoom deepens so slow drags do
+  not quantise to screen-pixel jumps. Full detail returns shortly after the
+  gesture ends.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale

@@ -110,6 +110,10 @@ grep -q "coordDigits" web/app.js
 grep -q "shiftTrackCanvas" web/app.js
 grep -q "buildGestureMarkers" web/app.js
 grep -q "SHIP_PATH" web/app.js
+grep -q "Do not enter the optimized render on pointerdown" web/app.js
+grep -q "const overlayBoxes = new WeakMap" web/app.js
+grep -q "flagPalette" web/app.js
+grep -q 'ctx.lineJoin = "miter"' web/app.js
 grep -q "min-height: 0; overflow: hidden" web/styles.css
 grep -q 'svg#map.gesturing #vessels' web/styles.css
 grep -q 'svg#map.gesturing .current-ring' web/styles.css
