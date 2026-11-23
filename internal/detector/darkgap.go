@@ -10,7 +10,7 @@ import (
 
 const (
 	DarkGapDetector = "dark_gap"
-	DarkGapVersion  = "dark_gap-v0.1"
+	DarkGapVersion  = "dark_gap-v0.2"
 )
 
 // DarkGapConfig holds the thresholds for the "not observed while en route"
@@ -23,6 +23,8 @@ type DarkGapConfig struct {
 	MinEnrouteSOGKn       float64
 	MinProjectionErrorM   float64
 	ProjectionErrorFactor float64
+	MinSpeedDeltaKn       float64
+	TeleportSpeedKn       float64
 	CourseChangeDeg       float64
 	CourseErrorM          float64
 	MinCoverageFraction   float64
@@ -39,6 +41,8 @@ func DefaultDarkGapConfig() DarkGapConfig {
 		MinEnrouteSOGKn:       3,
 		MinProjectionErrorM:   20000,
 		ProjectionErrorFactor: 0.25,
+		MinSpeedDeltaKn:       1.5,
+		TeleportSpeedKn:       50,
 		CourseChangeDeg:       45,
 		CourseErrorM:          10000,
 		MinCoverageFraction:   0.6,
@@ -66,6 +70,12 @@ func NewDarkGap(cfg DarkGapConfig) *DarkGap {
 	}
 	if cfg.SampleStepM <= 0 {
 		cfg.SampleStepM = DefaultDarkGapConfig().SampleStepM
+	}
+	if cfg.MinSpeedDeltaKn <= 0 {
+		cfg.MinSpeedDeltaKn = DefaultDarkGapConfig().MinSpeedDeltaKn
+	}
+	if cfg.TeleportSpeedKn <= 0 {
+		cfg.TeleportSpeedKn = DefaultDarkGapConfig().TeleportSpeedKn
 	}
 	return &DarkGap{cfg: cfg}
 }
@@ -119,11 +129,20 @@ func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port Por
 			cogAfter, ok = cogAfterFix(after)
 		}
 		courseChange := math.Abs(core.Wrap180(cogAfter - cogBefore))
+		distanceM := core.DistanceM(a.Lat, a.Lon, b.Lat, b.Lon)
 		predictedM := beforeSOG / 1.9438444924406 * gap.Seconds()
 		projectedLat, projectedLon := destination(a.Lat, a.Lon, cogBefore, predictedM)
 		errorM := core.DistanceM(projectedLat, projectedLon, b.Lat, b.Lon)
 		alongM, crossM := alongCrossM(a.Lat, a.Lon, cogBefore, b.Lat, b.Lon)
-		impliedKn := core.Knots(core.DistanceM(a.Lat, a.Lon, b.Lat, b.Lon) / gap.Seconds())
+		impliedKn := core.Knots(distanceM / gap.Seconds())
+
+		// These are the course and average speed that would connect the last fix
+		// before the gap with the reappearance fix. They explain a projected-
+		// position deviation, unlike courseChange above, which is only the
+		// observed before/after COG contrast.
+		speedDeltaKn := impliedKn - beforeSOG
+		requiredCourseDelta := core.Wrap180(
+			core.BearingDeg(a.Lat, a.Lon, b.Lat, b.Lon) - cogBefore)
 
 		coverageFraction := pathCoverage(a, b, coverage, d.cfg.SampleStepM)
 		coverageOK := coverageFraction >= d.cfg.MinCoverageFraction
@@ -133,19 +152,25 @@ func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port Por
 			vmax = maxSpeedKn(d.shipType)
 		}
 		impossible := impliedKn > vmax+5
-		projectionFlag := errorM > math.Max(d.cfg.MinProjectionErrorM, d.cfg.ProjectionErrorFactor*predictedM)
+		teleport := impliedKn > d.cfg.TeleportSpeedKn
+		projectionFlag := errorM > math.Max(d.cfg.MinProjectionErrorM, d.cfg.ProjectionErrorFactor*predictedM) &&
+			math.Abs(speedDeltaKn) > d.cfg.MinSpeedDeltaKn
 		courseFlag := courseChange >= d.cfg.CourseChangeDeg && errorM > d.cfg.CourseErrorM
 
-		code := ""
+		gapCode := ""
 		switch {
 		case !coverageOK:
-			code = "GAP_UNCOVERED"
+			gapCode = "GAP_UNCOVERED"
 		case impossible:
-			code = "GAP_IMPOSSIBLE_SPEED"
+			gapCode = "GAP_IMPOSSIBLE_SPEED"
 		case projectionFlag:
-			code = "GAP_PROJECTION_DEVIATION"
+			gapCode = "GAP_PROJECTION_DEVIATION"
 		case courseFlag:
-			code = "GAP_COURSE_CHANGE"
+			gapCode = "GAP_COURSE_CHANGE"
+		}
+		code := gapCode
+		if teleport {
+			code = "TELEPORT"
 		}
 		if code == "" {
 			continue
@@ -157,6 +182,9 @@ func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port Por
 		severity := math.Min(0.95, 0.5*errorScore+0.3*gapScore+0.2*courseScore)
 		if impossible {
 			severity = math.Max(severity, 0.9)
+		}
+		if teleport {
+			severity = 0.95
 		}
 		if code == "GAP_UNCOVERED" {
 			severity = math.Min(severity, 0.3)
@@ -180,32 +208,49 @@ func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port Por
 		}
 
 		evidence := map[string]any{
-			"gap_s":                 round(gap.Seconds(), 1),
-			"from_lat":              a.Lat,
-			"from_lon":              a.Lon,
-			"to_lat":                b.Lat,
-			"to_lon":                b.Lon,
-			"projected_lat":         round(projectedLat, 6),
-			"projected_lon":         round(projectedLon, 6),
-			"projection_error_km":   round(errorM/1000, 2),
-			"along_m":               round(alongM, 1),
-			"cross_m":               round(crossM, 1),
-			"implied_avg_kn":        round(impliedKn, 2),
-			"predicted_distance_km": round(predictedM/1000, 2),
-			"sog_before_kn":         round(beforeSOG, 2),
-			"sog_after_kn":          round(afterSOG, 2),
-			"cog_before_deg":        round(cogBefore, 1),
-			"cog_after_deg":         round(cogAfter, 1),
-			"course_change_deg":     round(courseChange, 1),
-			"coverage_fraction":     round(coverageFraction, 3),
-			"coverage_ok":           coverageOK,
-			"port_stay":             berthStay,
-			"v_max_kn":              vmax,
+			"gap_s":                     round(gap.Seconds(), 1),
+			"from_lat":                  a.Lat,
+			"from_lon":                  a.Lon,
+			"to_lat":                    b.Lat,
+			"to_lon":                    b.Lon,
+			"projected_lat":             round(projectedLat, 6),
+			"projected_lon":             round(projectedLon, 6),
+			"projection_error_km":       round(errorM/1000, 2),
+			"along_m":                   round(alongM, 1),
+			"cross_m":                   round(crossM, 1),
+			"implied_avg_kn":            round(impliedKn, 2),
+			"required_speed_delta_kn":   round(speedDeltaKn, 2),
+			"required_course_delta_deg": round(requiredCourseDelta, 1),
+			"predicted_distance_km":     round(predictedM/1000, 2),
+			"sog_before_kn":             round(beforeSOG, 2),
+			"sog_after_kn":              round(afterSOG, 2),
+			"cog_before_deg":            round(cogBefore, 1),
+			"cog_after_deg":             round(cogAfter, 1),
+			"course_change_deg":         round(courseChange, 1),
+			"coverage_fraction":         round(coverageFraction, 3),
+			"coverage_ok":               coverageOK,
+			"port_stay":                 berthStay,
+			"v_max_kn":                  vmax,
+		}
+		if teleport {
+			// Keep the teleport evidence keys so the reclassified finding uses
+			// the same metadata line and map styling as ordinary jumps.
+			evidence["distance_m"] = round(distanceM, 1)
+			evidence["dt_s"] = round(gap.Seconds(), 1)
+			evidence["implied_speed_kn"] = round(impliedKn, 1)
+			evidence["teleport_from_gap"] = true
+			if gapCode != "" {
+				evidence["gap_code_before_teleport"] = gapCode
+			}
 		}
 		summary := fmt.Sprintf("Not observed for %s while underway; reappeared %.1f km from the projected position",
 			formatDuration(gap.Seconds()), errorM/1000)
 		if courseChange >= d.cfg.CourseChangeDeg {
 			summary += fmt.Sprintf(", course changed %.0f°", courseChange)
+		}
+		if teleport {
+			summary += fmt.Sprintf("; implied %.0f kn over the gap (Δ %.1f kn), treated as a teleport",
+				impliedKn, speedDeltaKn)
 		}
 		out = append(out, makeAnomaly(b.MMSI, code, DarkGapVersion, a.EventTS, b.EventTS,
 			severity, confidence, summary, evidence))

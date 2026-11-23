@@ -235,15 +235,22 @@ use the median of the last 10 min.
 projection_error_m = haversine_m(projected, reappeared)
 along_m, cross_m   = components relative to cog_before
 implied_avg_kn     = haversine_m(last_pos, reappeared) / Δt_s × 1.943844
+required_speed_delta_kn   = implied_avg_kn - sog_before_kn
+required_course_delta_deg = wrap180(bearing(last_pos, reappeared) - cog_before)
 ```
 
 **Flag if any:**
 
 ```
 A) projection_error_km > max(20, 0.25 × d_pred_km)
+   and |required_speed_delta_kn| > 1.5
 B) |wrap180(cog_after - cog_before)| ≥ 45° and projection_error_km > 10
 C) implied_avg_kn > v_max_type_kn + 5          # physically impossible
 ```
+
+A gap whose implied average speed exceeds 50 kn is emitted as `TELEPORT`
+instead of any `GAP_*` code. The gap evidence is retained, with teleport
+metadata keys added, so the reclassification remains explainable.
 
 **Coverage suppression (critical):**
 
@@ -273,15 +280,17 @@ fraction < 0.6; −0.15 if the gap is mostly explained by a known port stay.
 
 **Codes:**
 
-- `GAP_PROJECTION_DEVIATION` — the main flag.
+- `GAP_PROJECTION_DEVIATION` — the main flag, requiring a speed delta over 1.5 kn.
 - `GAP_COURSE_CHANGE` — course change alone is the strongest signal.
 - `GAP_IMPOSSIBLE_SPEED` — reappearance implies impossible average speed.
+- `TELEPORT` — reappearance implies over 50 kn, overriding the gap codes above.
 - `GAP_AT_BERTH` — suppressed/low.
 - `GAP_UNCOVERED` — suppressed/low.
 
 **Evidence:** gap start/end, duration, last fix, projected point, actual
-reappearance, projection/along/cross error, SOG/COG before/after, course change,
-coverage fraction, port proximity.
+reappearance, projection/along/cross error, SOG/COG before/after, observed course
+change, required course/speed deltas, implied average speed, coverage fraction,
+port proximity.
 
 **UI summary:** "Not observed for 3 h 12 min while underway; reappeared 61 km from
 the projected position, course changed 78°."
@@ -627,7 +636,7 @@ or "accident" in the primary label.
 | ID | Code(s) | Primary input | Key threshold | Typical severity |
 |---|---|---|---|---|
 | `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
-| `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) | 0.3–0.95 |
+| `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `TELEPORT`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) with > 1.5 kn speed delta; > 50 kn becomes teleport | 0.3–0.95 |
 | `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ type acceleration × 5 min | 0.21–0.65 |
 | `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading | ≥ 30° for ≥ 10 min | 0.35–0.95 |
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
@@ -770,6 +779,8 @@ dark_gap:
   port_buffer_km: 5
   min_projection_error_km: 20
   projection_error_ratio: 0.25
+  min_speed_delta_kn: 1.5
+  teleport_speed_kn: 50
   course_change_deg: 45
   impossible_speed_margin_kn: 5
   suppress_uncovered: true
@@ -982,6 +993,8 @@ not a determination of wrongdoing."
 | Persistent 50 km jump | `TELEPORT` high |
 | 4 h gap, straight projection, covered area | No flag (or low) |
 | 4 h gap, 60 km off projection, covered | `GAP_PROJECTION_DEVIATION` high |
+| 4 h gap, off projection but speed delta ≤ 1.5 kn | No projection deviation |
+| 4 h gap implying > 50 kn | `TELEPORT` with gap evidence |
 | 4 h gap, 60 km off projection, uncovered | Suppressed / low |
 | Gap at berth | Suppressed (`GAP_AT_BERTH`) |
 | Cargo 14 → 3 kn in 2 min, positions agree | `SPEED_DROP` medium |

@@ -1343,15 +1343,18 @@
     const toLat = num(ev.to_lat), toLon = num(ev.to_lon);
     const cog = num(ev.cog_before_deg), sog = num(ev.sog_before_kn);
     const implied = num(ev.implied_avg_kn);
-    const course = fromLat !== null && fromLon !== null && toLat !== null &&
-      toLon !== null && cog !== null
-      ? wrap180(bearingDeg(fromLat, fromLon, toLat, toLon) - cog)
-      : null;
-    return {
-      course,
-      speed: implied !== null && sog !== null ? implied - sog : null,
-      sog, implied,
-    };
+    // New evidence carries the exact detector values. Older incidents only have
+    // the inputs, so derive the same deltas from the observed endpoints.
+    const recordedCourse = num(ev.required_course_delta_deg);
+    const recordedSpeed = num(ev.required_speed_delta_kn);
+    const course = recordedCourse !== null ? recordedCourse :
+      (fromLat !== null && fromLon !== null && toLat !== null &&
+        toLon !== null && cog !== null
+        ? wrap180(bearingDeg(fromLat, fromLon, toLat, toLon) - cog)
+        : null);
+    const speed = recordedSpeed !== null ? recordedSpeed :
+      (implied !== null && sog !== null ? implied - sog : null);
+    return { course, speed, sog, implied };
   }
 
   // The compact metadata line under each incident card. Collision findings do
@@ -1362,6 +1365,8 @@
     const when = `${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)}`;
     const signed = (v, digits) => v === null ? "—" :
       `${v > 0 ? "+" : ""}${v.toFixed(digits)}`;
+    const gapSeconds = Number(ev.gap_s);
+    const gap = Number.isFinite(gapSeconds) ? fmtNum(gapSeconds / 60, 0) : "—";
     if (a.code === "SUSPECTED_COLLISION") {
       return `${when} · CPA ${fmtNum(ev.cpa_m, 0)} m · ` +
         `SOG at event ${fmtNum(ev.pre_sog_kn, 1)} kn · ` +
@@ -1369,10 +1374,15 @@
         `Δcourse ${fmtNum(ev.course_change_deg, 0)}° · ` +
         `Δslip ${fmtNum(ev.sideslip_change_deg, 0)}° · ${h(a.detector_version)}`;
     }
+    if (ev.teleport_from_gap === true) {
+      const d = gapDeltas(ev);
+      return `${when} · gap ${gap} min · ` +
+        `Δcourse ${signed(d.course, 0)}° · ` +
+        `Δspeed ${signed(d.speed, 1)} kn (${fmtNum(d.sog, 1)}→${fmtNum(d.implied, 1)} kn) · ` +
+        `${fmtNum(d.implied, 0)} kn → teleport · ${h(a.detector_version)}`;
+    }
     if (DARK_GAP_CODES.has(a.code)) {
       const d = gapDeltas(ev);
-      const gapSeconds = Number(ev.gap_s);
-      const gap = Number.isFinite(gapSeconds) ? fmtNum(gapSeconds / 60, 0) : "—";
       if (a.code === "GAP_AT_BERTH") {
         return `${when} · gap ${gap} min · alongside · ${h(a.detector_version)}`;
       }

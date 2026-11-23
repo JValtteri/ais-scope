@@ -103,6 +103,37 @@ func TestDarkGapWithNormalIntervalIsNotFlagged(t *testing.T) {
 	}
 }
 
+func TestDarkGapProjectionDeviationNeedsSpeedDelta(t *testing.T) {
+	// The reappearance is far from the eastbound projection, but the implied
+	// average speed is within 1.5 kn of the pre-gap median SOG.
+	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
+	tr = append(tr, trackMovingEast(5, 30, 4*3600, 58.2, 20.2, 12, 90)...)
+	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
+	if len(dets) != 0 {
+		t.Fatalf("small speed delta should not be flagged: %+v", dets)
+	}
+}
+
+func TestDarkGapImpliedTeleportSpeedBecomesTeleport(t *testing.T) {
+	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
+	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59, 27, 12, 90)...)
+	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
+	a := wantCode(t, dets, "TELEPORT")
+	ev := evidence(t, a)
+	if ev["implied_speed_kn"].(float64) <= 50 {
+		t.Fatalf("teleport should require > 50 kn: %v", ev)
+	}
+	if ev["teleport_from_gap"] != true || a.DetectorVersion != DarkGapVersion {
+		t.Fatalf("teleport provenance missing: %+v / %v", a, ev)
+	}
+	if math.Abs(ev["required_speed_delta_kn"].(float64)) <= 1.5 {
+		t.Fatalf("speed delta missing from evidence: %v", ev)
+	}
+	if a.Severity < 0.95 {
+		t.Fatalf("teleport severity = %.2f, want 0.95", a.Severity)
+	}
+}
+
 func TestSpeedDropIsFlagged(t *testing.T) {
 	tr := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
 		trackMovingEast(5, 30, 150, 59, 20.022, 2, 90)...)

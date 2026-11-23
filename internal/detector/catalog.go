@@ -33,6 +33,7 @@ type Band struct {
 // package's cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
+	gapCfg := DefaultDarkGapConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -52,13 +53,14 @@ func Catalog() []Category {
 		{
 			ID:      "dark_gap",
 			Name:    "Not observed while en route",
-			Codes:   []string{"GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "GAP_UNCOVERED"},
+			Codes:   []string{"GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "GAP_UNCOVERED", "TELEPORT"},
 			Status:  "active",
-			Summary: "Checks whether the position reported after a gap agrees with the last observed course and speed. Coverage is required before a gap can be treated as suspicious.",
+			Summary: "Checks whether the position reported after a gap agrees with the last observed course and speed. Coverage is required before a gap can be treated as suspicious; a gap that implies excessive speed is reported as a teleport.",
 			Thresholds: []Threshold{
 				{"Gap", "> max(15 min, 5 × local median interval)"},
 				{"En route", "median SOG ≥ 3 kn before and after"},
-				{"Projection error", "> max(20 km, 25% of predicted distance)"},
+				{"Projection error", "> max(20 km, 25% of predicted distance) and speed delta > " + num(gapCfg.MinSpeedDeltaKn) + " kn"},
+				{"Teleport reclassification", "implied speed > " + num(gapCfg.TeleportSpeedKn) + " kn"},
 				{"Course change", "≥ 45° with projection error > 10 km"},
 				{"Coverage", "≥ 0.6 of sampled path"},
 				{"Berth suppression", "SOG < 2 kn at either endpoint"},
