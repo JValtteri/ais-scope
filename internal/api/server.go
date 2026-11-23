@@ -194,7 +194,7 @@ func (s *Server) vessels(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, vesselPositionJSON(row))
+		items = append(items, vesselPositionJSON(row, at))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"at": at, "count": len(items), "items": items, "attribution": Attribution,
@@ -544,8 +544,12 @@ func vesselShipType(v *core.Vessel) map[string]any {
 	}
 }
 
-func vesselPositionJSON(row core.VesselPosition) map[string]any {
+func vesselPositionJSON(row core.VesselPosition, at time.Time) map[string]any {
 	country := core.CountryFromMMSI(row.Fix.MMSI)
+	staleS := int(at.Sub(row.Fix.EventTS).Seconds())
+	if staleS < 0 {
+		staleS = 0
+	}
 	return map[string]any{
 		"mmsi":              row.Fix.MMSI,
 		"name":              row.Vessel.Name,
@@ -562,7 +566,7 @@ func vesselPositionJSON(row core.VesselPosition) map[string]any {
 		"cog_deg":           floatOrNil(row.Fix.COG),
 		"heading_deg":       floatOrNil(row.Fix.Heading),
 		"last_seen":         row.Fix.EventTS,
-		"stale_s":           int(time.Since(row.Fix.EventTS).Seconds()),
+		"stale_s":           staleS,
 		"position_accuracy": row.Fix.PosAccuracy,
 		"source":            row.Fix.Source,
 	}

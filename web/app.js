@@ -1105,6 +1105,12 @@
     return new Date(first + (last - first) * frac).toISOString();
   }
 
+  function playheadMs() {
+    const t = selectedTime();
+    if (t) return Date.parse(t);
+    return Date.now();
+  }
+
   function updateTimeLabel() {
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
   }
@@ -1597,7 +1603,10 @@
 
   function ageMinutes(value) {
     const ts = typeof value === "number" ? value : Date.parse(value);
-    return Number.isFinite(ts) ? Math.max(0, (Date.now() - ts) / 60000) : null;
+    if (!Number.isFinite(ts)) return null;
+    const ref = playheadMs();
+    const minutes = (ref - ts) / 60000;
+    return Math.max(0, minutes);
   }
 
   function fmtAge(value) {
@@ -1807,7 +1816,8 @@
     if (vessel && Number.isFinite(vessel.stale_s)) return vessel.stale_s > STALE_SECONDS;
     const last = state.track[state.track.length - 1];
     const ts = last ? Number(last[2]) : NaN;
-    return Number.isFinite(ts) && (Date.now() - ts) / 1000 > STALE_SECONDS;
+    const ref = playheadMs();
+    return Number.isFinite(ts) && (ref - ts) / 1000 > STALE_SECONDS;
   }
 
   function renderTrack() {
