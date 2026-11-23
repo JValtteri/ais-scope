@@ -53,7 +53,16 @@
           </div>
           <div class="filter-grid">
             <label>Min speed (kn) <input id="filter-speed" type="number" min="0" step="0.5" placeholder="0"></label>
-            <label>Max location age (min) <input id="filter-max-age" type="number" min="0" step="1" placeholder="Any"></label>
+            <label>Max location age (min)
+              <select id="filter-max-age">
+                <option value="5">5 min</option>
+                <option value="10">10 min</option>
+                <option value="20">20 min</option>
+                <option value="30">30 min</option>
+                <option value="60" selected>60 min</option>
+                <option value="120">120 min</option>
+              </select>
+            </label>
             <label class="check"><input id="filter-stale" type="checkbox"> Stale only</label>
           </div>
           <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>

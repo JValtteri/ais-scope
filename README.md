@@ -116,11 +116,12 @@ The UI has no build step, CDN, or external tiles:
 
 - Pan by dragging; zoom with the wheel, a two-finger pinch, `+`/`−` buttons, or
   keyboard arrows; `0` resets the view. Manual zoom goes roughly five button
-  steps closer than the track-fit limit. Vessel markers, flags and labels keep
-  a constant screen size while zooming, so dense traffic stays readable. The
-  map view covers the whole map panel on wide and narrow windows; the excess is
-  cropped instead of leaving empty letterbox bars. The view, selected vessel,
-  and playhead position are saved in browser `localStorage`.
+  steps closer than the track-fit limit. Vessel markers, flags and labels use
+  fixed pixel sizes at every zoom and on every screen width, so dense traffic
+  stays readable on phones as well as desktops. The map view covers the whole
+  map panel on wide and narrow windows; the excess is cropped instead of
+  leaving empty letterbox bars. The view, selected vessel, and playhead
+  position are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
   outline without network access.
 - The UI checks `/health` every five seconds and whenever the browser tab
@@ -164,8 +165,9 @@ The UI has no build step, CDN, or external tiles:
   shows the vessel's position report at that time, with a warning that the fix is
   historical; the Prev/Next buttons step through the track and **Back to latest**
   returns to the current position. Details are grouped into Identity, Vessel,
-  Position report and Voyage sections in a two-column layout at every sidebar
-  width. Speed/course and coordinates lead each position report, and position
+  Position report and Voyage sections in two columns while the right-hand value
+  cells can show at least 14 characters; narrower side panels fall back to one
+  column. Speed/course and coordinates lead each position report, and position
   age turns orange past 30 minutes and red past 60 minutes. Clicking empty map
   space or pressing Esc clears the current selection.
 - Tracks with pending review flags are drawn in red; reviewed tracks stay in the
@@ -175,13 +177,16 @@ The UI has no build step, CDN, or external tiles:
   database. Dismissing does not hide old flags, but a new incident starts
   pending again. Every flagged point is drawn so geographic clustering can be
   inspected, while the review list and timeline show one entry per incident.
+  The Flagged list also shows the type of each ship's latest incident; teleport
+  incidents use the standard dashed incident-track style.
 - The **Thresholds** tab lists every documented anomaly category, its codes,
   and its threshold values. The active POC values come from the detector config;
   the other rows are marked as planned rather than presented as live rules.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,
   MMSI, flag, ship type (checkboxes with the same colour icons as the markers),
-  speed, maximum location age (minutes), staleness (> 20 min), and flagged status.
+  speed, maximum location age (5/10/20/30/60/120 min dropdown, 60 min by
+  default), staleness (> 20 min), and flagged status.
   Displayed times use the
   browser's local timezone; today's date and seconds are omitted and playhead
   ticks show only the clock time. API payloads remain UTC.

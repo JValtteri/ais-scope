@@ -24,10 +24,10 @@
   // nearby third vessel) were almost coincident, which made the map unusable.
   // Keep incident views at a scale where the dashes and markers stay legible.
   const INCIDENT_MIN_VIEW_W = 8;
-  // Markers are drawn at constant on-screen size, so incident zoom is derived
+  // Markers are drawn at a fixed pixel size, so incident zoom is derived
   // from the distance between the objects that must stay distinguishable.
-  const SHIP_MARKER_SPAN = 20;    // rendered vessel triangle, incl. 1.5x scale
-  const TRACK_DOT_DIAMETER = 6.4; // two ordinary track-point radii
+  const SHIP_MARKER_SPAN_PX = 20;    // rendered vessel triangle, incl. 1.5x scale
+  const TRACK_DOT_DIAMETER_PX = 6.4; // two ordinary track-point radii
   const INCIDENT_MAX_VIEW_W = W * 0.5;
   // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
@@ -129,7 +129,7 @@
     highlighted: null,
     activeTab: "vessels",
     filters: {
-      query: "", flag: "", types: [], minSog: null, maxAgeMin: null,
+      query: "", flag: "", types: [], minSog: null, maxAgeMin: 60,
       staleOnly: false, flaggedOnly: false,
     },
     timer: null,
@@ -199,17 +199,12 @@
     };
   }
 
-  // The viewBox magnifies markers when zoomed, so scale their local geometry by
-  // the inverse zoom. preserveAspectRatio="slice" covers the whole map element
-  // and crops the longer axis; compensate for that base scale so markers keep
-  // their original on-screen size on both wide and tall viewports.
+  // Scale local marker geometry by the inverse of the viewBox-to-screen
+  // magnification. That makes every screen-space decoration a fixed pixel size
+  // at any zoom and on any viewport, including tall/narrow screens where
+  // "slice" covers by height instead of width.
   function markerScale() {
-    const rect = mapGeometry();
-    const zoomInverse = state.view.w / W;
-    if (!rect.width || !rect.height) return zoomInverse;
-    const coverScale = Math.max(rect.width / W, rect.height / H);
-    if (coverScale <= 0) return zoomInverse;
-    return zoomInverse * (rect.width / W) / coverScale;
+    return state.view.w / mapPixelSpan();
   }
 
   function clampView() {
@@ -710,11 +705,16 @@
     }
     return mapGeom;
   }
-  function viewScale() {
+  // Screen pixels covered by the viewBox width at zoom 1. "slice" scales by
+  // the larger ratio so the viewBox covers the whole SVG viewport; the excess
+  // is clipped instead of leaving letterbox bars.
+  function mapPixelSpan() {
     const r = mapGeometry();
-    // "slice" scales by the larger ratio so the viewBox covers the whole SVG
-    // viewport; the excess is clipped instead of leaving letterbox bars.
-    return Math.max(r.width / state.view.w, r.height / state.view.h) || 1;
+    return Math.max(r.width, r.height * W / H) || W;
+  }
+
+  function viewScale() {
+    return mapPixelSpan() / state.view.w || 1;
   }
 
   // Convert a screen point into viewBox coordinates. This is the same mapping
@@ -861,8 +861,8 @@
     // of nearby traffic. The lower bound makes the pair itself span a couple of
     // marker widths; the old pairSep * 1.4 could put the view width below 0.2
     // when two AIS fixes were only metres apart.
-    const width = W * minSep / (SHIP_MARKER_SPAN * 2.5);
-    const pairWidth = W * pairSep / (SHIP_MARKER_SPAN * 2);
+    const width = minSep * mapPixelSpan() / (SHIP_MARKER_SPAN_PX * 2.5);
+    const pairWidth = pairSep * mapPixelSpan() / (SHIP_MARKER_SPAN_PX * 2);
     return { center, width: Math.max(pairWidth, Math.min(INCIDENT_MAX_VIEW_W, width)) };
   }
 
@@ -906,7 +906,7 @@
     return {
       center: trigger,
       width: Math.max(INCIDENT_MIN_VIEW_W,
-        Math.min(INCIDENT_MAX_VIEW_W, W * spacing / (TRACK_DOT_DIAMETER * 4))),
+        Math.min(INCIDENT_MAX_VIEW_W, spacing * mapPixelSpan() / (TRACK_DOT_DIAMETER_PX * 4))),
     };
   }
 
@@ -1361,6 +1361,14 @@
     };
   }
 
+  // Teleport evidence uses the standard dashed incident-track style. Other
+  // incident types keep the solid orange segment that marks the exact jump.
+  function evidenceSegmentClass(anomaly, reviewed = false) {
+    return anomaly?.code === "TELEPORT"
+      ? `flagged-track${reviewed ? " reviewed" : ""}`
+      : "flag-segment";
+  }
+
   function renderFlagged() {
     el.flagged.replaceChildren();
     for (const item of filteredFlagged()) {
@@ -1404,7 +1412,8 @@
         group._flagKind = "event";
         group._flagColor = flagColor(anomaly.reviewed, "event");
         group.append(svg("line", {
-          x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y, class: "flag-segment",
+          x1: pts.from.x, y1: pts.from.y, x2: pts.to.x, y2: pts.to.y,
+          class: evidenceSegmentClass(anomaly, anomaly.reviewed),
         }));
         // Orange trigger spot: same on-screen size as the green start-of-track
         // dot, so it marks a precise fix instead of scaling with severity.
@@ -1470,7 +1479,9 @@
         `<span class="flag">${h(item.flag_emoji)}</span> ` +
         `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
         `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
-        `<span class="flags">${flags.length} incident(s) · ${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
+        `<span class="flags">${flags.length} incident(s) · latest ` +
+        `<span class="incident-type">${h(latest?.code || "—")}</span> · ` +
+        `${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
       const choose = () => {
         if (item.mmsi === state.selected && state.track.length) {
           if (latest) {
@@ -1663,6 +1674,27 @@
     el.pointLatest.hidden = !historical;
     el.pointPrev.disabled = !hasTrack || (historical && state.selectedPoint === 0);
     el.pointNext.disabled = !historical;
+    fitDetailColumns();
+  }
+
+  // The right-hand detail column is only useful while its value cells can show
+  // at least 14 characters. Measure against a 14ch probe so the decision follows
+  // the actual sidebar width and font (a landscape tablet is the common case).
+  function fitDetailColumns() {
+    if (el.detail.hidden) return;
+    const groups = el.detailFields.querySelectorAll(".detail-group");
+    // With two rows and column-first flow, groups 2 and 3 are the right column.
+    if (groups.length < 4) return;
+    el.detailFields.classList.remove("single-column");
+    const probe = document.createElement("span");
+    probe.style.cssText = "position:absolute;visibility:hidden;width:14ch;white-space:nowrap;pointer-events:none";
+    groups[2].append(probe);
+    const needed = probe.getBoundingClientRect().width;
+    probe.remove();
+    const valueWidths = [...groups].slice(2).flatMap((group) =>
+      [...group.querySelectorAll("dd")].map((dd) => dd.clientWidth));
+    el.detailFields.classList.toggle(
+      "single-column", valueWidths.length > 0 && Math.min(...valueWidths) < needed);
   }
 
   function renderDetail(vessel, fix, track, anomalies) {
@@ -1814,7 +1846,10 @@
         Number.isFinite(Number(ev.to_lat)) && Number.isFinite(Number(ev.to_lon))) {
       const a = project(Number(ev.from_lon), Number(ev.from_lat));
       const b = project(Number(ev.to_lon), Number(ev.to_lat));
-      el.tracks.append(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "flag-segment" }));
+      el.tracks.append(svg("line", {
+        x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+        class: evidenceSegmentClass(state.highlighted),
+      }));
     }
     renderTrackPoints();
     renderTriggerSpot();
@@ -2122,6 +2157,7 @@
   window.addEventListener("resize", () => {
     mapGeom = null;
     refreshOverlays();
+    fitDetailColumns();
   });
 
   const tabs = [
@@ -2187,6 +2223,8 @@
   });
 
   // --- filters --------------------------------------------------------------
+  el.filterMaxAge.value = String(state.filters.maxAgeMin);
+
   async function applyFilters() {
     renderVessels();
     await withMapStatus("Updating map…", () => {
@@ -2208,12 +2246,12 @@
   el.filterClose.addEventListener("click", () => toggleFilterMenu(false, true));
   el.filterReset.addEventListener("click", () => {
     state.filters = {
-      query: "", flag: "", types: [], minSog: null, maxAgeMin: null,
+      query: "", flag: "", types: [], minSog: null, maxAgeMin: 60,
       staleOnly: false, flaggedOnly: false,
     };
     el.filterQuery.value = "";
     el.filterSpeed.value = "";
-    el.filterMaxAge.value = "";
+    el.filterMaxAge.value = String(state.filters.maxAgeMin);
     el.filterStale.checked = false;
     el.filterFlagged.checked = false;
     refreshFilterOptions();
@@ -2237,10 +2275,8 @@
     state.filters.minSog = el.filterSpeed.value === "" || !Number.isFinite(value) ? null : value;
     applyFilters();
   });
-  el.filterMaxAge.addEventListener("input", () => {
-    const value = Number(el.filterMaxAge.value);
-    state.filters.maxAgeMin =
-      el.filterMaxAge.value === "" || !Number.isFinite(value) || value < 0 ? null : value;
+  el.filterMaxAge.addEventListener("change", () => {
+    state.filters.maxAgeMin = Number(el.filterMaxAge.value);
     applyFilters();
   });
   el.filterStale.addEventListener("change", () => {
