@@ -146,7 +146,12 @@ The UI has no build step, CDN, or external tiles:
   stay correct on wide, narrow and square viewports. The current-position ring
   fades by opacity alone instead of animating its SVG radius, and the viewBox
   gains precision as the zoom deepens so slow drags do not quantise to
-  screen-pixel jumps. Full detail returns shortly after the gesture ends.
+  screen-pixel jumps. At deep zoom the flagged layer is clipped to the view and
+  visible track segments are rebuilt from clipped subpaths, so a long dashed
+  track cannot make the browser lay out thousands of offscreen dashes. Incident
+  focus also has a legible minimum width instead of zooming to the manual floor
+  when two AIS fixes are only metres apart. Full detail returns shortly after
+  the gesture ends.
 - Selecting a vessel on the map or in either list zooms to the tightest level
   that still shows its entire track, then centres it; **Center on vessel** in
   the detail panel repeats that framing after the map has been moved. Stale

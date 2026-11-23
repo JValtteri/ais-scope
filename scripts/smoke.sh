@@ -143,6 +143,11 @@ grep -q "STALE_SECONDS" web/app.js
 grep -q "selectTrackPoint" web/app.js
 grep -q "function deselect" web/app.js
 grep -q "MIN_VIEW_W" web/app.js
+grep -q "INCIDENT_MIN_VIEW_W" web/app.js
+grep -q "function clipSegment" web/app.js
+grep -q "function flagTrackPath" web/app.js
+grep -q 'id="view-clip"' "$TMP/index.html"
+grep -q "clip-path: url(#view-clip)" web/styles.css
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
 grep -q "related_name" web/app.js

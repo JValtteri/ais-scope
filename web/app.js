@@ -20,6 +20,10 @@
   const MAX_COORD_DIGITS = 9;
   // Auto-fitting a track keeps a little context instead of zooming to the manual limit.
   const TRACK_FIT_MIN_W = 20;
+  // Focusing an incident used to zoom to the manual floor when two fixes (or a
+  // nearby third vessel) were almost coincident, which made the map unusable.
+  // Keep incident views at a scale where the dashes and markers stay legible.
+  const INCIDENT_MIN_VIEW_W = 8;
   // Markers are drawn at constant on-screen size, so incident zoom is derived
   // from the distance between the objects that must stay distinguishable.
   const SHIP_MARKER_SPAN = 20;    // rendered vessel triangle, incl. 1.5x scale
@@ -51,6 +55,7 @@
   const el = {
     health: document.getElementById("health"),
     map: document.getElementById("map"),
+    viewClipRect: document.getElementById("view-clip-rect"),
     trackCanvas: document.getElementById("track-canvas"),
     mapStatus: document.getElementById("map-status"),
     land: document.getElementById("land"),
@@ -229,6 +234,15 @@
       const v = state.view;
       const digits = coordDigits();
       el.map.setAttribute("viewBox", `${v.x.toFixed(digits)} ${v.y.toFixed(digits)} ${v.w.toFixed(digits)} ${v.h.toFixed(digits)}`);
+      // The flagged layer is clipped to the current view so very long dashed
+      // paths do not generate an unbounded number of offscreen dashes.
+      if (el.viewClipRect) {
+        const m = 24 / viewScale();
+        el.viewClipRect.setAttribute("x", (v.x - m).toFixed(digits));
+        el.viewClipRect.setAttribute("y", (v.y - m).toFixed(digits));
+        el.viewClipRect.setAttribute("width", (v.w + 2 * m).toFixed(digits));
+        el.viewClipRect.setAttribute("height", (v.h + 2 * m).toFixed(digits));
+      }
       // While a gesture is active the marker layers are hidden and replaced by
       // canvas dots, so there is nothing for culling to reveal until it ends.
       if (!el.map.classList.contains("gesturing")) cullOverlays();
@@ -349,6 +363,31 @@
     return box;
   }
 
+  // Build the visible part of a flagged track as one or more SVG subpaths. At
+  // deep zoom the dash length shrinks with the viewBox, so a path that runs far
+  // offscreen would otherwise make the browser lay out thousands of dashes.
+  function flagTrackPath(points, minX, minY, maxX, maxY) {
+    if (!points || points.length < 2) return "";
+    const digits = coordDigits();
+    const fmt = (p) => `${p.x.toFixed(digits)},${p.y.toFixed(digits)}`;
+    const segments = [];
+    let current = null;
+    for (let i = 0; i < points.length - 1; i++) {
+      const seg = clipSegment(points[i], points[i + 1], minX, minY, maxX, maxY);
+      if (!seg) { current = null; continue; }
+      if (!current) {
+        current = [seg[0]];
+        segments.push(current);
+      } else if (Math.hypot(seg[0].x - current[current.length - 1].x,
+        seg[0].y - current[current.length - 1].y) > 0.01) {
+        current = [seg[0]];
+        segments.push(current);
+      }
+      current.push(seg[1]);
+    }
+    return segments.map((seg) => `M${seg.map(fmt).join("L")}`).join(" ");
+  }
+
   function cullOverlays() {
     const v = state.view;
     // Culling works in viewBox units, so the margin must be derived from the
@@ -357,6 +396,7 @@
     const margin = 24 / viewScale();
     const minX = v.x - margin, maxX = v.x + v.w + margin;
     const minY = v.y - margin, maxY = v.y + v.h + margin;
+    const clipTrackPoints = v.w < 100;
     const visibleFlags = [];
     for (const layer of [el.vessels, el.flagged, el.trackHits]) {
       for (const node of layer.children) {
@@ -367,6 +407,12 @@
         const display = visible ? "" : "none";
         if (node.style.display !== display) node.style.display = display;
         if (visible && layer === el.flagged) {
+          if (node._flagKind === "track" && node._flagPoints) {
+            const d = clipTrackPoints
+              ? flagTrackPath(node._flagPoints, minX, minY, maxX, maxY)
+              : node._flagFullPath;
+            if (d && node.getAttribute("d") !== d) node.setAttribute("d", d);
+          }
           visibleFlags.push({
             node,
             kind: node._flagKind,
@@ -475,6 +521,51 @@
       `translate(${canvasShift.x.toFixed(2)}px, ${canvasShift.y.toFixed(2)}px)`;
   }
 
+  // Liang-Barsky segment clip. Used before stroking canvas polylines so a track
+  // that runs far outside the viewport does not make the canvas engine lay out
+  // thousands of offscreen dashes at deep zoom.
+  function clipSegment(a, b, minX, minY, maxX, maxY) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    let t0 = 0, t1 = 1;
+    const p = [-dx, dx, -dy, dy];
+    const q = [a.x - minX, maxX - a.x, a.y - minY, maxY - a.y];
+    for (let i = 0; i < 4; i++) {
+      if (p[i] === 0) {
+        if (q[i] < 0) return null;
+        continue;
+      }
+      const r = q[i] / p[i];
+      if (p[i] < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+    return [
+      { x: a.x + t0 * dx, y: a.y + t0 * dy },
+      { x: a.x + t1 * dx, y: a.y + t1 * dy },
+    ];
+  }
+
+  function strokeClippedPolyline(ctx, points, width, height, margin = 8) {
+    const minX = -margin, minY = -margin;
+    const maxX = width + margin, maxY = height + margin;
+    ctx.beginPath();
+    let prevEnd = null;
+    for (let i = 0; i < points.length - 1; i++) {
+      const seg = clipSegment(points[i], points[i + 1], minX, minY, maxX, maxY);
+      if (!seg) { prevEnd = null; continue; }
+      if (!prevEnd || Math.hypot(seg[0].x - prevEnd.x, seg[0].y - prevEnd.y) > 0.01) {
+        ctx.moveTo(seg[0].x, seg[0].y);
+      }
+      ctx.lineTo(seg[1].x, seg[1].y);
+      prevEnd = seg[1];
+    }
+    ctx.stroke();
+  }
+
   function drawTrackCanvas() {
     if (!el.trackCanvas) return;
     const ctx = el.trackCanvas.getContext("2d");
@@ -504,10 +595,16 @@
     // Flagged tracks are dashed in the normal view. Drawing them with a screen-
     // space dash pattern avoids the SVG dash blowup at deep zoom, and keeping
     // them on the canvas lets all of #flagged stay hidden during a gesture.
+    // Clip each polyline to the visible bitmap first: at the deepest zoom an
+    // unclipped path can still be hundreds of thousands of screen pixels long,
+    // which makes the dash layout itself stall the UI.
     if (gestureMarkers && gestureMarkers.length) {
       const flagScale = baseMarkerScale * scale;
       for (const marker of gestureMarkers) {
         if (marker.kind !== "flagTrack" || !marker.points || marker.points.length < 2) continue;
+        const screenPoints = marker.points.map(toScreen)
+          .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+        if (screenPoints.length < 2) continue;
         ctx.save();
         ctx.lineWidth = 1.6 * flagScale;
         ctx.setLineDash([5 * flagScale, 4 * flagScale]);
@@ -515,15 +612,7 @@
         ctx.lineCap = "butt";
         ctx.strokeStyle = marker.color;
         ctx.globalAlpha = marker.opacity;
-        ctx.beginPath();
-        let started = false;
-        for (const point of marker.points) {
-          const s = toScreen(point);
-          if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
-          if (!started) { ctx.moveTo(s.x, s.y); started = true; }
-          else ctx.lineTo(s.x, s.y);
-        }
-        if (started) ctx.stroke();
+        strokeClippedPolyline(ctx, screenPoints, w, h);
         ctx.restore();
       }
     }
@@ -555,15 +644,12 @@
         points.push(endScreen);
       }
       if (points.length >= 2) {
-        ctx.beginPath();
-        ctx.moveTo(points[0].x, points[0].y);
-        for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
         ctx.lineWidth = tolerance > 2 ? 1.6 : 2.6;
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
         ctx.strokeStyle = TRACK_COLOR;
         ctx.globalAlpha = selectedTrackStale() ? 0.35 : 1;
-        ctx.stroke();
+        strokeClippedPolyline(ctx, points, w, h);
         ctx.globalAlpha = 1;
       }
     }
@@ -740,7 +826,7 @@
     const target = anomaly.code === "SUSPECTED_COLLISION"
       ? collisionFocus(anomaly, pts.to)
       : trackFocus(pts.to);
-    if (target) focusProjected(target.center, target.width);
+    if (target) focusProjected(target.center, Math.max(INCIDENT_MIN_VIEW_W, target.width));
     else focusOn(Number(anomaly.evidence.to_lat), Number(anomaly.evidence.to_lon), 0.25);
   }
 
@@ -772,10 +858,12 @@
       minSep = Math.min(minSep, Math.hypot(p.x - a.x, p.y - a.y), Math.hypot(p.x - b.x, p.y - b.y));
     }
     // 2.5 ship widths of clearance keeps both subjects clear of each other and
-    // of nearby traffic; the lower bound keeps both inside the view even when
-    // a third ship sits between them.
+    // of nearby traffic. The lower bound makes the pair itself span a couple of
+    // marker widths; the old pairSep * 1.4 could put the view width below 0.2
+    // when two AIS fixes were only metres apart.
     const width = W * minSep / (SHIP_MARKER_SPAN * 2.5);
-    return { center, width: Math.max(pairSep * 1.4, Math.min(INCIDENT_MAX_VIEW_W, width)) };
+    const pairWidth = W * pairSep / (SHIP_MARKER_SPAN * 2);
+    return { center, width: Math.max(pairWidth, Math.min(INCIDENT_MAX_VIEW_W, width)) };
   }
 
   function fixNearTime(points, isoTime) {
@@ -813,7 +901,13 @@
       }
     }
     if (!Number.isFinite(spacing)) return null;
-    return { center: trigger, width: Math.min(INCIDENT_MAX_VIEW_W, W * spacing / (TRACK_DOT_DIAMETER * 4)) };
+    // Duplicate or metre-spaced fixes must not force a map-wide zoom. The
+    // incident floor in focusIncident() applies as well.
+    return {
+      center: trigger,
+      width: Math.max(INCIDENT_MIN_VIEW_W,
+        Math.min(INCIDENT_MAX_VIEW_W, W * spacing / (TRACK_DOT_DIAMETER * 4))),
+    };
   }
 
   // --- SVG helpers ----------------------------------------------------------
@@ -1278,14 +1372,16 @@
         // Flagged tracks opt out of non-scaling-stroke; their CSS stroke and
         // dash lengths are multiplied by --marker-scale instead. A fixed dash
         // pattern combined with that vector effect made the browser lay out
-        // more and more dashes the further the viewBox was zoomed in.
-        const line = svg("polyline", {
-          points, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
+        // more and more dashes the further the viewBox was zoomed in. cullOverlays()
+        // replaces this full path with just its visible segments when zoomed in.
+        const line = svg("path", {
+          d: `M${points}`, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
           "data-bbox": overlayBBox(item.points),
         });
         line._flagKind = "track";
         line._flagColor = flagColor(item.reviewed, "track");
         line._flagPoints = viewPoints;
+        line._flagFullPath = `M${points}`;
         line._flagOpacity = item.reviewed ? 0.45 : 0.7;
         line.append(svg("title", {},
           `${item.flag_emoji} ${item.name || item.mmsi} — ${incidentsOf(item).length} incident(s)` +

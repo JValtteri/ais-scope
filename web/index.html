@@ -66,6 +66,14 @@
         <div class="map-stage">
           <svg id="map" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid meet" tabindex="0"
                role="img" aria-label="Map of stored AIS positions in the Baltic bounding box. Drag to pan, scroll or pinch to zoom.">
+            <defs>
+              <!-- Keep long dashed flagged tracks from generating thousands of
+                   offscreen dashes when the viewBox is very small. The rect is
+                   updated together with the viewBox in applyView(). -->
+              <clipPath id="view-clip" clipPathUnits="userSpaceOnUse">
+                <rect id="view-clip-rect" x="0" y="0" width="800" height="600" />
+              </clipPath>
+            </defs>
             <g id="grid"></g>
             <g id="land"></g>
             <g id="cities"></g>
