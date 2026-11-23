@@ -16,6 +16,7 @@ type Batch struct {
 	Identity   *Identity
 	Correlated *CorrelatedJumps
 	Collision  *SuspectedCollision
+	Encounter  *Encounter
 	Teleport   Teleport
 
 	seen map[string]bool
@@ -26,6 +27,7 @@ func NewDefaultBatch() *Batch {
 		Identity:   NewIdentity(DefaultIdentityConfig()),
 		Correlated: NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()),
 		Collision:  NewSuspectedCollision(DefaultCollisionConfig()),
+		Encounter:  NewEncounter(DefaultEncounterConfig()),
 		Teleport:   NewTeleport(DefaultTeleportConfig()),
 		seen:       map[string]bool{},
 	}
@@ -49,7 +51,11 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		}
 	}
 	out = append(out, b.Correlated.EvaluateAnomalies(teleports)...)
-	out = append(out, b.Collision.EvaluateCandidates(tracks)...)
+	collisions := b.Collision.EvaluateCandidates(tracks)
+	out = append(out, collisions...)
+	if b.Encounter != nil {
+		out = append(out, b.Encounter.EvaluateCandidates(tracks, NoPort, HarbourDistanceM, collisions)...)
+	}
 
 	unique := []core.Anomaly{}
 	for _, a := range out {
@@ -68,47 +74,67 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 // an all-pairs scan. The cell size covers the movement allowed in a pair
 // window, so a close approach cannot be missed by the bucket boundary.
 func (d *SuspectedCollision) EvaluateCandidates(tracks map[int64][]core.Fix) []core.Anomaly {
-	const cellM = 20000.0
-	cells := map[[2]int][]int64{}
-	latest := map[int64]core.Fix{}
+	out := []core.Anomaly{}
+	for _, pair := range nearbyPairs(tracks, pairCellM) {
+		out = append(out, d.EvaluatePair(tracks[pair[0]], tracks[pair[1]], Covered, NoPort)...)
+	}
+	return out
+}
+
+// pairCellM is the spatial bucket size shared by the pair detectors. A vessel
+// cannot move far enough inside a pair window to meet another vessel outside
+// the neighbouring buckets.
+const pairCellM = 20000.0
+
+// nearbyPairs returns each candidate pair once, ordered by MMSI. Both pair
+// detectors use it so they see the same fleet window without an all-pairs scan.
+// Every fix is bucketed, not just the latest one: an encounter can end long
+// before the newest position, and both ships may have moved away by then.
+func nearbyPairs(tracks map[int64][]core.Fix, cellM float64) [][2]int64 {
+	cells := map[[2]int]map[int64]bool{}
 	ids := []int64{}
 	for mmsi, fixes := range tracks {
 		if len(fixes) == 0 || mmsi == 0 {
 			continue
 		}
-		sorted := sortedFixes(fixes)
-		latest[mmsi] = sorted[len(sorted)-1]
 		ids = append(ids, mmsi)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
-		f := latest[id]
-		cell := [2]int{int(math.Floor(f.Lat / (cellM / 111320))), int(math.Floor(f.Lon / (cellM / 111320 / math.Cos(f.Lat*math.Pi/180))))}
-		cells[cell] = append(cells[cell], id)
+		for _, f := range tracks[id] {
+			cell := [2]int{
+				int(math.Floor(f.Lat / (cellM / 111320))),
+				int(math.Floor(f.Lon / (cellM / 111320 / math.Cos(f.Lat*math.Pi/180)))),
+			}
+			if cells[cell] == nil {
+				cells[cell] = map[int64]bool{}
+			}
+			cells[cell][id] = true
+		}
 	}
-	out := []core.Anomaly{}
+	out := [][2]int64{}
 	visited := map[[2]int64]bool{}
 	for cell, idsInCell := range cells {
 		for dx := -1; dx <= 1; dx++ {
 			for dy := -1; dy <= 1; dy++ {
-				other := cells[[2]int{cell[0] + dx, cell[1] + dy}]
-				for _, a := range idsInCell {
-					for _, b := range other {
+				for a := range idsInCell {
+					for b := range cells[[2]int{cell[0] + dx, cell[1] + dy}] {
 						if a >= b || visited[[2]int64{a, b}] {
 							continue
 						}
 						visited[[2]int64{a, b}] = true
-						// Reject pairs that could not have met anywhere in the
-						// pair window before running the more expensive scan.
-						if core.DistanceM(latest[a].Lat, latest[a].Lon, latest[b].Lat, latest[b].Lon) > 4*cellM {
-							continue
-						}
-						out = append(out, d.EvaluatePair(tracks[a], tracks[b], Covered, NoPort)...)
+						out = append(out, [2]int64{a, b})
 					}
 				}
 			}
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
 	return out
 }
 

@@ -320,7 +320,12 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .anomaly-list li { padding: .5rem 0; border-top: 1px solid var(--line); cursor: pointer; }
 .anomaly-list li:hover { background: var(--panel-2); }
 .anomaly-list .code { color: var(--warning); font-weight: 600; }
-.anomaly-list .related-vessel { color: var(--warning); font-size: .82rem; }
+.anomaly-list .related-vessel {
+  display: inline; margin: 0; padding: 0; border: 0; background: none;
+  color: var(--warning); font: inherit; font-size: .82rem; cursor: pointer;
+  text-decoration: underline; text-underline-offset: .15em;
+}
+.anomaly-list .related-vessel:hover { color: var(--text); }
 .anomaly-list .evidence { color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums; }
 .attribution { color: var(--muted); font-size: .78rem; }
 

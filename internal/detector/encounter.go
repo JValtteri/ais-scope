@@ -1,0 +1,436 @@
+package detector
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"time"
+
+	"ais-scope/internal/core"
+)
+
+const (
+	EncounterDetector = "encounter"
+	EncounterVersion  = "encounter-v0.1"
+	EncounterCode     = "ENCOUNTER"
+)
+
+// EncounterConfig describes a benign low-speed meeting: two ships stay within
+// closeRange for closeFor, then separate beyond farRange for farFor. The whole
+// encounter has to happen away from harbour and below maxSOG.
+type EncounterConfig struct {
+	PairWindow       time.Duration
+	SampleStep       time.Duration
+	MaxFixGap        time.Duration
+	MinHarbourDistM  float64
+	CloseDistanceM   float64
+	MinCloseDuration time.Duration
+	EndDistanceM     float64
+	MinEndDuration   time.Duration
+	MaxSOGKn         float64
+}
+
+func DefaultEncounterConfig() EncounterConfig {
+	return EncounterConfig{
+		PairWindow:       2 * time.Hour,
+		SampleStep:       30 * time.Second,
+		MaxFixGap:        5 * time.Minute,
+		MinHarbourDistM:  5000,
+		CloseDistanceM:   100,
+		MinCloseDuration: 15 * time.Minute,
+		EndDistanceM:     500,
+		MinEndDuration:   45 * time.Minute,
+		MaxSOGKn:         5,
+	}
+}
+
+type encounterID struct {
+	pair       [2]int64
+	closeStart int64 // rounded to a minute so resampling does not re-emit
+}
+
+// Encounter is the cross-vessel detector for low-speed meetings that are not
+// collisions. It keeps just enough state to emit one finding per encounter and
+// to remember CPA times of collisions that must suppress an encounter.
+type Encounter struct {
+	cfg           EncounterConfig
+	emitted       map[encounterID]bool
+	collisionCPAs map[[2]int64][]time.Time
+}
+
+func NewEncounter(cfg EncounterConfig) *Encounter {
+	def := DefaultEncounterConfig()
+	if cfg.PairWindow <= 0 {
+		cfg.PairWindow = def.PairWindow
+	}
+	if cfg.SampleStep <= 0 {
+		cfg.SampleStep = def.SampleStep
+	}
+	if cfg.MaxFixGap <= 0 {
+		cfg.MaxFixGap = def.MaxFixGap
+	}
+	if cfg.MinHarbourDistM <= 0 {
+		cfg.MinHarbourDistM = def.MinHarbourDistM
+	}
+	if cfg.CloseDistanceM <= 0 {
+		cfg.CloseDistanceM = def.CloseDistanceM
+	}
+	if cfg.MinCloseDuration <= 0 {
+		cfg.MinCloseDuration = def.MinCloseDuration
+	}
+	if cfg.EndDistanceM <= 0 {
+		cfg.EndDistanceM = def.EndDistanceM
+	}
+	if cfg.MinEndDuration <= 0 {
+		cfg.MinEndDuration = def.MinEndDuration
+	}
+	if cfg.MaxSOGKn <= 0 {
+		cfg.MaxSOGKn = def.MaxSOGKn
+	}
+	return &Encounter{
+		cfg:           cfg,
+		emitted:       map[encounterID]bool{},
+		collisionCPAs: map[[2]int64][]time.Time{},
+	}
+}
+
+// EvaluateCandidates runs the encounter detector over the same spatial pairs
+// as the collision detector. Collisions from the current snapshot are recorded
+// before evaluation so a close approach already explained as a collision is
+// never also reported as an encounter.
+func (e *Encounter) EvaluateCandidates(tracks map[int64][]core.Fix, port PortFunc, harbour HarbourFunc, collisions []core.Anomaly) []core.Anomaly {
+	if harbour == nil {
+		harbour = HarbourDistanceM
+	}
+	for _, a := range collisions {
+		e.RecordCollision(a)
+	}
+	e.prune(latestFixTime(tracks).Add(-24 * time.Hour))
+	out := []core.Anomaly{}
+	for _, pair := range nearbyPairs(tracks, pairCellM) {
+		out = append(out, e.EvaluatePair(tracks[pair[0]], tracks[pair[1]], port, harbour)...)
+	}
+	return out
+}
+
+// prune bounds the detector's memory. A day is far longer than the two-hour
+// encounter window, so dropping older ids cannot re-emit a live encounter.
+func (e *Encounter) prune(before time.Time) {
+	for id := range e.emitted {
+		if time.Unix(id.closeStart*60, 0).Before(before) {
+			delete(e.emitted, id)
+		}
+	}
+	for pair, times := range e.collisionCPAs {
+		kept := times[:0]
+		for _, at := range times {
+			if !at.Before(before) {
+				kept = append(kept, at)
+			}
+		}
+		if len(kept) == 0 {
+			delete(e.collisionCPAs, pair)
+		} else {
+			e.collisionCPAs[pair] = kept
+		}
+	}
+}
+
+func latestFixTime(tracks map[int64][]core.Fix) time.Time {
+	var latest time.Time
+	for _, fixes := range tracks {
+		for _, f := range fixes {
+			if f.EventTS.After(latest) {
+				latest = f.EventTS
+			}
+		}
+	}
+	return latest
+}
+
+// RecordCollision remembers the CPA of a collision finding. A collision that
+// was already reported in an earlier snapshot still has to suppress a later
+// encounter finding for the same close approach.
+func (e *Encounter) RecordCollision(a core.Anomaly) {
+	pair := anomalyPair(a)
+	if pair[0] == 0 || pair[1] == 0 {
+		return
+	}
+	var evidence struct {
+		CPATime string `json:"cpa_time"`
+	}
+	if err := json.Unmarshal(a.Evidence, &evidence); err != nil || evidence.CPATime == "" {
+		return
+	}
+	at, err := time.Parse(time.RFC3339, evidence.CPATime)
+	if err != nil {
+		return
+	}
+	for _, seen := range e.collisionCPAs[pair] {
+		if seen.Equal(at) {
+			return
+		}
+	}
+	e.collisionCPAs[pair] = append(e.collisionCPAs[pair], at)
+}
+
+func anomalyPair(a core.Anomaly) [2]int64 {
+	low, high := a.MMSI, a.RelatedMMSI
+	if low == 0 || high == 0 {
+		return [2]int64{0, 0}
+	}
+	if high < low {
+		low, high = high, low
+	}
+	return [2]int64{low, high}
+}
+
+// EvaluatePair compares two vessel tracks. It returns a finding only after the
+// full encounter, including the sustained separation that ends it, is present
+// in the supplied window.
+func (e *Encounter) EvaluatePair(a, b []core.Fix, port PortFunc, harbour HarbourFunc) []core.Anomaly {
+	if harbour == nil {
+		harbour = HarbourDistanceM
+	}
+	aTrack, bTrack := sortedFixes(a), sortedFixes(b)
+	if len(aTrack) < 2 || len(bTrack) < 2 {
+		return nil
+	}
+	lowMMSI, highMMSI := aTrack[0].MMSI, bTrack[0].MMSI
+	pair := [2]int64{lowMMSI, highMMSI}
+	if highMMSI < lowMMSI {
+		pair[0], pair[1] = highMMSI, lowMMSI
+		lowTrack, highTrack := bTrack, aTrack
+		aTrack, bTrack = lowTrack, highTrack
+	}
+	latest := aTrack[len(aTrack)-1].EventTS
+	if bTrack[len(bTrack)-1].EventTS.After(latest) {
+		latest = bTrack[len(bTrack)-1].EventTS
+	}
+	start := latest.Add(-e.cfg.PairWindow)
+	aTrack = fixesInWindow(aTrack, start, latest)
+	bTrack = fixesInWindow(bTrack, start, latest)
+	samples := encounterSamples(aTrack, bTrack, e.cfg)
+	if len(samples) < 2 {
+		return nil
+	}
+
+	closeOK := func(s encounterSample) bool {
+		return s.ok && s.distanceM <= e.cfg.CloseDistanceM &&
+			s.sogA < e.cfg.MaxSOGKn && s.sogB < e.cfg.MaxSOGKn
+	}
+	farOK := func(s encounterSample) bool {
+		return s.ok && s.distanceM > e.cfg.EndDistanceM
+	}
+	for i := 0; i < len(samples); {
+		if !closeOK(samples[i]) {
+			i++
+			continue
+		}
+		closeEnd := i + 1
+		for closeEnd < len(samples) && closeOK(samples[closeEnd]) {
+			closeEnd++
+		}
+		closeFor := samples[closeEnd-1].at.Sub(samples[i].at)
+		if closeFor >= e.cfg.MinCloseDuration {
+			if finding := e.maybeFinding(pair, samples, i, closeEnd, farOK, port, harbour); finding != nil {
+				return []core.Anomaly{*finding}
+			}
+		}
+		i = closeEnd
+	}
+	return nil
+}
+
+func (e *Encounter) maybeFinding(pair [2]int64, samples []encounterSample, closeStart, closeEnd int,
+	farOK func(encounterSample) bool, port PortFunc, harbour HarbourFunc) *core.Anomaly {
+	sepStart := -1
+	sepEnd := -1
+	for i := closeEnd; i < len(samples); {
+		if !farOK(samples[i]) {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(samples) && farOK(samples[end]) {
+			end++
+		}
+		if samples[end-1].at.Sub(samples[i].at) >= e.cfg.MinEndDuration {
+			sepStart, sepEnd = i, end
+			break
+		}
+		i = end
+	}
+	if sepStart < 0 {
+		return nil
+	}
+	// Every sample from first contact to sustained separation must show both
+	// ships below the speed limit and away from harbour. A coverage gap or a
+	// single faster report makes the low-speed claim unsupported.
+	minHarbour := math.Inf(1)
+	hasHarbour := false
+	maxSOG := 0.0
+	for i := closeStart; i < sepStart; i++ {
+		s := samples[i]
+		if !s.ok || s.sogA >= e.cfg.MaxSOGKn || s.sogB >= e.cfg.MaxSOGKn {
+			return nil
+		}
+		if port != nil && (port(s.latA, s.lonA, s.at) || port(s.latB, s.lonB, s.at)) {
+			return nil
+		}
+		for _, d := range []float64{harbour(s.latA, s.lonA, s.at), harbour(s.latB, s.lonB, s.at)} {
+			if !math.IsInf(d, 0) {
+				hasHarbour = true
+				minHarbour = math.Min(minHarbour, d)
+			}
+		}
+		maxSOG = mathMax(maxSOG, mathMax(s.sogA, s.sogB))
+	}
+	if hasHarbour && minHarbour < e.cfg.MinHarbourDistM {
+		return nil
+	}
+
+	startedAt := samples[closeStart].at
+	endedAt := samples[sepStart].at.Add(e.cfg.MinEndDuration)
+	// A collision at the same time explains the close approach; report it as
+	// a collision instead of an encounter.
+	for _, cpa := range e.collisionCPAs[pair] {
+		if !cpa.Before(startedAt.Add(-5*time.Minute)) && !cpa.After(endedAt.Add(5*time.Minute)) {
+			return nil
+		}
+	}
+	id := encounterID{pair: pair, closeStart: startedAt.Unix() / 60}
+	if e.emitted[id] {
+		return nil
+	}
+	e.emitted[id] = true
+
+	last := endedAt
+	if len(samples) > 0 && samples[len(samples)-1].at.After(last) {
+		last = samples[len(samples)-1].at
+	}
+	first := samples[closeStart]
+	lat, lon := midpointPositions(first.latA, first.lonA, first.latB, first.lonB)
+	closeFor := samples[closeEnd-1].at.Sub(startedAt)
+	sepFor := samples[sepEnd-1].at.Sub(samples[sepStart].at)
+	harbourDistance := any("unknown")
+	harbourSummary := "unknown distance to harbour"
+	if hasHarbour {
+		harbourDistance = round(minHarbour, 0)
+		harbourSummary = fmt.Sprintf("%.1f km from harbour", minHarbour/1000)
+	}
+	evidence := map[string]any{
+		"mmsi":                    pair[0],
+		"related_mmsi":            pair[1],
+		"close_distance_m":        e.cfg.CloseDistanceM,
+		"close_duration_min":      round(closeFor.Minutes(), 1),
+		"end_distance_m":          e.cfg.EndDistanceM,
+		"separation_duration_min": round(sepFor.Minutes(), 1),
+		"max_sog_kn":              round(maxSOG, 2),
+		"harbour_distance_m":      harbourDistance,
+		"encounter_ended_at":      endedAt.UTC().Format(time.RFC3339),
+		"separation_started_at":   samples[sepStart].at.UTC().Format(time.RFC3339),
+		"both_tracks":             []int64{pair[0], pair[1]},
+		"label":                   "Encounter",
+		"caveat":                  "Two vessels stayed close at low speed away from harbour; AIS does not indicate contact",
+	}
+	anchorEvidence(evidence, lat, lon, lat, lon)
+	summary := fmt.Sprintf("Two vessels stayed within %.0f m for %.0f min at under %.0f kn, %s",
+		e.cfg.CloseDistanceM, closeFor.Minutes(), e.cfg.MaxSOGKn, harbourSummary)
+	a := makeAnomaly(pair[0], EncounterCode, EncounterVersion, startedAt, last,
+		0.35, 0.6, summary, evidence)
+	a.RelatedMMSI = pair[1]
+	return &a
+}
+
+type encounterSample struct {
+	at        time.Time
+	distanceM float64
+	sogA      float64
+	sogB      float64
+	latA      float64
+	lonA      float64
+	latB      float64
+	lonB      float64
+	ok        bool
+}
+
+func encounterSamples(a, b []core.Fix, cfg EncounterConfig) []encounterSample {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	first := a[0].EventTS
+	if b[0].EventTS.After(first) {
+		first = b[0].EventTS
+	}
+	last := a[len(a)-1].EventTS
+	if b[len(b)-1].EventTS.Before(last) {
+		last = b[len(b)-1].EventTS
+	}
+	if last.Before(first) {
+		return nil
+	}
+	out := []encounterSample{}
+	for at := first; !at.After(last); at = at.Add(cfg.SampleStep) {
+		prevA, nextA, okA := bracketFix(a, at)
+		prevB, nextB, okB := bracketFix(b, at)
+		if !okA || !okB || nextA.EventTS.Sub(prevA.EventTS) > cfg.MaxFixGap ||
+			nextB.EventTS.Sub(prevB.EventTS) > cfg.MaxFixGap {
+			out = append(out, encounterSample{at: at})
+			continue
+		}
+		sogA, hasSogA := interpolateSOG(prevA, nextA, at)
+		sogB, hasSogB := interpolateSOG(prevB, nextB, at)
+		pa := interpolate(prevA, nextA, at)
+		pb := interpolate(prevB, nextB, at)
+		out = append(out, encounterSample{
+			at: at, distanceM: core.DistanceM(pa.Lat, pa.Lon, pb.Lat, pb.Lon),
+			sogA: sogA, sogB: sogB, latA: pa.Lat, lonA: pa.Lon, latB: pb.Lat, lonB: pb.Lon,
+			ok: hasSogA && hasSogB,
+		})
+	}
+	return out
+}
+
+func fixesInWindow(track []core.Fix, start, end time.Time) []core.Fix {
+	out := []core.Fix{}
+	for _, f := range track {
+		if !f.EventTS.Before(start) && !f.EventTS.After(end) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func bracketFix(track []core.Fix, at time.Time) (core.Fix, core.Fix, bool) {
+	if len(track) == 0 || at.Before(track[0].EventTS) || at.After(track[len(track)-1].EventTS) {
+		return core.Fix{}, core.Fix{}, false
+	}
+	i := sort.Search(len(track), func(i int) bool { return !track[i].EventTS.Before(at) })
+	if i == 0 {
+		return track[0], track[0], true
+	}
+	if i == len(track) {
+		return track[len(track)-1], track[len(track)-1], true
+	}
+	return track[i-1], track[i], true
+}
+
+func interpolateSOG(a, b core.Fix, at time.Time) (float64, bool) {
+	sogA, okA := sogValue(a)
+	sogB, okB := sogValue(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	dt := b.EventTS.Sub(a.EventTS).Seconds()
+	if dt <= 0 {
+		return sogA, true
+	}
+	fraction := clamp(at.Sub(a.EventTS).Seconds()/dt, 0, 1)
+	return sogA + (sogB-sogA)*fraction, true
+}
+
+func midpointPositions(latA, lonA, latB, lonB float64) (float64, float64) {
+	return (latA + latB) / 2, lonA + core.Wrap180(lonB-lonA)/2
+}

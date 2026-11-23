@@ -89,15 +89,15 @@ func TestDetectorCatalog(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("detectors = %d %+v", code, body)
 	}
-	if body["count"] != float64(9) {
+	if body["count"] != float64(10) {
 		t.Fatalf("category count = %v", body["count"])
 	}
 	active, ok := body["active"].([]any)
-	if !ok || len(active) != 9 || active[0] != detector.TeleportDetector {
+	if !ok || len(active) != 10 || active[0] != detector.TeleportDetector {
 		t.Fatalf("active detectors = %v", body["active"])
 	}
 	items, ok := body["items"].([]any)
-	if !ok || len(items) != 9 {
+	if !ok || len(items) != 10 {
 		t.Fatalf("items = %v", body["items"])
 	}
 	teleport := items[0].(map[string]any)

@@ -35,6 +35,9 @@ const (
 	// DefaultFlagInterval is the minimum time between stored fixes for the
 	// same repeated flag.
 	DefaultFlagInterval = 5 * time.Minute
+	// DefaultAnomalyCooldown is the quiet period required before a teleport or
+	// simultaneous-position finding can trigger again for the same vessel.
+	DefaultAnomalyCooldown = 60 * time.Minute
 
 	approxFixOverhead     = 192
 	approxAnomalyOverhead = 256
@@ -47,20 +50,22 @@ const (
 // Config controls storage resolution and the RAM budget. Zero values use the
 // defaults so callers can supply a partially filled config.
 type Config struct {
-	MaxRAMBytes    int64
-	MaxTracks      int
-	NormalInterval time.Duration
-	FlagInterval   time.Duration
-	Source         string
+	MaxRAMBytes     int64
+	MaxTracks       int
+	NormalInterval  time.Duration
+	FlagInterval    time.Duration
+	AnomalyCooldown time.Duration
+	Source          string
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MaxRAMBytes:    DefaultMaxRAMBytes,
-		MaxTracks:      DefaultMaxTracks,
-		NormalInterval: DefaultNormalInterval,
-		FlagInterval:   DefaultFlagInterval,
-		Source:         "digitraffic",
+		MaxRAMBytes:     DefaultMaxRAMBytes,
+		MaxTracks:       DefaultMaxTracks,
+		NormalInterval:  DefaultNormalInterval,
+		FlagInterval:    DefaultFlagInterval,
+		AnomalyCooldown: DefaultAnomalyCooldown,
+		Source:          "digitraffic",
 	}
 }
 
@@ -77,6 +82,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.FlagInterval <= 0 {
 		c.FlagInterval = def.FlagInterval
+	}
+	if c.AnomalyCooldown <= 0 {
+		c.AnomalyCooldown = def.AnomalyCooldown
 	}
 	if c.Source == "" {
 		c.Source = def.Source
@@ -168,6 +176,11 @@ type Buffer struct {
 	currentIncident map[int64]int64
 	cleanSince      map[int64]bool
 	flagged         map[int64]bool
+	// lastAnomalyAt is the newest emitted finding for a vessel. cooldown is
+	// set by a teleport or simultaneous-position finding and cleared only after
+	// a full quiet period with no emitted findings.
+	lastAnomalyAt map[int64]time.Time
+	cooldown      map[int64]bool
 
 	anomalies   []core.Anomaly
 	incidentSeq int64
@@ -202,6 +215,8 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 		currentIncident: map[int64]int64{},
 		cleanSince:      map[int64]bool{},
 		flagged:         map[int64]bool{},
+		lastAnomalyAt:   map[int64]time.Time{},
+		cooldown:        map[int64]bool{},
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -242,6 +257,8 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.currentIncident = map[int64]int64{}
 	b.cleanSince = map[int64]bool{}
 	b.flagged = map[int64]bool{}
+	b.lastAnomalyAt = map[int64]time.Time{}
+	b.cooldown = map[int64]bool{}
 	b.anomalies = nil
 	b.incidentSeq = 0
 	b.ramBytes = 0
@@ -264,6 +281,16 @@ func (b *Buffer) Load(ctx context.Context) error {
 		b.flagged[a.MMSI] = true
 		if id := b.currentIncident[a.MMSI]; a.IncidentID > id {
 			b.currentIncident[a.MMSI] = a.IncidentID
+		}
+		ended := a.EndedAt
+		if ended.Before(a.StartedAt) {
+			ended = a.StartedAt
+		}
+		if last, ok := b.lastAnomalyAt[a.MMSI]; !ok || ended.After(last) {
+			b.lastAnomalyAt[a.MMSI] = ended
+		}
+		if cooldownKey(a) != "" {
+			b.cooldown[a.MMSI] = true
 		}
 	}
 
@@ -428,6 +455,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 			found = append(found, a)
 		}
 	}
+	found = b.applyCooldown(mmsi, found, f.EventTS)
 	result.Anomalies = len(found)
 
 	codes := []string{}
@@ -519,6 +547,54 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	b.recent[mmsi] = window
 	b.enforceLimitLocked()
 	return result, nil
+}
+
+// applyCooldown enforces the one-event rule for the finding families that can
+// otherwise repeat on every poll: teleports (including their outlier variant)
+// and simultaneous positions. The lock for a vessel reopens only after a full
+// quiet period with no emitted findings for that vessel.
+func (b *Buffer) applyCooldown(mmsi int64, found []core.Anomaly, at time.Time) []core.Anomaly {
+	if last, ok := b.lastAnomalyAt[mmsi]; ok && !at.Before(last.Add(b.cfg.AnomalyCooldown)) {
+		delete(b.cooldown, mmsi)
+	}
+	if len(found) == 0 {
+		return found
+	}
+	kept := make([]core.Anomaly, 0, len(found))
+	emitted := map[string]bool{}
+	triggered := false
+	for _, a := range found {
+		key := cooldownKey(a)
+		if key != "" && (b.cooldown[mmsi] || emitted[key]) {
+			continue
+		}
+		kept = append(kept, a)
+		if key != "" {
+			emitted[key] = true
+			triggered = true
+		}
+	}
+	// Any emitted finding counts as anomalous activity, even when this cooldown
+	// suppresses it. Otherwise continuous teleports would reopen the lock after
+	// 60 minutes despite the vessel never having been quiet.
+	b.lastAnomalyAt[mmsi] = at
+	if triggered {
+		b.cooldown[mmsi] = true
+	}
+	return kept
+}
+
+func cooldownKey(a core.Anomaly) string {
+	switch {
+	case a.Code == "MMSI_SIMULTANEOUS_POSITIONS":
+		return "simultaneous"
+	case a.Code == "TELEPORT":
+		return "teleport"
+	case a.Code == "POSITION_OUTLIER" && a.DetectorVersion == detector.TeleportVersion:
+		return "teleport"
+	default:
+		return ""
+	}
 }
 
 func (b *Buffer) writeFixesLocked(ctx context.Context, fixes []core.Fix) error {
@@ -644,6 +720,8 @@ func (b *Buffer) dropTrackLocked(mmsi int64) {
 	delete(b.currentIncident, mmsi)
 	delete(b.cleanSince, mmsi)
 	delete(b.flagged, mmsi)
+	delete(b.lastAnomalyAt, mmsi)
+	delete(b.cooldown, mmsi)
 }
 
 // Flush writes every remaining RAM fix and flag result to disk. Called on a

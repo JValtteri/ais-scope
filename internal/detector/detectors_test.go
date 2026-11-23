@@ -390,12 +390,88 @@ func TestClosePassWithoutKinematicsIsNotFlagged(t *testing.T) {
 	a, b := closePair()
 	for i := range a {
 		a[i].SOG = core.Ptr(10.0)
+		a[i].COG = core.Ptr(90.0)
+		a[i].Heading = core.Ptr(90.0)
 	}
 	for i := range b {
 		b[i].SOG = core.Ptr(10.0)
+		b[i].COG = core.Ptr(270.0)
+		b[i].Heading = core.Ptr(270.0)
 	}
 	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
 		t.Fatalf("benign pass produced %v", codes(dets))
+	}
+}
+
+func TestCollisionNeedsMovingVessel(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].SOG = core.Ptr(0.2)
+	}
+	for i := range b {
+		b[i].SOG = core.Ptr(0.2)
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("stationary pair produced %v", codes(dets))
+	}
+}
+
+func TestCollisionAcceptsDirectionChangeAlone(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].SOG = core.Ptr(10.0)
+		a[i].COG = core.Ptr(90.0)
+		a[i].Heading = core.Ptr(90.0)
+	}
+	for i := range b {
+		b[i].SOG = core.Ptr(10.0)
+		b[i].Heading = core.Ptr(*b[i].COG)
+	}
+	dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort)
+	wantCode(t, dets, "SUSPECTED_COLLISION")
+	ev := evidence(t, dets[0])
+	if ev["significant_change"] != true {
+		t.Fatalf("evidence missing significant change: %v", ev)
+	}
+}
+
+func TestCollisionAcceptsSideslipChangeAlone(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].SOG = core.Ptr(10.0)
+		a[i].COG = core.Ptr(90.0)
+	}
+	a[0].Heading = core.Ptr(130.0)
+	a[1].Heading = core.Ptr(130.0)
+	a[2].Heading = core.Ptr(90.0)
+	for i := range b {
+		b[i].SOG = core.Ptr(10.0)
+		b[i].COG = core.Ptr(270.0)
+		b[i].Heading = core.Ptr(270.0)
+	}
+	dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort)
+	wantCode(t, dets, "SUSPECTED_COLLISION")
+	if got := evidence(t, dets[0])["sideslip_change_deg"]; got == nil {
+		t.Fatal("evidence missing sideslip change")
+	}
+}
+
+func TestCollisionRejectsStaleMovingTrack(t *testing.T) {
+	a, b := closePair()
+	for i := range b {
+		b[i].EventTS = b[i].EventTS.Add(-40 * time.Minute)
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("stale moving track produced %v", codes(dets))
+	}
+	// A stale stationary track is still allowed as evidence.
+	for i := range b {
+		b[i].SOG = core.Ptr(0.2)
+		b[i].COG = core.Ptr(270.0)
+		b[i].Heading = core.Ptr(270.0)
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("stale stationary track produced %v", codes(dets))
 	}
 }
 

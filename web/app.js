@@ -813,11 +813,27 @@
     refreshOverlays();
   }
 
+  // Move the playhead to the start of an incident so the map shows the traffic
+  // at the time of the event, not just its latest snapshot.
+  function seekToIncident(anomaly) {
+    const ts = Date.parse(anomaly?.started_at || anomaly?.ended_at);
+    const { first, last } = state.range;
+    if (!Number.isFinite(ts) || !first || !last || last <= first) return;
+    stopPlayback();
+    const frac = (ts - first) / (last - first);
+    el.slider.value = String(Math.max(0, Math.min(1000, Math.round(frac * 1000))));
+    updateTimeLabel();
+    saveState();
+    clearTimeout(state.debounce);
+    loadVessels().catch((err) => console.error(err));
+  }
+
   // Clicking an incident zooms to the fix that triggered it. A fixed zoom step
   // cannot work here because markers keep the same on-screen size at every
   // zoom: the view width has to come from the distance between the objects the
   // reviewer needs to tell apart.
   function focusIncident(anomaly) {
+    seekToIncident(anomaly);
     const pts = anomalyPoints(anomaly);
     if (!pts) {
       fitTrack();
@@ -1735,17 +1751,33 @@
       const li = document.createElement("li");
       li.tabIndex = 0;
       if (a.reviewed) li.className = "reviewed";
-      const other = a.related_mmsi
-        ? (a.related_name ? `${a.related_name} (MMSI ${a.related_mmsi})` : `MMSI ${a.related_mmsi}`)
+      const relatedMMSI = Number(a.related_mmsi) || 0;
+      const other = relatedMMSI
+        ? (a.related_name ? `${a.related_name} (MMSI ${relatedMMSI})` : `MMSI ${relatedMMSI}`)
         : "";
       li.innerHTML =
         `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
         (a.reviewed ? ` · <span class="reviewed-label">✓ reviewed</span>` : ` · <span class="severity">pending</span>`) + `<br>` +
         `${h(a.summary)}<br>` +
-        (other ? `<span class="related-vessel">Other vessel: ${h(other)}</span><br>` : "") +
+        (other
+          ? `<button type="button" class="related-vessel" data-mmsi="${h(String(relatedMMSI))}">Other vessel: ${h(other)}</button><br>`
+          : "") +
         `<span class="evidence">${fmtTime(a.started_at)} → ${fmtTime(a.ended_at)} · ` +
         `${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
         `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}</span>`;
+      const relatedButton = li.querySelector("button.related-vessel");
+      if (relatedButton) {
+        relatedButton.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          seekToIncident(a);
+          selectVessel(relatedMMSI).catch((err) =>
+            console.warn("related vessel selection failed", err));
+        });
+        relatedButton.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+        });
+      }
       const focus = () => {
         state.highlighted = a;
         renderTrack();

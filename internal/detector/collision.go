@@ -23,10 +23,14 @@ type CollisionConfig struct {
 	AbsoluteDropFromKn float64
 	AbsoluteDropToKn   float64
 	CourseChangeDeg    float64
+	SideslipChangeDeg  float64
+	MinSpeedChangeKn   float64
 	DecelerationFactor float64
 	TrackEndDistanceM  float64
 	TrackEndSilence    time.Duration
 	PortBufferM        float64
+	StaleAfter         time.Duration
+	StationarySOGKn    float64
 }
 
 func DefaultCollisionConfig() CollisionConfig {
@@ -35,15 +39,19 @@ func DefaultCollisionConfig() CollisionConfig {
 		MinFixes:           3,
 		MaxInterpolationS:  60 * time.Second,
 		MaxCPA:             300,
-		MinSOGBeforeKn:     5,
+		MinSOGBeforeKn:     0.5,
 		SpeedDropRatio:     0.7,
 		AbsoluteDropFromKn: 6,
 		AbsoluteDropToKn:   2,
 		CourseChangeDeg:    30,
+		SideslipChangeDeg:  30,
+		MinSpeedChangeKn:   2,
 		DecelerationFactor: 2,
 		TrackEndDistanceM:  500,
 		TrackEndSilence:    30 * time.Minute,
 		PortBufferM:        1000,
+		StaleAfter:         20 * time.Minute,
+		StationarySOGKn:    0.5,
 	}
 }
 
@@ -53,11 +61,42 @@ type SuspectedCollision struct {
 }
 
 func NewSuspectedCollision(cfg CollisionConfig) *SuspectedCollision {
+	def := DefaultCollisionConfig()
 	if cfg.PairWindow <= 0 {
-		cfg = DefaultCollisionConfig()
+		cfg.PairWindow = def.PairWindow
 	}
 	if cfg.MinFixes < 2 {
-		cfg.MinFixes = DefaultCollisionConfig().MinFixes
+		cfg.MinFixes = def.MinFixes
+	}
+	if cfg.MaxInterpolationS <= 0 {
+		cfg.MaxInterpolationS = def.MaxInterpolationS
+	}
+	if cfg.MaxCPA <= 0 {
+		cfg.MaxCPA = def.MaxCPA
+	}
+	if cfg.MinSOGBeforeKn <= 0 {
+		cfg.MinSOGBeforeKn = def.MinSOGBeforeKn
+	}
+	if cfg.SpeedDropRatio <= 0 {
+		cfg.SpeedDropRatio = def.SpeedDropRatio
+	}
+	if cfg.CourseChangeDeg <= 0 {
+		cfg.CourseChangeDeg = def.CourseChangeDeg
+	}
+	if cfg.SideslipChangeDeg <= 0 {
+		cfg.SideslipChangeDeg = def.SideslipChangeDeg
+	}
+	if cfg.MinSpeedChangeKn <= 0 {
+		cfg.MinSpeedChangeKn = def.MinSpeedChangeKn
+	}
+	if cfg.TrackEndSilence <= 0 {
+		cfg.TrackEndSilence = def.TrackEndSilence
+	}
+	if cfg.StaleAfter <= 0 {
+		cfg.StaleAfter = def.StaleAfter
+	}
+	if cfg.StationarySOGKn <= 0 {
+		cfg.StationarySOGKn = def.StationarySOGKn
 	}
 	return &SuspectedCollision{cfg: cfg}
 }
@@ -78,6 +117,11 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 	if len(aTrack) < d.cfg.MinFixes || len(bTrack) < d.cfg.MinFixes {
 		return nil
 	}
+	// A track that stopped reporting while still making way is not evidence of
+	// contact. Only a stationary stale track (AIS silence at berth) is allowed.
+	if d.staleTrack(aTrack, bTrack) || d.staleTrack(bTrack, aTrack) {
+		return nil
+	}
 	end := aTrack[len(aTrack)-1].EventTS
 	if bTrack[len(bTrack)-1].EventTS.After(end) {
 		end = bTrack[len(bTrack)-1].EventTS
@@ -93,19 +137,24 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 			return nil // berthing, locks, and canal transits are benign
 		}
 	}
-	if !anyMakingWay(aTrack, d.cfg.MinSOGBeforeKn) && !anyMakingWay(bTrack, d.cfg.MinSOGBeforeKn) {
-		return nil
-	}
 
 	cpa := closestApproach(aTrack, bTrack, d.cfg.MaxInterpolationS)
 	if cpa.distanceM > d.cfg.MaxCPA {
 		return nil
 	}
+	// At least one vessel has to be under way before the event. A pair of
+	// stationary reports drifting together is not a collision candidate.
+	preA := fixesUpTo(aTrack, cpa.at)
+	preB := fixesUpTo(bTrack, cpa.at)
+	if !anyOverSOG(preA, d.cfg.MinSOGBeforeKn) && !anyOverSOG(preB, d.cfg.MinSOGBeforeKn) {
+		return nil
+	}
 	ta, tb := transition(aTrack, cpa.at), transition(bTrack, cpa.at)
-	triggerA := d.kinematic(ta, aTrack, bTrack, coverage, cpa, false)
-	triggerB := d.kinematic(tb, bTrack, aTrack, coverage, cpa, true)
-	trigger := triggerA.d || triggerB.d
-	if !trigger {
+	triggerA := d.kinematic(ta, aTrack, bTrack, coverage, cpa)
+	triggerB := d.kinematic(tb, bTrack, aTrack, coverage, cpa)
+	// A close approach alone, including a silent track end, is not enough: one
+	// ship must show a significant speed, direction, or sideslip change.
+	if !triggerA.d && !triggerB.d {
 		return nil
 	}
 
@@ -179,15 +228,20 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 		"closing_speed_kn":    round(cpa.closingKn, 2),
 		"pre_sog_kn":          round(mathMax(ta.preSOG, tb.preSOG), 2),
 		"post_sog_kn":         round(mathMin(ta.postSOG, tb.postSOG), 2),
+		"speed_change_kn":     round(mathMax(math.Abs(ta.preSOG-ta.postSOG), math.Abs(tb.preSOG-tb.postSOG)), 2),
 		"deceleration_kn_min": round(mathMax(ta.decel, tb.decel), 2),
+		"excess_deceleration": ta.excessDecel || tb.excessDecel,
 		"course_change_deg":   round(mathMax(math.Abs(ta.courseChange), math.Abs(tb.courseChange)), 1),
+		"sideslip_change_deg": round(mathMax(math.Abs(ta.sideslipChange), math.Abs(tb.sideslipChange)), 1),
+		"significant_change":  triggerA.significant || triggerB.significant,
+		"moving_before":       true,
 		"track_end":           triggerA.terminated || triggerB.terminated,
 		"both_tracks":         []int64{lowMMSI, highMMSI},
 		"track_points": map[string]any{
 			"a": pointList(lowTrack), "b": pointList(highTrack),
 		},
 		"label":  "Suspected collision (unconfirmed)",
-		"caveat": "AIS cannot confirm contact; close approach and a kinematic discontinuity only make contact plausible",
+		"caveat": "AIS cannot confirm contact; close approach and a significant kinematic change only make contact plausible",
 	}
 	anchorEvidence(evidence, cpa.lat, cpa.lon, cpa.lat, cpa.lon)
 	summary := fmt.Sprintf("Two vessels came within %.0f m at %s UTC; AIS cannot confirm contact",
@@ -199,16 +253,15 @@ func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc
 }
 
 type kinematic struct {
-	preSOG       float64
-	postSOG      float64
-	courseChange float64
-	decel        float64
-	dtS          float64
-	terminated   bool
-}
-
-func (k kinematic) discontinuity() bool {
-	return k.dtS > 0 && k.dtS <= 180 && (k.preSOG-k.postSOG >= 2 || math.Abs(k.courseChange) >= 30)
+	preSOG         float64
+	postSOG        float64
+	courseChange   float64
+	sideslipChange float64
+	decel          float64
+	dtS            float64
+	terminated     bool
+	significant    bool
+	excessDecel    bool
 }
 
 type cpaResult struct {
@@ -231,18 +284,21 @@ type detectedKinematic struct {
 	d bool
 }
 
-func (d *SuspectedCollision) kinematic(k kinematic, track, other []core.Fix, coverage CoverageFunc, cpa cpaResult, isB bool) detectedKinematic {
-	_ = isB // the pair uses the same conservative type limit for both vessels
+func (d *SuspectedCollision) kinematic(k kinematic, track, other []core.Fix, coverage CoverageFunc, cpa cpaResult) detectedKinematic {
 	limit := 2 * accelLimitKnMin(d.shipType)
-	speedDrop := k.dtS > 0 && k.dtS <= 180 && (k.preSOG > 0 &&
+	inWindow := k.dtS > 0 && k.dtS <= 180
+	speedDrop := inWindow && k.preSOG > 0 &&
 		((k.preSOG-k.postSOG)/k.preSOG >= d.cfg.SpeedDropRatio ||
-			(k.preSOG >= d.cfg.AbsoluteDropFromKn && k.postSOG <= d.cfg.AbsoluteDropToKn)))
-	deceleration := k.dtS > 0 && k.decel > limit && math.Abs(k.courseChange) >= d.cfg.CourseChangeDeg
-	terminated := d.trackEnded(track, other, coverage, cpa)
-	return detectedKinematic{
-		kinematic: k,
-		d:         speedDrop || deceleration || terminated,
-	}
+			(k.preSOG >= d.cfg.AbsoluteDropFromKn && k.postSOG <= d.cfg.AbsoluteDropToKn))
+	speedChange := inWindow && math.Abs(k.preSOG-k.postSOG) >= d.cfg.MinSpeedChangeKn
+	courseChange := math.Abs(k.courseChange) >= d.cfg.CourseChangeDeg
+	sideslipChange := math.Abs(k.sideslipChange) >= d.cfg.SideslipChangeDeg
+	k.significant = speedDrop || speedChange || courseChange || sideslipChange
+	// Deceleration still strengthens the finding, but a track that simply goes
+	// silent without a kinematic change can no longer trigger a collision.
+	k.excessDecel = inWindow && k.decel > limit && courseChange
+	k.terminated = d.trackEnded(track, other, coverage, cpa)
+	return detectedKinematic{kinematic: k, d: k.significant}
 }
 
 func (d *SuspectedCollision) trackEnded(track, other []core.Fix, coverage CoverageFunc, cpa cpaResult) bool {
@@ -302,9 +358,17 @@ func transition(track []core.Fix, at time.Time) kinematic {
 	if sog, ok := sogValue(post); ok {
 		out.postSOG = sog
 	}
-	if cogA, okA := cogValue(pre); okA {
-		if cogB, okB := cogValue(post); okB {
-			out.courseChange = core.Wrap180(cogB - cogA)
+	cogA, hasCogA := cogValue(pre)
+	cogB, hasCogB := cogValue(post)
+	if hasCogA && hasCogB {
+		out.courseChange = core.Wrap180(cogB - cogA)
+		headingA, hasHeadingA := headingValue(pre)
+		headingB, hasHeadingB := headingValue(post)
+		if hasHeadingA && hasHeadingB {
+			// Sideslip is COG minus heading. A change in that angle can be the
+			// only kinematic evidence when both speed and course stay steady.
+			out.sideslipChange = core.Wrap180(
+				core.Wrap180(cogB-headingB) - core.Wrap180(cogA-headingA))
 		}
 	}
 	if out.dtS > 0 {
@@ -412,9 +476,41 @@ func fixesBetween(tr []core.Fix, start, end time.Time) []core.Fix {
 	return out
 }
 
-func anyMakingWay(tr []core.Fix, minKn float64) bool {
+// staleTrack reports whether one vessel stopped reporting well before the
+// other. A stale report is only acceptable as collision evidence when it is
+// stationary: a moving ship that vanishes is not proof of contact.
+func (d *SuspectedCollision) staleTrack(track, other []core.Fix) bool {
+	if len(track) == 0 || len(other) == 0 {
+		return false
+	}
+	last := track[len(track)-1]
+	latest := last.EventTS
+	for _, f := range other {
+		if f.EventTS.After(latest) {
+			latest = f.EventTS
+		}
+	}
+	if latest.Sub(last.EventTS) <= d.cfg.StaleAfter {
+		return false
+	}
+	sog, ok := sogValue(last)
+	return !ok || sog >= d.cfg.StationarySOGKn
+}
+
+func fixesUpTo(tr []core.Fix, at time.Time) []core.Fix {
+	out := []core.Fix{}
 	for _, f := range tr {
-		if sog, ok := sogValue(f); ok && sog >= minKn {
+		if f.EventTS.After(at) {
+			break
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func anyOverSOG(tr []core.Fix, minKn float64) bool {
+	for _, f := range tr {
+		if sog, ok := sogValue(f); ok && sog > minKn {
 			return true
 		}
 	}

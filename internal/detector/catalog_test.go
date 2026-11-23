@@ -10,7 +10,7 @@ func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 	want := []string{
 		TeleportDetector, "dark_gap", "speed_change", "sideslip",
 		"motion_inconsistent", "land", "identity", "correlated_jumps",
-		"suspected_collision",
+		"suspected_collision", EncounterDetector,
 	}
 	got := make([]string, 0, len(items))
 	for _, item := range items {

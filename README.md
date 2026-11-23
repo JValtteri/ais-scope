@@ -80,12 +80,22 @@ review list under vessel details shows only the first flag of each incident.
 All detector families in the catalog are implemented. Per-vessel detectors
 (teleport, dark gap, speed change, sideslip, motion mismatch, identity, and
 land) run on each incoming fix; cross-vessel detectors (fleet identity
-conflicts, correlated jumps, and suspected collisions) run on a fleet-wide
-window during ingest. The land detector needs a validated coastline mask and
-stays silent until one is supplied, because the bundled shoreline is only a
-rendering layer. Every finding carries a detector version, a human-readable
-summary, and the numbers used to reach it; suspected collisions are always
-labelled unconfirmed.
+conflicts, correlated jumps, suspected collisions, and encounters) run on a
+fleet-wide window during ingest. The land detector needs a validated coastline
+mask and stays silent until one is supplied, because the bundled shoreline is
+only a rendering layer. The encounter detector uses a small offline list of
+Baltic harbour points; a meeting inside 5 km of one of them is not reported.
+Every finding carries a detector version, a human-readable summary, and the
+numbers used to reach it; suspected collisions are always labelled unconfirmed.
+
+A collision needs a close approach, at least one vessel making over 0.5 kn
+before the event, and a significant speed, direction, or sideslip change during
+the encounter. A stale track can only be part of a collision if it was
+stationary below 0.5 kn. Teleport and simultaneous-position findings trigger
+once per vessel until that vessel has had no anomalous findings for 60 minutes.
+An encounter needs both vessels below 5 kn, within 100 m for at least 15 min,
+and at least 5 km from a harbour; it ends once they are over 500 m apart for
+45 min.
 
 The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
 for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
@@ -178,7 +188,9 @@ The UI has no build step, CDN, or external tiles:
   pending again. Every flagged point is drawn so geographic clustering can be
   inspected, while the review list and timeline show one entry per incident.
   The Flagged list also shows the type of each ship's latest incident; teleport
-  incidents use the standard dashed incident-track style.
+  incidents use the standard dashed incident-track style. Clicking an incident
+  in a ship's review list moves the playhead to the event time, and the other
+  vessel named in a pair incident is a link that selects that ship.
 - The **Thresholds** tab lists every documented anomaly category, its codes,
   and its threshold values. The active POC values come from the detector config;
   the other rows are marked as planned rather than presented as live rules.

@@ -287,6 +287,84 @@ func TestShortCleanGapStaysInOneIncident(t *testing.T) {
 	}
 }
 
+func TestTeleportAndSimultaneousCooldown(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		lat  float64
+		code string
+	}{
+		{"teleport", 61, "TELEPORT"},
+		{"simultaneous positions", 62, "MMSI_SIMULTANEOUS_POSITIONS"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			det := &stubDetector{flagFor: map[float64]string{tc.lat: tc.code}}
+			b, _ := newTestBuffer(t, Config{
+				NormalInterval:  10 * time.Minute,
+				FlagInterval:    5 * time.Minute,
+				AnomalyCooldown: 60 * time.Minute,
+			}, det)
+
+			fixes := []core.Fix{
+				testFix(60, testStart),
+				testFix(tc.lat, testStart.Add(1*time.Minute)), // first finding
+				testFix(tc.lat, testStart.Add(2*time.Minute)), // suppressed
+				testFix(tc.lat, testStart.Add(4*time.Minute)), // suppressed
+			}
+			// Stored clean fixes give the vessel a full quiet period.
+			for minute := 8; minute <= 68; minute += 5 {
+				fixes = append(fixes, testFix(60, testStart.Add(time.Duration(minute)*time.Minute)))
+			}
+			fixes = append(fixes, testFix(tc.lat, testStart.Add(69*time.Minute))) // quiet again
+
+			if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(70*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(anomalies) != 2 {
+				t.Fatalf("emitted anomalies = %d, want 2: %+v", len(anomalies), anomalies)
+			}
+			for _, a := range anomalies {
+				if a.Code != tc.code {
+					t.Fatalf("code = %s, want %s", a.Code, tc.code)
+				}
+			}
+			if !anomalies[0].StartedAt.Equal(testStart.Add(68 * time.Minute)) {
+				t.Fatalf("last finding started at %v, want %v",
+					anomalies[0].StartedAt, testStart.Add(68*time.Minute))
+			}
+		})
+	}
+}
+
+func TestAnomalyCooldownIsSharedBetweenFamilies(t *testing.T) {
+	ctx := context.Background()
+	det := &stubDetector{flagFor: map[float64]string{
+		61: "TELEPORT",
+		62: "MMSI_SIMULTANEOUS_POSITIONS",
+	}}
+	b, _ := newTestBuffer(t, Config{AnomalyCooldown: 60 * time.Minute}, det)
+	fixes := []core.Fix{
+		testFix(60, testStart),
+		testFix(61, testStart.Add(time.Minute)),
+		testFix(62, testStart.Add(2*time.Minute)),
+	}
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	anomalies, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anomalies) != 1 || anomalies[0].Code != "TELEPORT" {
+		t.Fatalf("anomalies = %+v, want only the first teleport", anomalies)
+	}
+}
+
 func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "traffic.db"), 100<<20, 24*time.Hour)

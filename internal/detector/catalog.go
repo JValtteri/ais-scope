@@ -29,8 +29,8 @@ type Band struct {
 // detectors are wired into the default per-vessel detector set; thresholds
 // mirror the defaults in the detector implementations so the UI cannot drift
 // from the code. Pair and area detectors (identity conflicts, correlated
-// jumps, suspected collisions) are available through the detector package's
-// cross-vessel APIs.
+// jumps, suspected collisions, encounters) are available through the detector
+// package's cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
 	return []Category{
@@ -151,14 +151,30 @@ func Catalog() []Category {
 			Name:    "Suspected collision (unconfirmed)",
 			Codes:   []string{"SUSPECTED_COLLISION"},
 			Status:  "active",
-			Summary: "Combines close approach with a kinematic discontinuity. AIS cannot confirm contact, so the result is always a review item.",
+			Summary: "Combines close approach with a significant kinematic change. AIS cannot confirm contact, so the result is always a review item.",
 			Thresholds: []Threshold{
 				{"CPA", "≤ 300 m"},
-				{"Window", "10 min, ≥ 3 fixes per vessel, SOG ≥ 5 kn before"},
+				{"Under way", "at least one SOG > 0.5 kn before the event"},
+				{"Window", "10 min, ≥ 3 fixes per vessel"},
+				{"Significant change", "speed ≥ 2 kn, course ≥ 30°, or sideslip ≥ 30°"},
 				{"Speed drop", "≥ 70% within 3 min or 6 kn → 2 kn"},
-				{"Course change", "≥ 30° with deceleration > 2× type limit"},
-				{"Track end", "within 500 m and no fix for ≥ 30 min"},
+				{"Stale track", "allowed only below 0.5 kn"},
+				{"Track end", "within 500 m and no fix for ≥ 30 min (strengthens, not triggers)"},
 				{"Port penalty", "confidence reduced within 1 km of port"},
+			},
+		},
+		{
+			ID:      EncounterDetector,
+			Name:    "Encounter",
+			Codes:   []string{EncounterCode},
+			Status:  "active",
+			Summary: "A low-speed meeting away from harbour: the vessels stay close, then separate long enough to end the encounter. Collisions are reported separately.",
+			Thresholds: []Threshold{
+				{"Harbour distance", "≥ 5000 m"},
+				{"Speed", "both SOG < 5 kn throughout"},
+				{"Close phase", "within 100 m for ≥ 15 min"},
+				{"End condition", "> 500 m apart for ≥ 45 min"},
+				{"Collision", "no suspected collision for the same close approach"},
 			},
 		},
 	}
