@@ -204,8 +204,16 @@ func assignIncidents(tracks map[int64][]core.Fix, findings []core.Anomaly, nextI
 		byFix[a.MMSI][key] = append(byFix[a.MMSI][key], i)
 	}
 
+	// Iterate every stored track, not just tracks with findings. A vessel whose
+	// old flags were removed by a rule change still needs its position flag
+	// codes cleared, otherwise a restart would restore the obsolete flags.
+	allMMSIs := make([]int64, 0, len(tracks))
+	for mmsi := range tracks {
+		allMMSIs = append(allMMSIs, mmsi)
+	}
+	sort.Slice(allMMSIs, func(i, j int) bool { return allMMSIs[i] < allMMSIs[j] })
 	updates := []store.FlagCodeUpdate{}
-	for _, mmsi := range sortedKeys(byMMSI) {
+	for _, mmsi := range allMMSIs {
 		pending := ""
 		clean := false
 		flagged := false
@@ -324,15 +332,6 @@ func cooldownFamily(a core.Anomaly) string {
 	default:
 		return ""
 	}
-}
-
-func sortedKeys(m map[int64][]int) []int64 {
-	out := make([]int64, 0, len(m))
-	for key := range m {
-		out = append(out, key)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
 }
 
 func sortedMMSIs[T any](m map[int64][]T) []int64 {

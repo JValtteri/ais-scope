@@ -243,6 +243,12 @@ svg#map #flagged { clip-path: url(#view-clip); }
   font-size: .75rem; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums;
 }
 .badge.empty { background: var(--panel-2); color: var(--muted); }
+.list-filter { display: block; padding: .1rem .5rem .45rem; color: var(--muted); font-size: .72rem; }
+.list-filter input, .list-filter select {
+  display: block; width: 100%; margin-top: .15rem; padding: .22rem .35rem;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 5px; font: inherit; font-size: .78rem;
+}
 .vessel-list, .anomaly-list { list-style: none; margin: 0; padding: 0; }
 .vessel-list li { padding: .4rem .5rem; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 4px; }
 .vessel-list li:hover, .vessel-list li.selected { background: var(--panel-2); }
@@ -265,6 +271,14 @@ svg#map #flagged { clip-path: url(#view-clip); }
 .catalog-card.active { border-left: 3px solid var(--accent); }
 .catalog-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
 .catalog-head h4 { margin: 0; font-size: .85rem; }
+.catalog-toggle {
+  display: inline-flex; align-items: center; gap: .3rem;
+  padding: 0; background: none; border: 0; border-radius: 0;
+  color: inherit; font: inherit; text-align: left;
+}
+.catalog-toggle:hover { color: var(--accent-bright); }
+.catalog-chevron { color: var(--muted); font-size: .7rem; transition: transform .15s ease; }
+.catalog-toggle[aria-expanded="true"] .catalog-chevron { transform: rotate(90deg); }
 .catalog-status { flex: 0 0 auto; font-size: .65rem; font-weight: 700; text-transform: uppercase; color: var(--muted); }
 .catalog-card.active .catalog-status { color: var(--accent-bright); }
 .catalog-code { color: var(--accent); font-size: .7rem; font-variant-numeric: tabular-nums; }

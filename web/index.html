@@ -61,9 +61,9 @@
                 <option value="30">30 min</option>
                 <option value="60" selected>60 min</option>
                 <option value="120">120 min</option>
+                <option value="unlimited">Unlimited</option>
               </select>
             </label>
-            <label class="check"><input id="filter-stale" type="checkbox"> Stale only</label>
           </div>
           <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>
           <div class="menu-actions">
@@ -164,12 +164,21 @@
                     aria-selected="false" aria-controls="panel-thresholds" tabindex="-1">Thresholds</button>
           </div>
           <div id="panel-vessels" role="tabpanel" aria-labelledby="tab-vessels">
+            <label class="list-filter">Search vessels
+              <input id="vessel-search" type="search" placeholder="Name or MMSI">
+            </label>
             <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>
+            <label class="list-filter">Event type
+              <select id="flagged-type"><option value="">All event types</option></select>
+            </label>
             <ul id="flagged-list" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-flagged-low" role="tabpanel" aria-labelledby="tab-flagged-low" hidden>
+            <label class="list-filter">Event type
+              <select id="flagged-type-low"><option value="">All event types</option></select>
+            </label>
             <ul id="flagged-list-low" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-thresholds" role="tabpanel" aria-labelledby="tab-thresholds" hidden>

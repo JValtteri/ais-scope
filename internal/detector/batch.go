@@ -19,6 +19,11 @@ type Batch struct {
 	Encounter  *Encounter
 	Teleport   Teleport
 
+	// Port and Harbour can be supplied by deployments with an authoritative
+	// port/anchorage dataset. The built-in harbour points remain the fallback.
+	Port    PortFunc
+	Harbour HarbourFunc
+
 	seen map[string]bool
 }
 
@@ -29,13 +34,41 @@ func NewDefaultBatch() *Batch {
 		Collision:  NewSuspectedCollision(DefaultCollisionConfig()),
 		Encounter:  NewEncounter(DefaultEncounterConfig()),
 		Teleport:   NewTeleport(DefaultTeleportConfig()),
+		Port:       NoPort,
+		Harbour:    HarbourDistanceM,
 		seen:       map[string]bool{},
 	}
+}
+
+// WithPort wires an authoritative port/anchorage mask into both cross-vessel
+// detectors that need it.
+func (b *Batch) WithPort(fn PortFunc) *Batch {
+	b.Port = fn
+	if b.Collision != nil {
+		b.Collision.WithPort(fn)
+	}
+	return b
+}
+
+// WithHarbour wires a deployment-specific distance-to-harbour function.
+func (b *Batch) WithHarbour(fn HarbourFunc) *Batch {
+	b.Harbour = fn
+	if b.Collision != nil {
+		b.Collision.WithHarbour(fn)
+	}
+	return b
 }
 
 // Evaluate runs every cross-vessel detector over the supplied tracks. Results
 // are de-duplicated so an unchanged fleet snapshot does not create new flags.
 func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
+	port, harbour := b.Port, b.Harbour
+	if port == nil {
+		port = NoPort
+	}
+	if harbour == nil {
+		harbour = HarbourDistanceM
+	}
 	out := []core.Anomaly{}
 	for _, a := range b.Identity.EvaluateFleet(tracks, vessels) {
 		out = append(out, a)
@@ -54,7 +87,7 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 	collisions := b.Collision.EvaluateCandidates(tracks)
 	out = append(out, collisions...)
 	if b.Encounter != nil {
-		out = append(out, b.Encounter.EvaluateCandidates(tracks, NoPort, HarbourDistanceM, collisions)...)
+		out = append(out, b.Encounter.EvaluateCandidates(tracks, port, harbour, collisions)...)
 	}
 
 	unique := []core.Anomaly{}
@@ -72,11 +105,19 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 
 // EvaluateCandidates compares nearby tracks using a spatial grid instead of
 // an all-pairs scan. The cell size covers the movement allowed in a pair
-// window, so a close approach cannot be missed by the bucket boundary.
+// window, so a close approach cannot be missed by the bucket boundary. The
+// snapshot's newest fix is the clock for the track-age gate, which keeps
+// historical replay re-evaluable while dropping tracks that stopped long ago.
 func (d *SuspectedCollision) EvaluateCandidates(tracks map[int64][]core.Fix) []core.Anomaly {
 	out := []core.Anomaly{}
+	now := latestFixTime(tracks)
+	port := d.port
+	if port == nil {
+		port = NoPort
+	}
 	for _, pair := range nearbyPairs(tracks, pairCellM) {
-		out = append(out, d.EvaluatePair(tracks[pair[0]], tracks[pair[1]], Covered, NoPort)...)
+		out = append(out, d.evaluatePair(
+			tracks[pair[0]], tracks[pair[1]], Covered, port, d.harbour, now)...)
 	}
 	return out
 }

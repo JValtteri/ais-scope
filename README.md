@@ -85,14 +85,20 @@ fleet-wide window during ingest. The land detector needs a validated coastline
 mask and stays silent until one is supplied, because the bundled shoreline is
 only a rendering layer. The encounter detector uses a small offline list of
 Baltic harbour points; a meeting inside 5 km of one of them is not reported.
-Every finding carries a detector version, a human-readable summary, and the
-numbers used to reach it; suspected collisions are always labelled unconfirmed.
+Deployments with a real port or anchorage dataset can inject it with
+`Batch.WithPort` and `Batch.WithHarbour`; the same inputs drive the collision
+exclusion. Every finding carries a detector version, a human-readable summary,
+and the numbers used to reach it; suspected collisions are always labelled
+unconfirmed.
 
-A collision needs a close approach, at least one vessel making over 0.5 kn
-before the event, and a significant speed, direction, or sideslip change during
-the encounter. A stale track can only be part of a collision if it was
-stationary below 0.5 kn. Teleport and simultaneous-position findings trigger
-once per vessel until that vessel has had no anomalous findings for 60 minutes.
+A collision needs projected positions within 100 m at a common time, a median
+pre-event SOG of at least 3 kn on one vessel, and a significant speed, course, or
+sideslip change during the encounter. Pairs within 500 m of a port or anchorage,
+pairs with a majority anchored/moored status, and tracks whose newest fix is more
+than 120 minutes older than the snapshot are suppressed. A stale track can only
+be part of a collision if it was stationary below 0.5 kn. Teleport and
+simultaneous-position findings trigger once per vessel until that vessel has had
+no anomalous findings for 60 minutes.
 An encounter needs both vessels below 5 kn, within 100 m for at least 15 min,
 and at least 5 km from a harbour; it ends once they are over 500 m apart for
 45 min.

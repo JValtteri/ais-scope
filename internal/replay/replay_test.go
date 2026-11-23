@@ -81,6 +81,54 @@ func TestRunRebuildsIncidentsAndFlagCodes(t *testing.T) {
 	}
 }
 
+func TestRunClearsStaleFlagCodesWithoutFindings(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), 100<<20, 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	start := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	teleport := []core.Fix{
+		testFix(60.0, start),
+		testFix(61.0, start.Add(time.Minute)),
+	}
+	stale := testFix(62.0, start)
+	stale.MMSI = 230000002
+	stale.FlagCode = "OLD_RULE"
+	if _, err := st.UpsertFixes(ctx, append(teleport, stale)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{{
+		MMSI: 230000002, Code: "OLD_RULE", DetectorVersion: "old-v0",
+		StartedAt: start, EndedAt: start, Severity: 0.1, Confidence: 0.2,
+		Summary: "obsolete", Evidence: []byte(`{"detector":"old"}`),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Run(ctx, st, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	anomalies, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range anomalies {
+		if a.Code == "OLD_RULE" {
+			t.Fatal("obsolete anomaly survived re-evaluation")
+		}
+	}
+	stored, err := st.Fixes(ctx, 230000002, time.Time{}, time.Time{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].FlagCode != "" {
+		t.Fatalf("stale flag code survived re-evaluation: %+v", stored)
+	}
+}
+
 func TestRunDryRunDoesNotWrite(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), 100<<20, 365*24*time.Hour)

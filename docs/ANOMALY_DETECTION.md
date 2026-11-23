@@ -555,19 +555,24 @@ are found with an H3/grid bucket, not all-pairs comparison.
 **Candidate conditions (all required):**
 
 ```
-CPA ≤ 300 m (closest point of approach, derived from interpolated track segments)
+CPA ≤ 100 m at a common, projected position
 both vessels have ≥ 3 clean fixes within the pair window
-at least one vessel had SOG ≥ 5 kn before the event
-both tracks lie outside port/anchorage/lock polygons
+median SOG ≥ 3 kn in the last three pre-CPA fixes of at least one vessel
+both vessels' newest fixes are ≤ 120 min older than the snapshot's newest fix
+no track fix or projected CPA lies within 500 m of a port or anchorage
 ```
 
-CPA is derived from linear interpolation between observed fixes and is labelled
-"estimated". It is not rendered as an observed position and cannot be used as the
-sole evidence. Candidate pairs are compared within a `pair_window_min` (10 min)
-window, and interpolation is only allowed across fixes ≤ `max_interpolation_s`
-(60 s); longer gaps reduce confidence instead of being bridged. Pairs that pass
-close to a port boundary are not suppressed outright, but they are downweighted by
-the confidence rule below.
+CPA is derived from linear interpolation between observed fixes at one shared
+instant and is labelled "estimated". It is not rendered as an observed position
+and cannot be used as the sole evidence. Raw fixes taken minutes apart are not
+compared as if they were simultaneous. Candidate pairs are compared within a
+`pair_window_min` (10 min) window, and interpolation is only allowed across fixes
+≤ `max_interpolation_s` (60 s); longer gaps are not bridged. A fix outside the
+window is no longer allowed to fall back to the whole stored track. The 500 m
+port rule is a hard gate; tracks 500–1000 m from a port are downweighted by the
+confidence rule below. The mask is injected with `Batch.WithPort`/`WithHarbour`;
+without a deployment dataset the detector falls back to a small built-in Baltic
+harbour-point list, so authoritative port and anchorage polygons are recommended.
 
 The lower MMSI is stored as `mmsi` and the higher as `related_mmsi`. That stable
 ordering makes the pair symmetric, idempotent, and safe to re-run; presentation may
@@ -576,16 +581,20 @@ swap the perspective, but storage does not.
 **Kinematic trigger (at least one):**
 
 ```
-A) speed loss: SOG drops ≥ 70% within ≤ 3 min, or falls from ≥ 6 kn to ≤ 2 kn
-B) deceleration + course change: |ΔSOG|/Δt exceeds 2× the type acceleration limit
-   AND |ΔCOG| ≥ 30° within the same 3 min
-C) track termination: last fix is within 500 m of the other vessel, no further fix
-   for ≥ 30 min, and coverage_ok=true on the predicted path
+A) speed change: |ΔSOG| ≥ 2 kn within ≤ 3 min (≥ 70% drop or 6 kn → 2 kn is enough)
+B) course change: |ΔCOG| ≥ 30° between adjacent fixes near CPA
+C) sideslip change: |Δ(COG − heading)| ≥ 30° between adjacent fixes near CPA
 ```
 
+Excess deceleration beyond 2× the type limit and a silent track end within
+500 m of the other vessel are corroborating evidence, not standalone triggers.
+A majority of at-anchor/moored/aground status in the pre-CPA window suppresses a
+finding: COG is noisy at anchor and can otherwise imitate a turn.
+
 Require a second corroborating signal for high confidence: both vessels show a
-discontinuity, CPA ≤ 100 m, or track termination with coverage. A single speed drop
-near a passing vessel is not enough for a high-confidence flag.
+discontinuity or a track ends with confirmed coverage. CPA ≤ 100 m is now a hard
+candidate gate, not a confidence bonus. A single speed drop near a passing vessel
+is not enough for a high-confidence flag.
 
 **Severity:**
 
@@ -604,14 +613,19 @@ severity = min(0.95, 0.60 + 0.25 × closeness + 0.15 × kinematic)  # 0.60–0.9
 ```
 
 **Confidence:** base 0.40; +0.15 if both tracks have ≥ 5 clean fixes; +0.10 if
-CPA ≤ 100 m; +0.10 if both vessels show a discontinuity; +0.10 if a track ends and
-coverage is confirmed; +0.10 if two independent sources agree; −0.20 if either
-track comes within `port_buffer_km` (1 km) of a port/anchorage boundary; −0.15 if
-coverage is uncertain or only one source; clamp to 0.05–0.90.
+both vessels show a discontinuity; +0.10 if a track ends and coverage is confirmed;
++0.10 if two independent sources agree; −0.20 if either track comes within
+`port_buffer_km` (1 km) of a port/anchorage boundary; −0.15 if coverage is uncertain
+or only one source; clamp to 0.05–0.90. The ≤ 100 m CPA bonus was removed because
+it is now a required gate.
 
 **Exclusions / downgrades:**
 
-- Both vessels in a port, anchorage, lock, or canal: suppress.
+- Either track or the projected CPA within 500 m of a port, anchorage, lock, or
+  canal: suppress.
+- A majority of at-anchor/moored/aground reports on either vessel: suppress.
+- Either vessel's newest fix more than 120 min older than the snapshot: suppress,
+  while keeping replay relative to the newest fix in the historic snapshot.
 - One vessel is a tug/pilot/towing vessel in a normal operation: downweight and
   require the stronger kinematic trigger; do not suppress automatically.
 - Routine ferry berthing, close passing in a narrow channel, or a race: suppress
@@ -621,10 +635,11 @@ coverage is uncertain or only one source; clamp to 0.05–0.90.
 - One vessel has no AIS or is outside coverage: not detectable. State this
   limitation in the evidence card.
 
-**Evidence:** both MMSIs, CPA and time, observed vs interpolated flag, closing
-speed, pre/post SOG, deceleration, course change, track-end flag, distance to port,
-coverage fraction, and both track segments. The UI summary is "Two vessels came
-within 84 m at 14:32 UTC; one lost 11 kn in 40 s. AIS cannot confirm contact."
+**Evidence:** both MMSIs, CPA and time, observed vs interpolated flag, projected
+positions at CPA, closing speed, pre/post SOG, deceleration, course change,
+track-end flag, distance to port, coverage fraction, and both track segments.
+The UI summary is "Two vessels came within 84 m at 14:32 UTC; one lost 11 kn in
+40 s. AIS cannot confirm contact."
 
 **Label:** `Suspected collision (unconfirmed)`. Never "collision", "hit", "struck",
 or "accident" in the primary label.
@@ -642,7 +657,7 @@ or "accident" in the primary label.
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
 | `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
-| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 300 m + ≥ 70% speed loss or ≥ 30° course change in ≤ 3 min | 0.60–0.95 |
+| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change | 0.60–0.95 |
 | `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
@@ -734,7 +749,9 @@ buffer and persisted on graceful shutdown.
 | Current / leeway | `sideslip` | 30° threshold, lateral offset, optional CMEMS correction |
 | Compass bias | `sideslip` | Constant-bias variant, lower severity |
 | Legitimate fast craft | `teleport` | Type-aware max speed and 50 kn floor |
-| Berthing / lock / narrow channel | `suspected_collision` | Port/lock polygons, CPA + kinematic requirement, routine-close-pass suppression |
+| Berthing / lock / narrow channel | `suspected_collision` | Hard 500 m port exclusion, CPA + kinematic requirement, routine-close-pass suppression |
+| Anchored vessels swinging | `suspected_collision` | 3 kn median pre-speed, majority at-anchor/moored status suppression |
+| Stale stored track | `suspected_collision` | 120 min snapshot-relative age gate; no fallback to the whole track |
 | Tug / pilot / towing operation | `suspected_collision` | Downweight and require stronger kinematics; never treat proximity alone as a flag |
 | Single position glitch creating a pair | `suspected_collision` | Clean and outlier-filter tracks before pairing |
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
@@ -822,16 +839,20 @@ identity:
 
 suspected_collision:
   pair_window_min: 10
-  cpa_max_m: 300
-  hard_cpa_m: 100
+  cpa_max_m: 300          # severity scale only
+  hard_cpa_m: 100         # rejection gate
   fix_time_tolerance_s: 60
   min_fixes_per_vessel: 3
-  min_pre_sog_kn: 5
+  min_pre_sog_kn: 3       # median of last three pre-CPA fixes
+  max_track_age_min: 120
+  port_exclusion_m: 500
+  speed_change_kn: 2
   speed_drop_ratio: 0.70
   speed_drop_window_min: 3
   stop_from_sog_kn: 6
   stop_sog_kn: 2
   course_change_deg: 30
+  sideslip_change_deg: 30
   decel_factor: 2.0
   track_end_radius_m: 500
   track_end_min: 30
@@ -1005,9 +1026,10 @@ not a determination of wrongdoing."
 | Two clusters 300 km apart, alternating | `MMSI_SIMULTANEOUS_POSITIONS` high |
 | Five ships jump to same target in 10 min | `CORRELATED_POSITION_JUMPS` critical |
 | Two cargo ships reach 80 m in open water; one drops 12 → 0 kn in 40 s, other turns 40° | `SUSPECTED_COLLISION` high severity, medium confidence |
-| Ferry berths at a terminal with a nearby moored vessel | Suppressed (port polygon / no collision trigger) |
-| Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag |
-| One vessel stops in a lock beside another | Suppressed |
+| Ferry berths at a terminal with a nearby moored vessel | Suppressed (within 500 m of port) |
+| Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag (CPA > 100 m) |
+| Anchored ships sway until their COG differs by 40° | Suppressed (pre-speed median < 3 kn, anchored status) |
+| One vessel stops in a lock beside another | Suppressed (within 500 m of port) |
 | Suspected collision with only one vessel in coverage | Not detectable; limitation stated, no flag |
 | Duplicate/out-of-order fixes | No flags |
 | Clock skew + 30 min gap | Gap flagged with low confidence or suppressed |

@@ -58,7 +58,7 @@ jq -e '.store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 jq -e '.ram.max_bytes == 104857600 and .ram.positions > 0' "$TMP/health.json" >/dev/null
 grep -q "loaded previous session data from database" "$TMP/server.log"
 curl -fsS "http://127.0.0.1:$PORT/api/v1/detectors" >"$TMP/detectors.json"
-jq -e '.count == 9 and (.active | index("teleport")) != null and (.items | length == 9) and (.severity_bands | length == 5)' "$TMP/detectors.json" >/dev/null
+jq -e '.count == 10 and (.active | index("teleport")) != null and (.items | length == 10) and (.severity_bands | length == 5)' "$TMP/detectors.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/vessels?limit=10" >"$TMP/vessels.json"
 jq -e '.count > 0 and (.items[0] | has("mmsi") and has("last_seen"))' "$TMP/vessels.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/v1/anomalies" >"$TMP/anomalies.json"
@@ -86,6 +86,25 @@ grep -q "detector-catalog" "$TMP/index.html"
 grep -q "track-hits" "$TMP/index.html"
 grep -q "track-points" "$TMP/index.html"
 grep -q "filter-max-age" "$TMP/index.html"
+grep -q 'id="vessel-search"' "$TMP/index.html"
+grep -q 'id="flagged-type"' "$TMP/index.html"
+grep -q 'id="flagged-type-low"' "$TMP/index.html"
+grep -q 'value="unlimited"' "$TMP/index.html"
+if grep -q 'id="filter-stale"' "$TMP/index.html"; then
+  echo "stale-only filter should be removed" >&2
+  exit 1
+fi
+grep -q "vesselQuery" web/app.js
+grep -q "eventTypeLow" web/app.js
+grep -q "catalog-toggle" web/app.js
+grep -q "syncMaxAgeSelect" web/app.js
+if grep -q "staleOnly" web/app.js; then
+  echo "staleOnly filter state should be removed" >&2
+  exit 1
+fi
+grep -q "suspected_collision-v0.2" internal/detector/collision.go
+grep -q 'Port exclusion' internal/detector/catalog.go
+grep -q 'Track age' internal/detector/catalog.go
 if grep -q "<footer>" "$TMP/index.html"; then
   echo "footer should be removed" >&2
   exit 1

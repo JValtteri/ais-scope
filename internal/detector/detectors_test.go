@@ -495,7 +495,8 @@ func TestCollisionRejectsStaleMovingTrack(t *testing.T) {
 	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
 		t.Fatalf("stale moving track produced %v", codes(dets))
 	}
-	// A stale stationary track is still allowed as evidence.
+	// A stale stationary track still cannot produce a finding when none of its
+	// fixes fall in the pair window.
 	for i := range b {
 		b[i].SOG = core.Ptr(0.2)
 		b[i].COG = core.Ptr(270.0)
@@ -510,6 +511,146 @@ func TestCollisionAtBerthIsSuppressed(t *testing.T) {
 	a, b := closePair()
 	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, InPort); len(dets) != 0 {
 		t.Fatalf("berth produced %v", codes(dets))
+	}
+}
+
+func TestBatchPortInjectionSuppressesCollision(t *testing.T) {
+	a, b := closePair()
+	tracks := map[int64][]core.Fix{
+		a[0].MMSI: a,
+		b[0].MMSI: b,
+	}
+	for _, got := range NewDefaultBatch().WithPort(InPort).Evaluate(tracks, nil) {
+		if got.Code == "SUSPECTED_COLLISION" {
+			t.Fatalf("batch ignored injected port mask: %v", got)
+		}
+	}
+	wantCode(t, NewDefaultBatch().Evaluate(tracks, nil), "SUSPECTED_COLLISION")
+}
+
+func TestCollisionNeedsThreeKnotsBeforeEvent(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].SOG = core.Ptr(2.9)
+	}
+	for i := range b {
+		b[i].SOG = core.Ptr(2.9)
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("slow pair produced %v", codes(dets))
+	}
+	// One vessel with a 4 kn median before the drop is enough.
+	a[0].SOG = core.Ptr(4.0)
+	a[1].SOG = core.Ptr(4.0)
+	dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort)
+	wantCode(t, dets, "SUSPECTED_COLLISION")
+	if got := evidence(t, dets[0])["moving_before"]; got != true {
+		t.Fatalf("moving_before = %v, want true", got)
+	}
+}
+
+func TestCollisionRejectsHarbourWithin500m(t *testing.T) {
+	a, b := closePair()
+	near := func(lat, lon float64, _ time.Time) float64 {
+		return core.DistanceM(lat, lon, 59.0004, 20.0066)
+	}
+	d := NewSuspectedCollision(DefaultCollisionConfig()).WithHarbour(near)
+	if dets := d.EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("harbour-side pair produced %v", codes(dets))
+	}
+	// Outside the hard exclusion the softer confidence penalty still allows a
+	// genuine open-water finding.
+	far := func(lat, lon float64, _ time.Time) float64 {
+		return core.DistanceM(lat, lon, 59.006, 20.0066)
+	}
+	wantCode(t, NewSuspectedCollision(DefaultCollisionConfig()).WithHarbour(far).
+		EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION")
+}
+
+func TestCollisionIgnoresTracksOlderThanTwoHours(t *testing.T) {
+	shift := func(tr []core.Fix) []core.Fix {
+		out := append([]core.Fix(nil), tr...)
+		for i := range out {
+			out[i].EventTS = out[i].EventTS.Add(-121 * time.Minute)
+		}
+		return out
+	}
+	a, b := closePair()
+	oldA, oldB := shift(a), shift(b)
+	evalAt := t0.Add(123 * time.Minute)
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).WithEvalTime(evalAt).
+		EvaluatePair(oldA, oldB, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("old tracks produced %v", codes(dets))
+	}
+	// Re-evaluation of a historic database must still work: without an explicit
+	// clock the newest fix in the pair is the snapshot time.
+	wantCode(t, NewSuspectedCollision(DefaultCollisionConfig()).
+		EvaluatePair(oldA, oldB, Covered, NoPort), "SUSPECTED_COLLISION")
+}
+
+func TestBatchUsesSnapshotClockForCollisionAge(t *testing.T) {
+	a, b := closePair()
+	shift := func(tr []core.Fix, d time.Duration) []core.Fix {
+		out := append([]core.Fix(nil), tr...)
+		for i := range out {
+			out[i].EventTS = out[i].EventTS.Add(d)
+		}
+		return out
+	}
+	fresh := []core.Fix{
+		fix(0, 61, 22, withMMSI(230000003), withSOG(10), withCOG(90), withHDG(90)),
+		fix(60, 61, 22.0065, withMMSI(230000003), withSOG(10), withCOG(90), withHDG(90)),
+		fix(120, 61, 22.013, withMMSI(230000003), withSOG(10), withCOG(90), withHDG(90)),
+	}
+	tracks := map[int64][]core.Fix{
+		230000001: shift(a, -121*time.Minute),
+		230000002: shift(b, -121*time.Minute),
+		230000003: fresh,
+	}
+	for _, got := range NewDefaultBatch().Evaluate(tracks, nil) {
+		if got.Code == "SUSPECTED_COLLISION" {
+			t.Fatalf("batch flagged a pair 121 min older than the snapshot")
+		}
+	}
+	tracks[230000001] = shift(a, -60*time.Minute)
+	tracks[230000002] = shift(b, -60*time.Minute)
+	wantCode(t, NewDefaultBatch().Evaluate(tracks, nil), "SUSPECTED_COLLISION")
+}
+
+func TestCollisionRejectsCPAOver100m(t *testing.T) {
+	a, b := closePair()
+	for i := range b {
+		b[i].Lat += 0.0015 // about 165 m farther north at CPA
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("150 m pass produced %v", codes(dets))
+	}
+}
+
+func TestCollisionSuppressesAnchoredSway(t *testing.T) {
+	a, b := closePair()
+	for i := range a {
+		a[i].NavStatus = core.Ptr(1) // at anchor
+	}
+	for i := range b {
+		b[i].NavStatus = core.Ptr(5) // moored
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("anchored pair produced %v", codes(dets))
+	}
+}
+
+func TestNearPortSamplesRadius(t *testing.T) {
+	port := func(lat, lon float64, _ time.Time) bool {
+		return core.DistanceM(lat, lon, 59, 20) <= 300
+	}
+	near := core.Fix{Lat: 59, Lon: 20.006, EventTS: t0}
+	if !nearPort(port, near, 500) {
+		t.Fatal("400 m probe missed the port")
+	}
+	far := core.Fix{Lat: 59, Lon: 20.016, EventTS: t0}
+	if nearPort(port, far, 500) {
+		t.Fatal("900 m probe falsely matched the port")
 	}
 }
 

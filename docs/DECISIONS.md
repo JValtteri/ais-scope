@@ -860,16 +860,20 @@ therefore has to be high-signal, cross-vessel, and explicitly unconfirmed.
 **Decision.**
 - Add a cross-vessel detector `suspected_collision` with code
   `SUSPECTED_COLLISION`.
-- A pair is a candidate only when both tracks are clean, outside port/anchorage
-  polygons, and have a closest point of approach (CPA) ≤ 300 m.
-- Require a kinematic discontinuity on at least one vessel within ±3 minutes of
-  CPA: ≥ 70% speed loss, deceleration beyond type limits plus ≥ 30° course change,
-  or a track ending near the other vessel with confirmed coverage.
+- A pair is a candidate only when both tracks are clean, at least 500 m from a
+  port or anchorage, no more than 120 minutes older than the snapshot, and have a
+  closest point of approach (CPA) ≤ 100 m at a common projected time. At least
+  one vessel must have a median SOG ≥ 3 kn in the last three fixes before CPA;
+  a majority at-anchor/moored/aground status suppresses the pair.
+- Require a kinematic discontinuity on at least one vessel: ≥ 2 kn speed change
+  within 3 minutes (including ≥ 70% loss), ≥ 30° course change, or ≥ 30° sideslip
+  change. Deceleration beyond type limits and a track ending near the other
+  vessel with confirmed coverage corroborate but do not trigger on their own.
 - Emit one pair event with `mmsi` and `related_mmsi`; the list surfaces it on both
   vessels without duplicating the event. The lower MMSI is stored as primary so the
-  pair is symmetric and idempotent. Evidence includes CPA, closing speed,
-  pre/post SOG, deceleration, course change, track termination, port distance, and
-  coverage.
+  pair is symmetric and idempotent. Evidence includes CPA and both projected
+  positions at that instant, closing speed, pre/post SOG, deceleration, course
+  change, track termination, port distance, and coverage.
 - Severity is elevated by construction (0.60–0.95), but confidence is capped at 0.90
   and the UI label is always "Suspected collision (unconfirmed)".
 - Never call it a collision in the primary label, never auto-report it, and never

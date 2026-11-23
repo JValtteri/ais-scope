@@ -105,10 +105,13 @@
     resetView: document.getElementById("reset-view"),
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
+    vesselSearch: document.getElementById("vessel-search"),
     flaggedCount: document.getElementById("flagged-count"),
     flaggedCountLow: document.getElementById("flagged-count-low"),
     flaggedList: document.getElementById("flagged-list"),
     flaggedListLow: document.getElementById("flagged-list-low"),
+    flaggedType: document.getElementById("flagged-type"),
+    flaggedTypeLow: document.getElementById("flagged-type-low"),
     tabVessels: document.getElementById("tab-vessels"),
     tabFlagged: document.getElementById("tab-flagged"),
     tabFlaggedLow: document.getElementById("tab-flagged-low"),
@@ -136,7 +139,6 @@
     filterTypeList: document.getElementById("filter-type-list"),
     filterSpeed: document.getElementById("filter-speed"),
     filterMaxAge: document.getElementById("filter-max-age"),
-    filterStale: document.getElementById("filter-stale"),
     filterFlagged: document.getElementById("filter-flagged"),
     filterReset: document.getElementById("filter-reset"),
     filterClose: document.getElementById("filter-close"),
@@ -164,8 +166,8 @@
     activeTab: "vessels",
     incidentsExpanded: false,
     filters: {
-      query: "", flag: "", types: [], minSog: null, maxAgeMin: 60,
-      staleOnly: false, flaggedOnly: false,
+      query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
+      flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
     },
     timer: null,
     debounce: null,
@@ -1039,17 +1041,21 @@
   }
 
   function renderCatalog(data) {
-    const cards = (data.items || []).map((item) => {
+    const cards = (data.items || []).map((item, index) => {
       const rules = (item.thresholds || []).map((rule) =>
         `<div><dt>${h(rule.label)}</dt><dd>${h(rule.value)}</dd></div>`).join("");
       const status = item.status === "active" ? "In use" : "Planned";
       const codes = (item.codes || []).join(" · ");
+      const rulesId = `catalog-rules-${index}`;
       return `<section class="catalog-card ${h(item.status)}">` +
-        `<div class="catalog-head"><h4>${h(item.name)}</h4><span class="catalog-status">${status}</span></div>` +
+        `<div class="catalog-head"><h4><button type="button" class="catalog-toggle" ` +
+        `aria-expanded="false" aria-controls="${rulesId}">` +
+        `<span>${h(item.name)}</span><span class="catalog-chevron" aria-hidden="true">▸</span>` +
+        `</button></h4><span class="catalog-status">${status}</span></div>` +
         `<div class="catalog-code">${h(item.id)}</div>` +
         `<p class="catalog-summary">${h(item.summary)}</p>` +
         `<div class="catalog-codes">${h(codes)}</div>` +
-        `<dl class="catalog-rules">${rules}</dl></section>`;
+        `<dl id="${rulesId}" class="catalog-rules" hidden>${rules}</dl></section>`;
     }).join("");
     const bands = (data.severity_bands || []).map((band) =>
       `<div><dt>${h(band.label)}</dt><dd>${h(band.range)}</dd></div>`).join("");
@@ -1063,6 +1069,17 @@
     state.catalog = data;
     renderCatalog(data);
   }
+
+  // Threshold cards stay folded until the reviewer opens the event type they
+  // care about; only the <dl> is folded, not the card summary.
+  el.detectorCatalog.addEventListener("click", (event) => {
+    const toggle = event.target.closest(".catalog-toggle");
+    if (!toggle) return;
+    const expanded = toggle.getAttribute("aria-expanded") === "true";
+    toggle.setAttribute("aria-expanded", String(!expanded));
+    const rules = document.getElementById(toggle.getAttribute("aria-controls"));
+    if (rules) rules.hidden = expanded;
+  });
 
   // --- static layers --------------------------------------------------------
   function drawGrid(s = markerScale()) {
@@ -1254,6 +1271,37 @@
     return HIGH_PRIORITY_CODES.has(a?.code);
   }
 
+  function incidentCodes(items) {
+    const codes = new Set();
+    for (const item of items) {
+      for (const a of incidentsOf(item)) {
+        if (a?.code) codes.add(a.code);
+      }
+    }
+    return [...codes].sort();
+  }
+
+  function hasIncidentCode(item, code) {
+    return !code || incidentsOf(item).some((a) => a?.code === code);
+  }
+
+  function fillEventTypeOptions(select, codes, current) {
+    select.replaceChildren();
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "All event types";
+    select.append(all);
+    for (const code of codes) {
+      const option = document.createElement("option");
+      option.value = code;
+      option.textContent = code;
+      select.append(option);
+    }
+    const value = codes.includes(current) ? current : "";
+    select.value = value;
+    return value;
+  }
+
   function incidentTime(a) {
     const ts = Date.parse(a?.ended_at || a?.started_at);
     return Number.isFinite(ts) ? ts : 0;
@@ -1422,7 +1470,6 @@
       if (f.minSog !== null && !(v.sog_kn >= f.minSog)) return false;
       if (f.maxAgeMin !== null &&
           !(Number.isFinite(v.stale_s) && v.stale_s <= f.maxAgeMin * 60)) return false;
-      if (f.staleOnly && !(v.stale_s > STALE_SECONDS)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
       return true;
     });
@@ -1528,15 +1575,25 @@
   }
 
   // The sidebar list is separate from the marker layer so a zoom (which only
-  // changes marker sizes) never has to rebuild hundreds of list rows.
+  // changes marker sizes) never has to rebuild hundreds of list rows. The list
+  // search is deliberately local to the list; map markers follow the Filters
+  // menu query instead.
   function renderVesselList(vessels = filteredVessels()) {
-    el.vesselCount.textContent = String(vessels.length);
-    el.vesselCount.title = `${vessels.length} of ${state.vessels.length} vessels shown`;
-    el.vesselList.innerHTML = vessels.length
+    const query = state.filters.vesselQuery.trim().toLowerCase();
+    const shown = query
+      ? vessels.filter((v) => `${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query))
+      : vessels;
+    el.vesselCount.textContent = String(shown.length);
+    el.vesselCount.title = query
+      ? `${shown.length} of ${vessels.length} vessels in the list`
+      : `${vessels.length} of ${state.vessels.length} vessels shown`;
+    el.vesselList.innerHTML = shown.length
       ? ""
-      : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
+      : query
+        ? `<li>No vessels match the vessel search.</li>`
+        : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
 
-    for (const v of vessels) {
+    for (const v of shown) {
       const li = document.createElement("li");
       li.tabIndex = 0;
       li.className = v.mmsi === state.selected ? "selected" : "";
@@ -1672,20 +1729,29 @@
 
   // A track with any high-priority incident belongs in the high tab; the lower
   // tab keeps tracks whose incidents are all low priority. That way each vessel
-  // appears once, under its most important finding.
+  // appears once, under its most important finding. Each panel has its own event
+  // type dropdown so a reviewer can narrow the two lists independently.
   function renderFlaggedList() {
     const visible = filteredFlagged();
     const groups = {
       flagged: visible.filter((item) => incidentsOf(item).some(isHighPriorityIncident)),
       "flagged-low": visible.filter((item) => !incidentsOf(item).some(isHighPriorityIncident)),
     };
+    state.filters.eventType = fillEventTypeOptions(
+      el.flaggedType, incidentCodes(groups.flagged), state.filters.eventType);
+    state.filters.eventTypeLow = fillEventTypeOptions(
+      el.flaggedTypeLow, incidentCodes(groups["flagged-low"]), state.filters.eventTypeLow);
+    const shown = {
+      flagged: groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)),
+      "flagged-low": groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)),
+    };
     for (const [tab, countEl] of [["flagged", el.flaggedCount], ["flagged-low", el.flaggedCountLow]]) {
-      const pending = groups[tab].filter((item) => !item.reviewed).length;
+      const pending = shown[tab].filter((item) => !item.reviewed).length;
       countEl.textContent = String(pending);
       countEl.parentElement.classList.toggle("empty", pending === 0);
     }
-    renderFlaggedPanel(el.flaggedList, groups.flagged, "high");
-    renderFlaggedPanel(el.flaggedListLow, groups["flagged-low"], "lower");
+    renderFlaggedPanel(el.flaggedList, shown.flagged, "high");
+    renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower");
   }
 
   function renderFlaggedPanel(list, items, priority) {
@@ -2506,7 +2572,11 @@
   });
 
   // --- filters --------------------------------------------------------------
-  el.filterMaxAge.value = String(state.filters.maxAgeMin);
+  function syncMaxAgeSelect() {
+    el.filterMaxAge.value = state.filters.maxAgeMin === null
+      ? "unlimited" : String(state.filters.maxAgeMin);
+  }
+  syncMaxAgeSelect();
 
   async function applyFilters() {
     renderVessels();
@@ -2529,13 +2599,15 @@
   el.filterClose.addEventListener("click", () => toggleFilterMenu(false, true));
   el.filterReset.addEventListener("click", () => {
     state.filters = {
-      query: "", flag: "", types: [], minSog: null, maxAgeMin: 60,
-      staleOnly: false, flaggedOnly: false,
+      query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
+      flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
     };
     el.filterQuery.value = "";
+    el.vesselSearch.value = "";
+    el.flaggedType.value = "";
+    el.flaggedTypeLow.value = "";
     el.filterSpeed.value = "";
-    el.filterMaxAge.value = String(state.filters.maxAgeMin);
-    el.filterStale.checked = false;
+    syncMaxAgeSelect();
     el.filterFlagged.checked = false;
     refreshFilterOptions();
     applyFilters();
@@ -2543,6 +2615,18 @@
   el.filterQuery.addEventListener("input", () => {
     state.filters.query = el.filterQuery.value;
     applyFilters();
+  });
+  el.vesselSearch.addEventListener("input", () => {
+    state.filters.vesselQuery = el.vesselSearch.value;
+    renderVesselList();
+  });
+  el.flaggedType.addEventListener("change", () => {
+    state.filters.eventType = el.flaggedType.value;
+    renderFlaggedList();
+  });
+  el.flaggedTypeLow.addEventListener("change", () => {
+    state.filters.eventTypeLow = el.flaggedTypeLow.value;
+    renderFlaggedList();
   });
   el.filterFlag.addEventListener("change", () => {
     state.filters.flag = el.filterFlag.value;
@@ -2559,11 +2643,8 @@
     applyFilters();
   });
   el.filterMaxAge.addEventListener("change", () => {
-    state.filters.maxAgeMin = Number(el.filterMaxAge.value);
-    applyFilters();
-  });
-  el.filterStale.addEventListener("change", () => {
-    state.filters.staleOnly = el.filterStale.checked;
+    const value = el.filterMaxAge.value;
+    state.filters.maxAgeMin = value === "unlimited" ? null : Number(value);
     applyFilters();
   });
   el.filterFlagged.addEventListener("change", () => {
