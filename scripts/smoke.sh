@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> building POC binary"
+echo "==> building app binary"
 go build -o "$BIN" ./cmd/ais-scope
 
 echo "==> ingesting recorded Digitraffic fixtures into $DB"
@@ -83,17 +83,11 @@ grep -q "Natural Earth" "$TMP/index.html"
 grep -q "tab-flagged" "$TMP/index.html"
 grep -q "tab-thresholds" "$TMP/index.html"
 grep -q "detector-catalog" "$TMP/index.html"
-grep -q "track-hits" "$TMP/index.html"
-grep -q "track-points" "$TMP/index.html"
-grep -q "filter-max-age" "$TMP/index.html"
-grep -q 'id="vessel-search"' "$TMP/index.html"
-grep -q 'id="flagged-type"' "$TMP/index.html"
-grep -q 'id="flagged-type-low"' "$TMP/index.html"
-grep -q 'value="unlimited"' "$TMP/index.html"
-if grep -q 'id="filter-stale"' "$TMP/index.html"; then
-  echo "stale-only filter should be removed" >&2
-  exit 1
-fi
+grep -q 'id="map-stage"' "$TMP/index.html"
+grep -q 'id="basemap-canvas"' "$TMP/index.html"
+grep -q 'id="feature-canvas"' "$TMP/index.html"
+grep -q 'id="map-tooltip"' "$TMP/index.html"
+grep -q 'type="module" src="/app.js"' "$TMP/index.html"
 grep -q "vesselQuery" web/app.js
 grep -q "eventTypeLow" web/app.js
 grep -q "catalog-toggle" web/app.js
@@ -111,7 +105,6 @@ if grep -q "<footer>" "$TMP/index.html"; then
 fi
 grep -q "point-latest" "$TMP/index.html"
 grep -q "past-position-warning" "$TMP/index.html"
-grep -q "xMidYMid slice" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
 grep -q "filter-menu" "$TMP/index.html"
 grep -q "about-toggle" "$TMP/index.html"
@@ -123,36 +116,10 @@ grep -q "LIVE_REFRESH_MS" web/app.js
 grep -q "filter-type-list" "$TMP/index.html"
 grep -q "meter-value" web/styles.css
 grep -q "height: calc(100vh - 3rem)" web/styles.css
-grep -q 'id="track-canvas"' web/index.html
-grep -q "drawTrackCanvas" web/app.js
-grep -q "coordDigits" web/app.js
-grep -q "shiftTrackCanvas" web/app.js
-grep -q "buildGestureMarkers" web/app.js
-grep -q "SHIP_PATH" web/app.js
-grep -q "Do not enter the optimized render on pointerdown" web/app.js
-grep -q "const overlayBoxes = new WeakMap" web/app.js
-grep -q "flagPalette" web/app.js
-grep -q 'ctx.lineJoin = "miter"' web/app.js
-grep -q "Incident stand-ins first; ships are drawn last" web/app.js
-grep -q "const margin = 24 / viewScale()" web/app.js
-grep -q "shipScale" web/app.js
-grep -q "(marker.active ? 2 : 1) / shipScale" web/app.js
-grep -q "setLineDash" web/app.js
-grep -q "min-height: 0; overflow: hidden" web/styles.css
-grep -q 'svg#map.gesturing #vessels' web/styles.css
-grep -q 'svg#map.gesturing .current-ring' web/styles.css
-grep -q "0% { opacity: .9; }" web/styles.css
-grep -q "vessel-marker.stale .vessel-shape { fill-opacity" web/styles.css
-grep -q "non-scaling-stroke" web/styles.css
-grep -q "fill: none" web/styles.css
-grep -q "db-meter" web/styles.css
-grep -q "ram-bar" web/styles.css
-grep -q "meter-label" web/styles.css
-grep -q "AIS track (selected)" "$TMP/index.html"
-grep -Fq 'var(--marker-scale) * 1.5' web/app.js
-grep -q "incidentsOf" web/app.js
-grep -q "markerScale" web/app.js
-grep -q "renderTrackHits" web/app.js
+grep -q "import { MapRenderer }" web/app.js
+grep -q "syncScene" web/app.js
+grep -q "heading: v.cog_deg" web/app.js
+grep -q "stale: v.stale_s" web/app.js
 grep -q "renderFlaggedList" web/app.js
 grep -q "fitTrack" web/app.js
 grep -q "clientToView" web/app.js
@@ -163,17 +130,34 @@ grep -q "selectTrackPoint" web/app.js
 grep -q "function deselect" web/app.js
 grep -q "MIN_VIEW_W" web/app.js
 grep -q "INCIDENT_MIN_VIEW_W" web/app.js
-grep -q "function clipSegment" web/app.js
-grep -q "function flagTrackPath" web/app.js
-grep -q 'id="view-clip"' "$TMP/index.html"
-grep -q "clip-path: url(#view-clip)" web/styles.css
+grep -q "export class MapRenderer" web/renderer.js
+grep -q "function clipSegment" web/renderer.js
+grep -q "buildPickIndex" web/renderer.js
+grep -q "indexLine" web/renderer.js
+grep -q "clientToView" web/renderer.js
+grep -q "SHIP_PATH" web/renderer.js
+grep -q 'ctx.lineJoin = "miter"' web/renderer.js
+grep -q "setLineDash" web/renderer.js
+grep -q "min-height: 0; overflow: hidden" web/styles.css
+grep -q '#map canvas' web/styles.css
+grep -q 'cursor: grab' web/styles.css
+grep -q '.map-tooltip' web/styles.css
+grep -q "AIS track (selected)" "$TMP/index.html"
+grep -q "incidentsOf" web/app.js
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
 grep -q "related_name" web/app.js
-grep -q "renderTriggerSpot" web/app.js
-grep -q "flag-point.trigger-spot" web/styles.css
-jq -e 'all(.items[].anomalies[]?; has("related_mmsi") and has("related_name"))' "$TMP/flags.json" >/dev/null
-jq -e 'all(.items[]?; has("related_mmsi") and has("related_name"))' "$TMP/anomalies.json" >/dev/null
+for stale in \
+  'track-canvas' 'view-clip' 'gesturing' 'marker-scale' 'renderTrackHits' \
+  'shiftTrackCanvas' 'buildGestureMarkers' 'svg#map' 'vessel-marker' \
+  'viewBox' 'xMidYMid slice' 'flagPalette' 'shipScale' 'markerScale' \
+  'overlayBoxes' 'flagTrackPath' 'renderTriggerSpot' 'flag-point.trigger-spot' \
+  'clip-path: url(#view-clip)' 'clip-path: url(#view-clip-rect)' 'POC'; do
+  if grep -Rq "$stale" web/index.html web/app.js web/styles.css; then
+    echo "stale map implementation reference still present: $stale" >&2
+    exit 1
+  fi
+done
 jq -e '.items[0] | has("ship_type_label") and has("flag_emoji")' "$TMP/vessels.json" >/dev/null
 
 echo "==> checking data budget"

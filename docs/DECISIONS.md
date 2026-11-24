@@ -44,6 +44,7 @@ request asked for: decisions and their reasoning live here.
 | 025 | Ads-free, public read-only demo in v1 | Accepted |
 | 026 | Suspected-collision detector, unconfirmed by design | Accepted |
 | 027 | RAM traffic buffer with shutdown flush and incident sampling (POC) | Accepted |
+| 028 | Canvas2D + sprite renderer for the map | Accepted |
 
 ---
 
@@ -701,7 +702,7 @@ defamatory.
 
 ## ADR-021 — UTC everywhere; event time vs receive time
 
-**Status:** Accepted; display rule amended for the POC UI
+**Status:** Accepted; display rule amended for the current UI
 
 **Context.** AIS timestamps are UTC seconds with no date, receiver clocks drift, and
 messages arrive out of order. Mixing local time and receive time creates subtle,
@@ -942,6 +943,57 @@ incident.
   and the one-shot `ingest` command flush explicitly.
 - Incident IDs are persisted with flags, so grouping is stable across restarts;
   legacy rows without an ID are treated as single-fixing incidents until flushed.
+
+---
+
+## ADR-028 — Canvas2D + sprite renderer for the map
+
+**Status:** Accepted
+
+**Date:** 2026-11-24
+
+**Context.** The map started as SVG layers with a temporary canvas stand-in used
+only during pan/pinch. At full Baltic load the browser has roughly 950 visible
+vessels, 96 flagged tracks with about 25,000 stored points, and hundreds of
+incident markers. SVG style recalculation and DOM hit targets made dense traffic
+hard to read, and mixed SVG/canvas geometry made clicks zoom and recenter in ways
+that felt arbitrary. The server target is a low-power ARM device sharing hardware
+with other services, so the browser must do its own culling without adding new
+server endpoints or heavyweight queries. Mobile touch input must work at the same
+data volume as desktop.
+
+**Decision.** One `MapRenderer` owns all map pixels using two Canvas2D layers:
+a basemap canvas for the grid, shoreline and city labels, and a feature canvas
+for vessels, flag tracks, incidents, the selected track and track points. Vessel
+glyphs are pre-rasterised into a heading/type sprite atlas; each frame is mostly
+`drawImage` calls rather than per-ship paths or DOM nodes. The renderer rebuilds
+a scene from application state and uses projected-coordinate spatial grids plus
+screen-space segment tests for picking. Culling, dash clipping and point
+decimation happen in screen space. Camera gestures only change the view; clicking
+a feature centres it at the current zoom, while an explicit **Fit track** button
+changes zoom. No gesture-only stand-in or SVG map layer remains.
+
+**Alternatives considered.**
+- *Keep SVG and improve culling*: cheaper to patch, but thousands of transform
+  updates and DOM hit targets still compete with the low-power backend and
+  mobile browser, and the two coordinate systems kept focus behaviour confusing.
+- *WebGL*: faster for very large point clouds, but overkill for roughly a
+  thousand visible vessels and a bounded number of tracks. It would add shader
+  and context-loss complexity without a measured need at Baltic scale.
+- *Server-side raster tiles*: moves work off the client but needs new endpoints,
+  caching and storage on the constrained server, and makes live replay and
+  per-fix interaction harder.
+
+**Consequences.**
+- Renderer code now owns palette, projection, hit testing and drawing; these must
+  stay in sync with the application's scene builder.
+- The backend stays unchanged: JSON limits, caching and gzip are still what keep
+  the low-power server viable.
+- Keyboard, mouse, wheel and pointer-event paths are tested against real Baltic
+  data at desktop and phone viewport sizes; visual regression checks use canvas
+  pixels rather than SVG selectors.
+- If the dataset grows by an order of magnitude, revisit WebGL or server tiles
+  with measurements from this renderer first.
 
 ---
 

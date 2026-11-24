@@ -32,6 +32,38 @@ real Postgres integration tests, and the replay/triage flows get Playwright E2E.
 | Performance | k6, Go benchmarks | nightly | schedule |
 | Golden day | `go test` + fixture day | nightly | schedule |
 
+## 1.1 Current frontend validation
+
+The shipped UI has no build step. In addition to `node --check web/app.js` and
+`node --check web/renderer.js`, the Canvas2D renderer is validated in Chromium
+through the DevTools protocol against the local server and the real Baltic DB,
+not just a synthetic fixture. The measured baseline had 254,790 stored positions,
+roughly 950 vessels in the default viewport, 96 flagged MMSIs, 231 anomalies and
+25,099 flagged track points after the per-vessel cap.
+
+The current release gate checks:
+
+- No uncaught exceptions or console errors after boot and data load.
+- Both canvases are sized to the map stage at the device pixel ratio, and both
+  contain drawn pixels; the feature canvas has visible vessel colours for each
+  active ship type rather than only the fallback colour.
+- Wheel zoom keeps the world point under the cursor fixed (drift was ~0.002
+  projected units in the measured run); real pointer drags move the view by the
+  expected screen delta; a two-finger pinch halves the view width as expected.
+- Clicking a vessel, flagged track or incident keeps the zoom and centres the
+  clicked object. Clicking a historic track point shows the historical-position
+  warning and Prev/Next controls without changing zoom. Empty-map clicks and
+  Escape clear the selection.
+- Hover picking returns the vessel under the cursor and shows its label; page
+  scroll refreshes the cached map rectangle so tooltip coordinates stay correct.
+- At 390 × 844 CSS pixels with DPR 2, there is no horizontal page scroll, the
+  canvases resize to 664 × 768 device pixels, and full traffic still renders.
+- Review decisions, playhead and view survive reload through `localStorage`;
+  review state is never written to the database.
+
+The Playwright/Vitest stack below remains the longer-term automated target; the
+checks above are the manual/CDP gate used for the current no-build frontend.
+
 ## 2. Backend unit tests
 
 ### 2.1 What must be pure and tested

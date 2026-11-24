@@ -612,6 +612,38 @@ type PlaybackState = {
 
 ## 7. Frontend architecture
 
+### 7.1 Current implementation
+
+The runnable app has no build step, CDN or external tile dependency. `web/app.js`
+owns application state, data loading, filters, replay and the sidebar;
+`web/renderer.js` is the only component that draws map pixels.
+
+```
+state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canvas2D layers
+  ▲                              │                       ├─ basemap: grid, land, cities
+  │                              │                       └─ features: sprites, tracks, flags
+  └──────── pointer/clientToView ◀┘ pick() ──▶ spatial grids + screen segments
+```
+
+- **Basemap canvas** is redrawn when the view or static geometry changes. The
+  shoreline GeoJSON becomes reusable `Path2D` objects once.
+- **Feature canvas** draws pre-rasterised heading/type vessel sprites, flagged
+  track segments, incident markers, the selected track and its points. Screen-space
+  clipping and point decimation bound the work even with the full Baltic dataset.
+- **Picking** is done in projected coordinates using per-feature spatial grids;
+  a screen-space segment pass handles long track lines. The canvases have no DOM
+  hit targets and never receive pointer events themselves.
+- **Camera** is a single `{x, y, w, h}` projected rectangle. Wheel, pinch, drag
+  and keyboard gestures only change it. Clicking a feature centres the current
+  view on that feature; fitting the whole track is a separate explicit action.
+- **Backend contract** stays small: the existing read endpoints and gzip/caching
+  are sufficient. Rendering work is local to the browser, so the low-power ARM
+  server is not asked for tiles or extra queries.
+
+The React/TanStack/deck.gl structure below is the **longer-term production
+target** if the product outgrows the current single-page app. It is not the code
+that runs today.
+
 ```
 URL params ──▶ typed schema ──▶ filter/time store ──▶ query keys
                                                    │

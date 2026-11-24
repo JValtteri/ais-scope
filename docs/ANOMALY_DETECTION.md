@@ -721,7 +721,7 @@ confidence is low.
 - Grouping must not hide a severe event: if any detection is high/critical, the row
   is high/critical even if the aggregate score is lower (defensive rule).
 
-**POC incident rule.** The runnable single-source POC treats one kind of
+**Baseline incident rule.** The runnable single-source app treats one kind of
 suspicious behaviour (for example, repeated apparent teleports during GPS
 jamming) as one incident. The first flag is saved immediately, repeated flags of
 that kind are saved at five-minute resolution, and a different kind of flag
@@ -927,9 +927,9 @@ in the Gulf of Finland and poor in the Danish straits is not ready.
 
 ## 10. Presentation in the UI
 
-The runnable POC exposes the detector catalog through `GET /api/v1/detectors`
+The runnable app exposes the detector catalog through `GET /api/v1/detectors`
 and renders it in the UI's **Thresholds** tab. Categories that are not yet
-evaluated by the POC are labelled "Planned"; the active teleport thresholds are
+evaluated by the current app are labelled "Planned"; the active teleport thresholds are
 read from the same config used by the tracker.
 
 ### 10.1 List row

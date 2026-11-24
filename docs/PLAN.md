@@ -11,6 +11,13 @@ The product's differentiator is not the map — many services show ships — it 
 **explainable anomaly triage**: every flagged vessel carries the evidence, the
 thresholds, and a highlighted track segment that justify the flag.
 
+**Current status.** The project is no longer a POC. The runnable single-source
+build is being developed toward a feature-complete product on PC and mobile. The
+map is now a full Canvas2D + sprite renderer that has been checked against the
+complete local Baltic dataset; remaining product work is described in
+[ROADMAP.md](ROADMAP.md). The larger stack in this plan remains a target, not the
+current deployment.
+
 ## 2. Users and jobs to be done
 
 | User | Job | What success looks like |
@@ -168,6 +175,17 @@ As the maintainer, I want to know when ingestion or detection breaks.
 ## 7. Feature specification
 
 ### 7.1 Map
+
+**Current implementation.** The no-build frontend uses two Canvas2D layers. The
+basemap canvas caches the grid, coarse shoreline and city labels; the feature
+canvas draws pre-rasterised vessel sprites, flagged tracks, incidents and the
+selected track. Picking uses projected spatial grids and screen-space segment
+tests, so no SVG nodes or per-feature DOM hit targets are involved. Ordinary
+clicks centre the clicked object without changing zoom; the explicit **Fit track**
+control changes zoom. The renderer must remain usable with roughly a thousand
+visible vessels and tens of thousands of flagged points on phone-sized screens.
+
+**Longer-term target:**
 
 - Basemap: MapLibre style from OpenFreeMap; self-hosted Protomaps fallback.
 - Layers (bottom → top): basemap, AIS density heatmap (optional), track trails,

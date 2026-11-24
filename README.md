@@ -4,14 +4,14 @@ A Baltic Sea AIS tracking and analysis app: live vessel map, time rewind/replay,
 vessel inspection with photos where available, and a triage view of physically
 suspicious tracks with explicit, human-readable evidence.
 
-**Status: single-source POC implemented; now growing toward the full product.**
-The repository contains the planning documents plus a runnable Go POC: a bounded
-in-memory traffic buffer with SQLite persistence, Digitraffic REST ingestion,
-read API, one versioned teleport detector, and an interactive web UI. SQLite is
-intentionally retained while the UI and detector workflow mature;
-Docker/PostgreSQL are deferred and will be re-assessed later. The POC uses one
-local file and one data source to stay within the 1 GB development-data cap. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for the build order and test gates.
+**Status: no longer a POC — actively moving toward a feature-complete product.**
+The repository contains a runnable single-source app: a bounded in-memory traffic
+buffer with SQLite persistence, Digitraffic REST ingestion, a read API, versioned
+detectors with human-readable evidence, and an interactive Canvas2D web UI.
+SQLite is intentionally retained while the product and detector workflow mature;
+Docker/PostgreSQL are deferred and will be re-assessed later. One local file and
+one data source keep the development dataset within the 1 GB cap. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for the remaining work and test gates.
 
 ## What the app will do
 
@@ -35,7 +35,7 @@ local file and one data source to stay within the 1 GB development-data cap. See
 
 | Document | Contents |
 |---|---|
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Ordered implementation steps, test gates, POC definition of done |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Remaining implementation steps, test gates, release criteria |
 | [docs/PLAN.md](docs/PLAN.md) | Product scope, user stories, phases, estimates, risks, acceptance criteria |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Decision record (ADR-style) with alternatives and reasoning |
 | [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) | Free AIS source evaluation, coverage, licensing, backfill strategy |
@@ -43,7 +43,7 @@ local file and one data source to stay within the 1 GB development-data cap. See
 | [docs/ANOMALY_DETECTION.md](docs/ANOMALY_DETECTION.md) | Detector formulas, thresholds, scoring, false-positive controls |
 | [docs/TESTING.md](docs/TESTING.md) | Unit, property, integration, E2E, performance, and detector-evaluation tests |
 
-## POC quickstart
+## Quickstart
 
 Requires Go 1.26+ (the module pins the toolchain) and `jq` for the smoke check.
 No Docker, database server, or API key is needed.
@@ -122,7 +122,7 @@ API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
 `/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
 geometry for the map, in one bounded response). The API is read-only: a client
-cannot modify the database, so no auth layer is needed in this offline POC.
+cannot modify the database, so no auth layer is needed in this offline, read-only app.
 API requests are limited per client IP (60-request burst, then 2/s) and
 expensive map queries are capped at four concurrent requests; health checks use
 a separate read-only SQLite connection so they stay responsive under load.
@@ -133,57 +133,41 @@ so unchanged data can be revalidated with `304 Not Modified`. Larger JSON
 responses are gzip-compressed when the client accepts it. `/health` reports
 `data_version`, which increases once per applied ingest snapshot.
 
-### POC map UI
+### Canvas map UI
 
 The UI has no build step, CDN, or external tiles:
 
+- The map is drawn entirely in Canvas2D. A cached basemap canvas holds the grid,
+  shoreline and city labels; a feature canvas holds vessel sprites, flagged
+  tracks, incidents, the selected track and its points. Vessel glyphs are
+  pre-rasterised into a heading/type sprite atlas, and picking uses projected
+  spatial grids plus screen-space segment tests. There is no SVG layer, no
+  gesture-only stand-in, and no full DOM restyle during pan or zoom.
 - Pan by dragging; zoom with the wheel, a two-finger pinch, `+`/`−` buttons, or
-  keyboard arrows; `0` resets the view. Manual zoom goes roughly five button
-  steps closer than the track-fit limit. Vessel markers, flags and labels use
+  keyboard arrows; `0` resets the view. Markers, labels and stroke widths use
   fixed pixel sizes at every zoom and on every screen width, so dense traffic
   stays readable on phones as well as desktops. The map view covers the whole
   map panel on wide and narrow windows; the excess is cropped instead of
-  leaving empty letterbox bars. The view, selected vessel, and playhead
-  position are saved in browser `localStorage`.
+  leaving empty letterbox bars. The view, selected vessel, and playhead position
+  are saved in browser `localStorage`.
 - An offline Natural Earth shoreline layer gives the map a recognisable Baltic
-  outline without network access.
-- The UI checks `/health` every five seconds and whenever the browser tab
-  becomes visible again, and only re-fetches the map endpoints when the
-  reported `data_version` changes (or a review decision forces a refresh).
-  Identical in-flight requests are coalesced and playback steps are throttled
-  to 400 ms so a slow server is not flooded. Playback, the selected vessel, and
-  the current map view are preserved across refreshes. Offscreen vessels,
-  flagged tracks and incidents are culled on zoom, viewBox writes are coalesced
-  into one per animation frame, and a small badge marks heavier map rebuilds so
-  slow mobile devices stay responsive and show what is happening. The selected
-  track is painted on a canvas with screen-space point decimation and no
-  decorative glow or per-point arrows. The optimized render starts only when a
-  drag or pinch actually begins, so a click still reaches the ship, flag or
-  track underneath. Its stand-ins are built and painted before the SVG layers
-  are hidden, with marker colours and boxes cached at render time, so entering
-  the mode does not force a full restyle of thousands of nodes. During a pan the
-  canvas bitmap is simply translated and culling is deferred to the end of the
-  gesture; the heavy vessel and incident SVG layers are replaced by screen-space
-  canvas ship silhouettes in their real ship-type colours, clipped to the map.
-  Stand-ins follow the normal layer order — flagged dashes, selected track,
-  incident markers, then ships — and use screen-space stroke widths and dash
-  patterns. Culling margins are derived from the viewBox-to-screen scale so they
-  stay correct on wide, narrow and square viewports. The current-position ring
-  fades by opacity alone instead of animating its SVG radius, and the viewBox
-  gains precision as the zoom deepens so slow drags do not quantise to
-  screen-pixel jumps. At deep zoom the flagged layer is clipped to the view and
-  visible track segments are rebuilt from clipped subpaths, so a long dashed
-  track cannot make the browser lay out thousands of offscreen dashes. Incident
-  focus also has a legible minimum width instead of zooming to the manual floor
-  when two AIS fixes are only metres apart. Full detail returns shortly after
-  the gesture ends.
-- Selecting a vessel on the map or in either list zooms to the tightest level
-  that still shows its entire track, then centres it; **Center on vessel** in
-  the detail panel repeats that framing after the map has been moved. Stale
+  outline without network access. Shoreline paths are projected once and reused
+  by every frame.
+- The UI checks `/health` every five seconds and whenever the browser tab becomes
+  visible again, and only re-fetches the map endpoints when the reported
+  `data_version` changes (or a review decision forces a refresh). Identical
+  in-flight requests are coalesced and playback steps are throttled to 400 ms so
+  a slow server is not flooded. Playback, selection and view are preserved
+  across refreshes. Offscreen features are culled, long screen-space segments are
+  clipped, and grid indices keep hit testing proportional to what is under the
+  cursor rather than to the whole 250k-position dataset. Draws are coalesced into
+  one animation frame; a small badge marks heavier scene rebuilds.
+- Clicking a vessel, flag, incident or track keeps the current zoom and centres
+  the map on the thing that was clicked. Only the explicit **Fit track** button
+  changes zoom to frame the whole track, which avoids surprising jumps. Stale
   tracks are dimmed relative to fresh ones, and stale ship markers keep their
-  ship-type colour at reduced opacity instead of switching to a separate warning
-  colour. Direction arrows, start/current-position indicators and flag evidence
-  remain aligned at every zoom level.
+  ship-type colour at reduced opacity. Direction arrows, current-position
+  crosshair and flag evidence stay aligned at every zoom level.
 - Every fix on the selected track has a small clickable marker. Clicking one
   shows the vessel's position report at that time, with a warning that the fix is
   historical; the Prev/Next buttons step through the track and **Back to latest**
@@ -205,7 +189,7 @@ The UI has no build step, CDN, or external tiles:
   in a ship's review list moves the playhead to the event time, and the other
   vessel named in a pair incident is a link that selects that ship.
 - The **Thresholds** tab lists every documented anomaly category, its codes,
-  and its threshold values. The active POC values come from the detector config;
+  and its threshold values. The active values come from the detector config;
   the other rows are marked as planned rather than presented as live rules.
 - The playhead has time and flag ticks for easier seeking, the map includes
   small offline city labels, and the Filters menu can narrow vessels by name,

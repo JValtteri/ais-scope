@@ -1,8 +1,9 @@
 # Implementation Roadmap
 
 This roadmap translates [PLAN.md](PLAN.md) into an ordered, testable build
-sequence. It deliberately starts with a **small, single-source POC** before any
-of the larger infrastructure in the architecture document is introduced.
+sequence. The early single-source baseline steps are complete; the project is no
+longer a POC and is now moving toward a feature-complete product. The remaining
+phases introduce larger infrastructure only where the measured workload needs it.
 
 ## 0. Environment constraints (override the planning envelope)
 
@@ -14,14 +15,14 @@ they are explicitly revised:
 | Total project data on disk | **1 GB absolute maximum** | `du -sh data testdata` in smoke checks; no dataset download may exceed the remaining budget |
 | Local database | 50 MB default, 1000 MB absolute ceiling | retention pruning + size-based pruning after every ingest batch |
 | Committed fixture data | ≤ 5 MB | small recorded JSON snapshots only, with attribution |
-| Live history horizon (POC) | 24 h, configurable | oldest positions deleted by retention job |
-| External services | none | single SQLite file, no Docker dependency for the POC |
+| Live history horizon (baseline) | 24 h, configurable | oldest positions deleted by retention job |
+| External services | none | single SQLite file, no Docker dependency in the current deployment |
 | Data sources | **Digitraffic only** | one adapter; other sources stay behind the adapter boundary |
 
-The POC is not the production architecture. SQLite replaces
-Postgres/TimescaleDB/PostGIS and REST polling replaces MQTT **for this step
-only**. The core types, normalizer, and detector interfaces are written so they
-can be reused unchanged when the production store and live connector arrive.
+The current build is not the eventual production architecture. SQLite replaces
+Postgres/TimescaleDB/PostGIS and REST polling replaces MQTT **for this deployment**.
+The core types, normalizer, and detector interfaces are written so they can be
+reused unchanged when the production store and live connector arrive.
 
 ## 1. Build order
 
@@ -36,14 +37,14 @@ clean positions exist.
 | 2 | Pure core | `core.Fix`, `core.Vessel`, geodesy, AIS sentinel normalization, dedupe key `(mmsi, event_ts)`. | Table-driven unit tests for coordinates, placeholder MMSIs, unavailable SOG/heading/ROT, out-of-order input, duplicate collapse. ≥ 90% coverage on `core`/normalizer. | No invalid fix reaches storage in tests. |
 | 3 | Bounded store | SQLite schema for `position`, `vessel`, `ingest_state`; upsert, latest-fix query, track query, retention + size pruning. | Integration tests against a temp file DB: upsert idempotency, query correctness, pruning. A tiny-cap test asserts the file shrinks below the cap after inserts. | Repeated ingest is idempotent and DB stays under budget. |
 | 4 | Ingest adapter + CLI | Digitraffic REST client (`Digitraffic-User`, gzip), `ingest` command for fixture or live polling, ingest state and error recording. | `httptest` fake source tests for request headers, decode, retry/backoff limits, and malformed payloads. Manual 10-minute live poll smoke. | 10 minutes of polling leaves < 1% rejected rows and a healthy `ingest_state`. |
-| 5 | Read API | `/api/v1/health`, `/vessels`, `/vessels/{mmsi}`, `/vessels/{mmsi}/track`. JSON only for the POC. | `httptest` handler tests seeded from the fixture: bbox filter, time filter, pagination limits, 404/400 paths, health fields. | API responses are deterministic from a fixture and bounded in size. |
+| 5 | Read API | `/api/v1/health`, `/vessels`, `/vessels/{mmsi}`, `/vessels/{mmsi}/track`. JSON only in the baseline. | `httptest` handler tests seeded from the fixture: bbox filter, time filter, pagination limits, 404/400 paths, health fields. | API responses are deterministic from a fixture and bounded in size. |
 | 6 | First detector + evidence | Teleport detector with versioned evidence: distance, dt, implied speed, outlier flag, caveats. | Synthetic unit tests: implausible jump flagged, single outlier downgraded, normal transit not flagged, axis-aligned jump downgraded, long gaps skipped. Fixture smoke checks the anomaly endpoint shape. | Every returned anomaly has non-empty evidence and a detector version. |
 | 7 | Minimal UI | Vanilla HTML/CSS/JS: Baltic bbox map, vessel list, detail panel, track, time slider, anomaly list, attribution and coverage caveat. No build step, no CDN dependency. | Manual smoke with Playwright not yet required: load page, click vessel, scrub time, open evidence. Keyboard-reachable controls checked by hand. | A reviewer can reproduce a vessel track and an anomaly from the UI. |
-| 8 | POC review | Volume measurement from the sample, updated ADRs, cleanup list. | `go test ./...`, `go vet ./...`, `make smoke`, `du -sh data testdata`. | POC demo passes with < 50 MB DB and no unexplained rejected rows. |
+| 8 | Baseline review | Volume measurement from the sample, updated ADRs, cleanup list. | `go test ./...`, `go vet ./...`, `make smoke`, `du -sh data testdata`. | Baseline demo passes with < 50 MB DB and no unexplained rejected rows. |
 
-### Current increment after the POC review
+### Completed product increments
 
-The first post-POC increment stays on SQLite and one source while moving toward
+The first product increment stays on SQLite and one source while moving toward
 the full product. It adds map pan/zoom, an offline shoreline layer, flagged-track
 and flag-event overlays, selected-track indicators, click-to-select on tracks,
 a detail panel above tabbed Vessels/Flagged lists (with a flagged-track count
@@ -53,7 +54,7 @@ and browser-side view/session persistence. Its exit gate is the existing
 synthetic flagged track renders on the map. Docker and Postgres are deliberately
 not introduced in this increment.
 
-A second increment stays on the same POC storage and source while improving
+A second increment stays on the same storage and source while improving
 review ergonomics: clicking a selected track fits it in the map using
 aspect-correct screen-to-viewBox geometry; the playhead has time and flag ticks;
 the map has offline city labels and a filter menu; flagged tracks have distinct
@@ -77,6 +78,16 @@ labels from playhead ticks, shortens the stale-marker threshold from 10 minutes
 to 5 minutes, compresses the header into one row with the health summary and
 ⓘ popover, and
 scrolls the sidebar to Vessel detail when a new track is selected.
+
+The frontend is now a full Canvas2D + sprite renderer rather than an SVG map
+with a temporary canvas gesture layer. The basemap canvas caches the grid,
+shoreline and city labels; the feature canvas draws pre-rasterised vessel glyphs,
+flagged tracks, incidents, the selected track and track points. Picking uses
+projected spatial grids and screen-space segment tests. Ordinary clicks centre
+on the clicked object without changing zoom; the explicit **Fit track** control
+frames the whole track. The renderer was validated against the full local Baltic
+dataset, including dense traffic and phone-sized viewports, before replacing the
+old path. This is the current frontend baseline.
 
 After step 8, continue with the production phases in [PLAN.md](PLAN.md) §9,
 reordered as follows so risk decreases fastest:
@@ -122,7 +133,7 @@ Rules:
 - The 1 GB cap is tested, not just documented: a test uses a tiny cap and
   verifies pruning reduces both row count and file size.
 
-## 3. POC definition of done
+## 3. Completed baseline definition of done
 
 - [x] `go test ./...` and `go vet ./...` pass without network access.
 - [x] `make smoke` starts from a fixture and serves the UI and API.

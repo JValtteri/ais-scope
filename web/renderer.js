@@ -1,0 +1,827 @@
+// Screen-space Canvas2D renderer for the AIS map.
+//
+// The map is drawn in two layers:
+//   * basemap canvas - grid, shoreline and city labels, redrawn only when the
+//     view changes;
+//   * feature canvas - vessels, incident geometry and the selected track.
+//
+// Vessel glyphs are rasterised once into a heading/type sprite atlas. Every
+// frame is then a small number of drawImage calls instead of thousands of SVG
+// nodes with CSS transforms and a style recalculation. Hit testing is done from
+// a projected-coordinate spatial grid; the canvases themselves never receive
+// pointer events.
+
+const SHIP_TYPES = [
+  "cargo", "tanker", "passenger", "fishing", "tug",
+  "military", "leisure", "other", "unknown",
+];
+const HEADING_STEPS = 72;
+const SHIP_PATH = [[0, -7], [4, 6], [0, 3], [-4, 6]];
+const SHIP_SPRITE_CSS = 26;
+const GRID_CELL = 8;
+
+function readPalette() {
+  const style = getComputedStyle(document.documentElement);
+  const value = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+  const ship = {};
+  for (const type of SHIP_TYPES) ship[type] = value(`--type-${type}`, "#8fa8bb");
+  return {
+    bg: value("--bg", "#0c1520"),
+    panel: value("--panel", "#142230"),
+    line: value("--line", "#2d4356"),
+    text: value("--text", "#e5eef5"),
+    muted: value("--muted", "#9bb0c1"),
+    accent: value("--accent", "#63c7d6"),
+    accentBright: value("--accent-bright", "#9ceaff"),
+    warning: value("--warning", "#f2b366"),
+    danger: value("--danger", "#ef7d7d"),
+    gap: value("--gap-line", "#4b4bef"),
+    teleport: value("--teleport-line", "#7d7def"),
+    reviewed: "#799a91",
+    ship,
+    landFill: "#17303a",
+    landStroke: "#457785",
+    grid: "#213648",
+    gridLabel: "#6d879b",
+    outline: "#06131b",
+    halo: "rgba(6, 19, 27, 0.92)",
+  };
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function emptyScene() {
+  return {
+    land: [], cities: [], vessels: [], flaggedTracks: [], incidents: [],
+    track: [], current: null, trackStale: false, selected: null,
+    selectedPoint: null, highlight: null,
+    grid: null,
+  };
+}
+
+// Liang-Barsky segment clip in screen space. Stops a long track at deep zoom
+// from making the canvas engine lay out hundreds of thousands of offscreen
+// pixels (especially when a dash pattern is active).
+function clipSegment(a, b, minX, minY, maxX, maxY) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let t0 = 0, t1 = 1;
+  const p = [-dx, dx, -dy, dy];
+  const q = [a.x - minX, maxX - a.x, a.y - minY, maxY - a.y];
+  for (let i = 0; i < 4; i++) {
+    if (p[i] === 0) {
+      if (q[i] < 0) return null;
+      continue;
+    }
+    const r = q[i] / p[i];
+    if (p[i] < 0) {
+      if (r > t1) return null;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return null;
+      if (r < t1) t1 = r;
+    }
+  }
+  return [
+    { x: a.x + t0 * dx, y: a.y + t0 * dy },
+    { x: a.x + t1 * dx, y: a.y + t1 * dy },
+  ];
+}
+
+function makeMarkerSprite(palette, kind, dpr) {
+  const size = 18;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = Math.ceil(size * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const c = size / 2;
+  const colors = {
+    pending: palette.warning,
+    reviewed: palette.reviewed,
+    selected: palette.accentBright,
+    gap: palette.gap,
+    teleport: palette.teleport,
+    point: palette.accentBright,
+    pointSelected: "#ffffff",
+    start: "#7ee0a0",
+  };
+  ctx.fillStyle = colors[kind] || palette.warning;
+  ctx.strokeStyle = palette.outline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (kind === "point" || kind === "pointSelected" || kind === "start") {
+    const r = kind === "pointSelected" ? 4.2 : kind === "start" ? 3.6 : 3.2;
+    ctx.arc(c, c, r, 0, Math.PI * 2);
+  } else if (kind === "gap" || kind === "teleport") {
+    ctx.moveTo(c, c - 5);
+    ctx.lineTo(c + 5, c);
+    ctx.lineTo(c, c + 5);
+    ctx.lineTo(c - 5, c);
+    ctx.closePath();
+  } else {
+    // Pending/reviewed/selected incidents use a dot inside a dark ring, which
+    // reads more clearly than a triangle at the 4 px size used at wide zoom.
+    ctx.arc(c, c, 3.8, 0, Math.PI * 2);
+  }
+  ctx.fill();
+  ctx.stroke();
+  return { canvas, size };
+}
+
+export class MapRenderer {
+  constructor(options) {
+    this.stage = options.stage;
+    this.map = options.map;
+    this.basemapCanvas = options.basemapCanvas;
+    this.featureCanvas = options.featureCanvas;
+    this.tooltip = options.tooltip;
+
+    this.palette = readPalette();
+    this.scene = emptyScene();
+    this.view = { x: 0, y: 0, w: 800, h: 600 };
+    this.rect = { left: 0, top: 0, width: 0, height: 0 };
+    this.width = 0;
+    this.height = 0;
+    this.dpr = 1;
+    this.frame = 0;
+    this.vesselGrid = new Map();
+    this.incidentGrid = new Map();
+    this.pointGrid = new Map();
+    this.lineGrid = new Map();
+    this.pickLines = [];
+    this.pointHits = [];
+
+    this.baseCtx = this.basemapCanvas.getContext("2d");
+    this.ctx = this.featureCanvas.getContext("2d");
+
+    this.buildSprites();
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver.observe(this.stage);
+    this.resize();
+  }
+
+  // --- setup ---------------------------------------------------------------
+
+  buildSprites() {
+    const dpr = this.dpr || 1;
+    const cell = Math.ceil(SHIP_SPRITE_CSS * dpr);
+    const atlas = document.createElement("canvas");
+    atlas.width = cell * HEADING_STEPS;
+    atlas.height = cell * SHIP_TYPES.length;
+    const ctx = atlas.getContext("2d");
+
+    for (let typeIndex = 0; typeIndex < SHIP_TYPES.length; typeIndex++) {
+      const type = SHIP_TYPES[typeIndex];
+      for (let heading = 0; heading < HEADING_STEPS; heading++) {
+        ctx.save();
+        ctx.translate(heading * cell + cell / 2, typeIndex * cell + cell / 2);
+        ctx.rotate((heading * Math.PI * 2) / HEADING_STEPS);
+        // The SVG glyph was 1.5x its local path. Bake that into the sprite so a
+        // frame is a plain drawImage with no per-ship path or transform.
+        ctx.scale(1.5 * dpr, 1.5 * dpr);
+        ctx.beginPath();
+        ctx.moveTo(SHIP_PATH[0][0], SHIP_PATH[0][1]);
+        for (let i = 1; i < SHIP_PATH.length; i++) ctx.lineTo(SHIP_PATH[i][0], SHIP_PATH[i][1]);
+        ctx.closePath();
+        ctx.fillStyle = this.palette.ship[type] || this.palette.ship.other;
+        ctx.strokeStyle = this.palette.outline;
+        ctx.lineJoin = "miter";
+        ctx.lineWidth = 1 / 1.5;
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    this.shipAtlas = { canvas: atlas, cell, dpr };
+    this.sprites = {};
+    for (const kind of [
+      "pending", "reviewed", "selected", "gap", "teleport",
+      "point", "pointSelected", "start",
+    ]) {
+      this.sprites[kind] = makeMarkerSprite(this.palette, kind, dpr);
+    }
+  }
+
+  resize() {
+    const r = this.stage.getBoundingClientRect();
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 3);
+    const width = Math.max(1, Math.round(r.width));
+    const height = Math.max(1, Math.round(r.height));
+    if (width === this.width && height === this.height && dpr === this.dpr) return;
+    this.rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+    for (const canvas of [this.basemapCanvas, this.featureCanvas]) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+    }
+    this.buildSprites();
+    this.render();
+  }
+
+  refreshGeometry() {
+    const r = this.stage.getBoundingClientRect();
+    this.rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+
+  setView(view) {
+    this.view = { ...view };
+    this.render();
+  }
+
+  setScene(scene) {
+    this.scene = scene || emptyScene();
+    this.buildPickIndex();
+    this.render();
+  }
+
+  // --- coordinate helpers --------------------------------------------------
+
+  transform() {
+    const v = this.view;
+    const scale = Math.max(this.width / v.w, this.height / v.h) || 1;
+    return {
+      scale,
+      offX: (this.width - v.w * scale) / 2,
+      offY: (this.height - v.h * scale) / 2,
+    };
+  }
+
+  toScreen(point, t = this.transform()) {
+    return {
+      x: (point.x - this.view.x) * t.scale + t.offX,
+      y: (point.y - this.view.y) * t.scale + t.offY,
+    };
+  }
+
+  clientToView(clientX, clientY) {
+    const t = this.transform();
+    return {
+      x: this.view.x + (clientX - this.rect.left - t.offX) / t.scale,
+      y: this.view.y + (clientY - this.rect.top - t.offY) / t.scale,
+    };
+  }
+
+  // --- picking -------------------------------------------------------------
+
+  static cellKey(cx, cy) {
+    return `${cx},${cy}`;
+  }
+
+  static addToGrid(grid, item) {
+    const cx = Math.floor(item.x / GRID_CELL);
+    const cy = Math.floor(item.y / GRID_CELL);
+    const key = MapRenderer.cellKey(cx, cy);
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+
+  static queryGrid(grid, x, y, radius) {
+    const out = [];
+    const cx = Math.floor(x / GRID_CELL);
+    const cy = Math.floor(y / GRID_CELL);
+    const span = Math.max(1, Math.ceil(radius / GRID_CELL));
+    for (let ix = cx - span; ix <= cx + span; ix++) {
+      for (let iy = cy - span; iy <= cy + span; iy++) {
+        const bucket = grid.get(MapRenderer.cellKey(ix, iy));
+        if (bucket) out.push(...bucket);
+      }
+    }
+    return out;
+  }
+
+  buildPickIndex() {
+    this.vesselGrid = new Map();
+    this.incidentGrid = new Map();
+    this.pointGrid = new Map();
+    this.lineGrid = new Map();
+    this.pickLines = [];
+    this.pointHits = [];
+    const scene = this.scene;
+
+    for (const vessel of scene.vessels) {
+      if (Number.isFinite(vessel.x) && Number.isFinite(vessel.y)) {
+        MapRenderer.addToGrid(this.vesselGrid, vessel);
+      }
+    }
+    for (const incident of scene.incidents) {
+      if (Number.isFinite(incident.x) && Number.isFinite(incident.y)) {
+        MapRenderer.addToGrid(this.incidentGrid, incident);
+      }
+    }
+    for (const [position, point] of scene.track.entries()) {
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+      const index = Number.isFinite(point.index) ? point.index : position;
+      const hit = { kind: "point", x: point.x, y: point.y, index, point };
+      this.pointHits.push(hit);
+      MapRenderer.addToGrid(this.pointGrid, hit);
+    }
+    for (const track of scene.flaggedTracks) {
+      if (track.points.length < 2) continue;
+      const line = {
+        kind: "flagged", mmsi: track.mmsi, label: track.label,
+        anomaly: track.anomaly, points: track.points,
+      };
+      this.pickLines.push(line);
+      this.indexLine(line);
+    }
+    if (scene.track.length >= 2) {
+      const line = {
+        kind: "track", mmsi: scene.selected, points: scene.track,
+        label: "Selected AIS track · click to fit",
+      };
+      this.pickLines.push(line);
+      this.indexLine(line);
+    }
+  }
+
+  // Lines are rasterised into projected-coordinate cells once per scene. A
+  // hover then checks only the segments crossing the cells under the cursor,
+  // even when the Baltic scene contains tens of thousands of flagged points.
+  indexLine(line) {
+    let previous = null;
+    for (const point of line.points) {
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+      if (previous) this.indexSegment({ line, a: previous, b: point });
+      previous = point;
+    }
+  }
+
+  indexSegment(segment) {
+    let x = Math.floor(segment.a.x / GRID_CELL);
+    let y = Math.floor(segment.a.y / GRID_CELL);
+    const endX = Math.floor(segment.b.x / GRID_CELL);
+    const endY = Math.floor(segment.b.y / GRID_CELL);
+    const dx = Math.abs(endX - x);
+    const dy = Math.abs(endY - y);
+    const stepX = x < endX ? 1 : -1;
+    const stepY = y < endY ? 1 : -1;
+    let err = dx - dy;
+    // A pathological teleport should never be able to monopolise a frame.
+    for (let guard = 0; guard < 4096; guard++) {
+      const key = MapRenderer.cellKey(x, y);
+      let bucket = this.lineGrid.get(key);
+      if (!bucket) {
+        bucket = [];
+        this.lineGrid.set(key, bucket);
+      }
+      bucket.push(segment);
+      if (x === endX && y === endY) return;
+      const twice = 2 * err;
+      if (twice > -dy) { err -= dy; x += stepX; }
+      if (twice < dx) { err += dx; y += stepY; }
+    }
+  }
+
+  static distanceToSegment(px, py, a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const lengthSq = dx * dx + dy * dy;
+    const t = lengthSq === 0 ? 0 : clamp(((px - a.x) * dx + (py - a.y) * dy) / lengthSq, 0, 1);
+    return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+  }
+
+  pick(clientX, clientY) {
+    if (!this.width || !this.height) return null;
+    if (clientX < this.rect.left || clientX > this.rect.left + this.width ||
+        clientY < this.rect.top || clientY > this.rect.top + this.height) return null;
+    const t = this.transform();
+    const viewPoint = this.clientToView(clientX, clientY);
+    const sx = clientX - this.rect.left;
+    const sy = clientY - this.rect.top;
+    const radiusUnits = 14 / t.scale;
+    let best = null;
+    let bestScore = Infinity;
+
+    const consider = (candidate, radiusPx, bonus) => {
+      const screen = this.toScreen(candidate, t);
+      const distance = Math.hypot(screen.x - sx, screen.y - sy);
+      if (distance > radiusPx) return;
+      const score = distance - bonus;
+      if (score < bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+    };
+
+    for (const hit of MapRenderer.queryGrid(this.pointGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
+      consider(hit, 7, 2);
+    }
+    for (const incident of MapRenderer.queryGrid(this.incidentGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
+      consider(incident, 11, 6);
+    }
+    // A vessel and its newest track point share a location. Give the vessel a
+    // stronger preference so clicking the ship fits its track instead of
+    // silently selecting a point the user cannot distinguish from it.
+    for (const vessel of MapRenderer.queryGrid(this.vesselGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
+      consider(vessel, 12, 9);
+    }
+    if (!best) {
+      const seen = new Set();
+      for (const segment of MapRenderer.queryGrid(this.lineGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
+        if (seen.has(segment)) continue;
+        seen.add(segment);
+        const a = this.toScreen(segment.a, t);
+        const b = this.toScreen(segment.b, t);
+        const distance = MapRenderer.distanceToSegment(sx, sy, a, b);
+        if (distance <= 8 && distance < bestScore) {
+          bestScore = distance;
+          best = segment.line;
+        }
+      }
+    }
+    if (best) best.clickPoint = viewPoint;
+    return best || null;
+  }
+
+  setHover(pick, clientX, clientY) {
+    this.map.classList.toggle("hit-target", Boolean(pick));
+    if (!pick || !pick.label) {
+      this.tooltip.hidden = true;
+      return;
+    }
+    this.tooltip.textContent = pick.label;
+    this.tooltip.hidden = false;
+    // The tooltip is capped by CSS; use that bound instead of reading
+    // offsetWidth on every pointer move, which forces a synchronous layout.
+    const tipWidth = Math.min(this.width * 0.8, 384);
+    const x = clamp(clientX - this.rect.left + 14, 6, Math.max(6, this.width - tipWidth - 6));
+    const y = clamp(clientY - this.rect.top + 14, 6, Math.max(6, this.height - 80));
+    this.tooltip.style.transform = `translate(${x}px, ${y}px)`;
+  }
+
+  hideTooltip() {
+    this.tooltip.hidden = true;
+    this.map.classList.remove("hit-target");
+  }
+
+  // --- drawing -------------------------------------------------------------
+
+  render() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.draw();
+    });
+  }
+
+  draw() {
+    if (!this.width || !this.height) return;
+    const dpr = this.dpr;
+    const t = this.transform();
+    const base = this.baseCtx;
+    const ctx = this.ctx;
+
+    base.setTransform(dpr, 0, 0, dpr, 0, 0);
+    base.clearRect(0, 0, this.width, this.height);
+    base.fillStyle = this.palette.bg;
+    base.fillRect(0, 0, this.width, this.height);
+    this.drawGrid(base, t);
+    this.drawLand(base, t);
+    this.drawCities(base, t);
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, this.width, this.height);
+    this.drawFlaggedTracks(ctx, t);
+    this.drawSelectedTrack(ctx, t);
+    this.drawTrackPoints(ctx, t);
+    this.drawIncidents(ctx, t);
+    this.drawVessels(ctx, t);
+    this.drawSelection(ctx, t);
+    this.drawCurrent(ctx, t);
+  }
+
+  drawGrid(ctx, t) {
+    const { W, H, project } = this.scene.grid || {};
+    if (!project) return;
+    ctx.save();
+    ctx.strokeStyle = this.palette.grid;
+    ctx.lineWidth = 1;
+    for (let lon = 10; lon <= 30; lon += 5) {
+      const p = this.toScreen(project(lon, 52.5), t);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(p.x) + 0.5, 0);
+      ctx.lineTo(Math.round(p.x) + 0.5, this.height);
+      ctx.stroke();
+    }
+    for (let lat = 55; lat <= 65; lat += 5) {
+      const p = this.toScreen(project(8.5, lat), t);
+      ctx.beginPath();
+      ctx.moveTo(0, Math.round(p.y) + 0.5);
+      ctx.lineTo(this.width, Math.round(p.y) + 0.5);
+      ctx.stroke();
+    }
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = this.palette.bg;
+    ctx.fillStyle = this.palette.gridLabel;
+    for (let lon = 10; lon <= 30; lon += 5) {
+      const p = this.toScreen(project(lon, 52.5), t);
+      if (p.x < -20 || p.x > this.width + 20) continue;
+      ctx.strokeText(`${lon}°E`, p.x + 4, 14);
+      ctx.fillText(`${lon}°E`, p.x + 4, 14);
+    }
+    for (let lat = 55; lat <= 65; lat += 5) {
+      const p = this.toScreen(project(8.5, lat), t);
+      if (p.y < -20 || p.y > this.height + 20) continue;
+      ctx.strokeText(`${lat}°N`, 4, p.y - 5);
+      ctx.fillText(`${lat}°N`, 4, p.y - 5);
+    }
+    ctx.restore();
+  }
+
+  drawLand(ctx, t) {
+    if (!this.scene.land.length) return;
+    ctx.save();
+    ctx.translate(t.offX, t.offY);
+    ctx.scale(t.scale, t.scale);
+    ctx.fillStyle = this.palette.landFill;
+    ctx.strokeStyle = this.palette.landStroke;
+    ctx.lineWidth = 1 / t.scale;
+    for (const path of this.scene.land) {
+      ctx.fill(path);
+      ctx.stroke(path);
+    }
+    ctx.restore();
+  }
+
+  drawCities(ctx, t) {
+    ctx.save();
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textBaseline = "alphabetic";
+    for (const city of this.scene.cities) {
+      const p = this.toScreen(city, t);
+      if (p.x < -60 || p.y < -20 || p.x > this.width + 60 || p.y > this.height + 20) continue;
+      ctx.fillStyle = this.palette.gridLabel;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = this.palette.bg;
+      ctx.strokeText(city.label, p.x + 4, p.y - 3);
+      ctx.fillStyle = "#8ea6b8";
+      ctx.fillText(city.label, p.x + 4, p.y - 3);
+    }
+    ctx.restore();
+  }
+
+  strokeScreenPolyline(ctx, points, t, { halo, color, width, dash = [], alpha = 1, tolerance = 1.2 }) {
+    if (points.length < 2) return;
+    const minX = -16, minY = -16, maxX = this.width + 16, maxY = this.height + 16;
+    const path = new Path2D();
+    let previous = null;
+    let lastAdded = null;
+    for (const point of points) {
+      const screen = this.toScreen(point, t);
+      if (!Number.isFinite(screen.x) || !Number.isFinite(screen.y)) continue;
+      if (lastAdded && Math.hypot(screen.x - lastAdded.x, screen.y - lastAdded.y) < tolerance) continue;
+      if (previous) {
+        const seg = clipSegment(previous, screen, minX, minY, maxX, maxY);
+        if (seg) {
+          path.moveTo(seg[0].x, seg[0].y);
+          path.lineTo(seg[1].x, seg[1].y);
+          lastAdded = screen;
+        }
+      }
+      previous = screen;
+    }
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    if (halo) {
+      ctx.strokeStyle = halo;
+      ctx.lineWidth = width + 3;
+      ctx.setLineDash([]);
+      ctx.stroke(path);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    if (dash.length) ctx.setLineDash(dash);
+    ctx.stroke(path);
+    ctx.restore();
+  }
+
+  incidentColor(incident) {
+    if (incident.selected) return this.palette.accentBright;
+    if (incident.reviewed) return this.palette.reviewed;
+    if (incident.code === "TELEPORT") return this.palette.teleport;
+    if (String(incident.code || "").startsWith("GAP_")) return this.palette.gap;
+    return this.palette.warning;
+  }
+
+  incidentSpriteKind(incident) {
+    if (incident.selected) return "selected";
+    if (incident.reviewed) return "reviewed";
+    if (incident.code === "TELEPORT") return "teleport";
+    if (String(incident.code || "").startsWith("GAP_")) return "gap";
+    return "pending";
+  }
+
+  drawFlaggedTracks(ctx, t) {
+    for (const track of this.scene.flaggedTracks) {
+      const color = track.selected ? this.palette.accentBright
+        : track.reviewed ? this.palette.reviewed : this.palette.danger;
+      this.strokeScreenPolyline(ctx, track.points, t, {
+        halo: this.palette.halo,
+        color,
+        width: track.selected ? 2.8 : 2.2,
+        dash: track.selected ? [9, 5] : track.reviewed ? [5, 5] : [8, 5],
+        alpha: track.selected ? 1 : track.reviewed ? 0.7 : 0.95,
+      });
+    }
+  }
+
+  drawSelectedTrack(ctx, t) {
+    const scene = this.scene;
+    if (scene.track.length < 2) return;
+    // Split the solid stroke wherever an incident window begins. The dashed
+    // flagged windows are painted first, so leaving those runs out keeps the
+    // evidence pattern legible instead of burying it under a solid line.
+    const runs = [];
+    let run = null;
+    for (const point of scene.track) {
+      const anomalous = Boolean(point.anomalous);
+      if (!run || run.anomalous !== anomalous) {
+        run = { anomalous, points: [] };
+        runs.push(run);
+      }
+      run.points.push(point);
+    }
+    for (const entry of runs) {
+      if (entry.anomalous || entry.points.length < 2) continue;
+      this.strokeScreenPolyline(ctx, entry.points, t, {
+        halo: this.palette.halo,
+        color: this.palette.accentBright,
+        width: 2.6,
+        alpha: scene.trackStale ? 0.45 : 1,
+        tolerance: 1.1,
+      });
+    }
+    this.drawTrackArrows(ctx, t, scene.track);
+  }
+
+  drawTrackArrows(ctx, t, points) {
+    if (points.length < 4) return;
+    const stepPx = 90;
+    let distance = stepPx;
+    let drawn = 0;
+    ctx.save();
+    ctx.fillStyle = this.palette.accentBright;
+    for (let i = 1; i < points.length && drawn < 40; i++) {
+      const a = this.toScreen(points[i - 1], t);
+      const b = this.toScreen(points[i], t);
+      const length = Math.hypot(b.x - a.x, b.y - a.y);
+      if (length < 0.001) continue;
+      if (distance + length >= stepPx) {
+        const f = (stepPx - distance) / length;
+        const x = a.x + (b.x - a.x) * f;
+        const y = a.y + (b.y - a.y) * f;
+        if (x > 0 && x < this.width && y > 0 && y < this.height) {
+          const angle = Math.atan2(b.y - a.y, b.x - a.x);
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.moveTo(5, 0);
+          ctx.lineTo(-3, -3.2);
+          ctx.lineTo(-1.2, 0);
+          ctx.lineTo(-3, 3.2);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+          drawn++;
+        }
+        distance = 0;
+      }
+      distance += length;
+    }
+    ctx.restore();
+  }
+
+  drawTrackPoints(ctx, t) {
+    if (!this.scene.track.length) return;
+    const selected = this.scene.selectedPoint;
+    let previous = null;
+    for (const hit of this.pointHits) {
+      const p = this.toScreen(hit, t);
+      if (p.x < -8 || p.y < -8 || p.x > this.width + 8 || p.y > this.height + 8) continue;
+      if (previous && Math.hypot(p.x - previous.x, p.y - previous.y) < 3.5) continue;
+      previous = p;
+      // The newest fix is called out by drawCurrent(); a green dot underneath
+      // it only adds visual noise.
+      const kind = hit.index === selected ? "pointSelected" : "point";
+      const sprite = this.sprites[kind];
+      ctx.drawImage(sprite.canvas, p.x - sprite.size / 2, p.y - sprite.size / 2, sprite.size, sprite.size);
+    }
+  }
+
+  drawIncidents(ctx, t) {
+    for (const incident of this.scene.incidents) {
+      const color = this.incidentColor(incident);
+      if (incident.from) {
+        this.strokeScreenPolyline(ctx, [incident.from, incident.to], t, {
+          color,
+          width: incident.selected ? 2.6 : 2,
+          dash: [6, 4],
+          alpha: incident.reviewed ? 0.6 : 0.9,
+        });
+      }
+      const p = this.toScreen(incident.to, t);
+      if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) continue;
+      const kind = this.incidentSpriteKind(incident);
+      const sprite = this.sprites[kind];
+      const size = incident.selected ? sprite.size * 1.5 : sprite.size;
+      ctx.drawImage(sprite.canvas, p.x - size / 2, p.y - size / 2, size, size);
+    }
+  }
+
+  drawVessels(ctx, t) {
+    const atlas = this.shipAtlas;
+    const selected = this.scene.selected;
+    for (const vessel of this.scene.vessels) {
+      const p = this.toScreen(vessel, t);
+      if (p.x < -20 || p.y < -20 || p.x > this.width + 20 || p.y > this.height + 20) continue;
+      const typeIndex = Math.max(0, SHIP_TYPES.indexOf(vessel.type || "unknown"));
+      const heading = clamp(Math.round((vessel.heading || 0) / 5) % HEADING_STEPS, 0, HEADING_STEPS - 1);
+      const sx = heading * atlas.cell;
+      const sy = typeIndex * atlas.cell;
+      if (vessel.mmsi === selected) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 12, 0, Math.PI * 2);
+        ctx.strokeStyle = this.palette.accentBright;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = vessel.stale ? 0.38 : 1;
+      ctx.drawImage(
+        atlas.canvas, sx, sy, atlas.cell, atlas.cell,
+        p.x - SHIP_SPRITE_CSS / 2, p.y - SHIP_SPRITE_CSS / 2,
+        SHIP_SPRITE_CSS, SHIP_SPRITE_CSS,
+      );
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  drawSelection(ctx, t) {
+    const highlight = this.scene.highlight;
+    if (!highlight || !highlight.from || !highlight.to) return;
+    this.strokeScreenPolyline(ctx, [highlight.from, highlight.to], t, {
+      color: this.palette.accentBright,
+      width: 2.6,
+      dash: [7, 5],
+      alpha: 1,
+    });
+    const p = this.toScreen(highlight.to, t);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+    ctx.strokeStyle = this.palette.accentBright;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // The newest fix gets a ring and crosshair so it is obvious which end of a
+  // track is current, even when hundreds of historic dots are visible.
+  drawCurrent(ctx, t) {
+    const point = this.scene.current;
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    const p = this.toScreen(point, t);
+    if (p.x < -60 || p.y < -60 || p.x > this.width + 60 || p.y > this.height + 60) return;
+    ctx.save();
+    ctx.strokeStyle = this.palette.accentBright;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(p.x - 16, p.y);
+    ctx.lineTo(p.x - 11, p.y);
+    ctx.moveTo(p.x + 11, p.y);
+    ctx.lineTo(p.x + 16, p.y);
+    ctx.stroke();
+    ctx.fillStyle = this.palette.outline;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = this.palette.accentBright;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (this.scene.selected !== null) {
+      ctx.font = "600 11px system-ui, sans-serif";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = this.palette.bg;
+      ctx.strokeText(`MMSI ${this.scene.selected}`, p.x + 13, p.y - 12);
+      ctx.fillStyle = this.palette.text;
+      ctx.fillText(`MMSI ${this.scene.selected}`, p.x + 13, p.y - 12);
+    }
+    ctx.restore();
+  }
+}
