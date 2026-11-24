@@ -362,6 +362,25 @@ svg#map .flagged-track { vector-effect: none; }
 .flag-event.reviewed .flag-segment,
 .flag-event.reviewed .gap-segment,
 .flag-event.reviewed .teleport-segment { stroke: #799a91; opacity: .5; }
+/* Anomalies belonging to the selected vessel: bigger incident dots, and the
+   same dashed cyan as the selected track instead of the per-detector colours. */
+.flag-event.selected-flag .flag-point,
+.flag-point.selected-flag {
+  r: calc(7px * var(--marker-scale));
+}
+svg#map .flagged-track.selected-flag {
+  stroke: var(--accent-bright);
+  stroke-width: calc(2.6px * var(--marker-scale));
+  stroke-dasharray: calc(6px * var(--marker-scale)) calc(4px * var(--marker-scale));
+  opacity: 1;
+}
+svg#map .flag-event.selected-flag line,
+svg#map line.selected-flag {
+  stroke: var(--accent-bright);
+  stroke-width: 2.6;
+  stroke-dasharray: 6 4;
+  opacity: 1;
+}
 .city-label {
   fill: #8ea6b8; font-size: 11px; paint-order: stroke; stroke: #0a121a;
   stroke-width: 3px; pointer-events: none;

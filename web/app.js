@@ -519,17 +519,21 @@
       });
     }
     for (const flag of visibleFlaggedNodes) {
+      const selected = flag.node.classList.contains("selected-flag");
       if (flag.kind === "track" && flag.points) {
         for (const seg of flag.points) {
           if (seg.length < 2) continue;
           markers.push({
             kind: "flagTrack", points: seg,
-            color: flag.color, opacity: flag.opacity ?? 0.7,
+            color: selected ? TRACK_COLOR : flag.color,
+            opacity: selected ? 1 : (flag.opacity ?? 0.7),
+            selected,
           });
         }
       } else {
         markers.push({
           kind: "flag", x: flag.x, y: flag.y, color: flag.color,
+          selected,
         });
       }
     }
@@ -643,8 +647,9 @@
           .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
         if (screenPoints.length < 2) continue;
         ctx.save();
-        ctx.lineWidth = 1.6 * flagScale;
-        ctx.setLineDash([5 * flagScale, 4 * flagScale]);
+        ctx.lineWidth = (marker.selected ? 2.6 : 1.6) * flagScale;
+        const dash = marker.selected ? [6, 4] : [5, 4];
+        ctx.setLineDash(dash.map((v) => v * flagScale));
         ctx.lineJoin = "miter";
         ctx.lineCap = "butt";
         ctx.strokeStyle = marker.color;
@@ -660,33 +665,53 @@
       // Keep only points that are visibly apart. During a gesture use a coarser
       // tolerance so the path has fewer segments while frames are being painted.
       const tolerance = el.map.classList.contains("gesturing") ? 4 : 1.2;
+      // An incident window is drawn as a dashed section in the SVG flagged
+      // layer. The solid canvas stroke must leave those sections open or they
+      // would be hidden underneath it.
+      const flagged = filteredFlagged().find((item) => item.mmsi === state.selected);
+      const windows = flagged && flagged.points && flagged.points.length >= 2
+        ? incidentTrackWindows(flagged) : [];
+      const inWindow = (ts) => Number.isFinite(ts) &&
+        windows.some(([from, to]) => ts >= from && ts <= to);
       const points = [];
       let last = null;
-      const add = (point) => {
+      const add = (point, anomalous) => {
         if (!point) return;
         if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= tolerance) {
-          points.push(point);
+          points.push({ x: point.x, y: point.y, anomalous });
           last = point;
         }
       };
       for (const point of state.track) {
         const lon = Number(point[0]), lat = Number(point[1]);
         if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
-        add(toScreen(project(lon, lat)));
+        add(toScreen(project(lon, lat)), inWindow(Number(point[2])));
       }
       // Always end exactly at the last fix, even when it was decimated away.
       const end = state.track[state.track.length - 1];
       const endScreen = toScreen(project(Number(end[0]), Number(end[1])));
       if (!last || Math.hypot(endScreen.x - last.x, endScreen.y - last.y) > 0.1) {
-        points.push(endScreen);
+        add(endScreen, inWindow(Number(end[2])));
       }
-      if (points.length >= 2) {
+      // A segment belongs to the dashed section only when both ends are inside
+      // a window; the solid runs then meet it exactly at the window boundary.
+      const runs = [];
+      let run = [];
+      for (const point of points) {
+        if (run.length && run[run.length - 1].anomalous && point.anomalous) {
+          if (run.length >= 2) runs.push(run);
+          run = [];
+        }
+        run.push(point);
+      }
+      if (run.length >= 2) runs.push(run);
+      if (runs.length) {
         ctx.lineWidth = tolerance > 2 ? 1.6 : 2.6;
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
         ctx.strokeStyle = TRACK_COLOR;
         ctx.globalAlpha = selectedTrackStale() ? 0.35 : 1;
-        strokeClippedPolyline(ctx, points, w, h);
+        for (const part of runs) strokeClippedPolyline(ctx, part, w, h);
         ctx.globalAlpha = 1;
       }
     }
@@ -702,11 +727,12 @@
         const s = toScreen(marker);
         if (s.x < -24 || s.y < -24 || s.x > w + 24 || s.y > h + 24) continue;
         ctx.fillStyle = marker.color;
+        const half = marker.selected ? 8 : 4;
         ctx.beginPath();
-        ctx.moveTo(s.x, s.y - 4);
-        ctx.lineTo(s.x + 4, s.y);
-        ctx.lineTo(s.x, s.y + 4);
-        ctx.lineTo(s.x - 4, s.y);
+        ctx.moveTo(s.x, s.y - half);
+        ctx.lineTo(s.x + half, s.y);
+        ctx.lineTo(s.x, s.y + half);
+        ctx.lineTo(s.x - half, s.y);
         ctx.closePath();
         ctx.fill();
       }
@@ -1629,16 +1655,20 @@
 
   // Gap deviations and unobserved gaps get purple dashed segments, teleports
   // yellow dashed ones. Everything else keeps the solid orange segment that
-  // marks the exact flagged fix. Review state is handled by the parent group.
-  function evidenceSegmentClass(anomaly) {
-    if (GAP_DASH_CODES.has(anomaly?.code)) return "gap-segment";
-    if (anomaly?.code === "TELEPORT") return "teleport-segment";
-    return "flag-segment";
+  // marks the exact flagged fix. Review state is handled by the parent group;
+  // selected-flag lets CSS restyle the selected vessel's evidence as dashed
+  // selected-track cyan.
+  function evidenceSegmentClass(anomaly, selected = false) {
+    const base = GAP_DASH_CODES.has(anomaly?.code)
+      ? "gap-segment"
+      : anomaly?.code === "TELEPORT" ? "teleport-segment" : "flag-segment";
+    return selected ? `${base} selected-flag` : base;
   }
 
   function renderFlagged() {
     el.flagged.replaceChildren();
     for (const item of filteredFlagged()) {
+      const selected = item.mmsi === state.selected;
       // Draw only the parts of the track close to an incident. Distant incidents
       // produce separate runs; joining them would draw a straight line across
       // hours of unshown movement.
@@ -1655,8 +1685,9 @@
         // more and more dashes the further the viewBox was zoomed in. cullOverlays()
         // replaces this full path with just its visible segments when zoomed in.
         const line = svg("path", {
-          d, class: `flagged-track${item.reviewed ? " reviewed" : ""}`,
+          d, class: `flagged-track${item.reviewed ? " reviewed" : ""}${selected ? " selected-flag" : ""}`,
           "data-bbox": overlayBBox(segments.flat()),
+          "data-mmsi": item.mmsi,
         });
         line._flagKind = "track";
         line._flagColor = flagColor(item.reviewed, "track");
@@ -1679,8 +1710,9 @@
         const pts = anomalyPoints(anomaly);
         if (!pts) continue;
         const group = svg("g", {
-          class: `flag-event${anomaly.reviewed ? " reviewed" : ""}`,
+          class: `flag-event${anomaly.reviewed ? " reviewed" : ""}${selected ? " selected-flag" : ""}`,
           "data-bbox": overlayBBox([pts.from, pts.to]),
+          "data-mmsi": item.mmsi,
         });
         group._flagKind = "event";
         group._flagColor = flagColor(anomaly.reviewed, "event");
@@ -1710,6 +1742,16 @@
     }
     renderTrackHits();
     cullOverlays();
+  }
+
+  // Selecting a vessel only toggles classes on the flagged layer. Rebuilding
+  // it would recreate every incident window path and hit stroke on each click.
+  function updateFlaggedSelection() {
+    const selected = state.selected === null ? null : String(state.selected);
+    for (const node of el.flagged.children) {
+      node.classList.toggle("selected-flag",
+        selected !== null && node.getAttribute("data-mmsi") === selected);
+    }
   }
 
   function setActiveTab(tab) {
@@ -1873,6 +1915,7 @@
     state.highlighted = null;
     saveState();
     renderVessels();
+    updateFlaggedSelection();
     renderFlaggedList();
     try {
       const detail = await loadSelection(mmsi, token);
@@ -2137,6 +2180,7 @@
     el.dismissIncidents.hidden = true;
     saveState();
     renderVessels();
+    updateFlaggedSelection();
     renderFlaggedList();
     renderTrack();
   }
@@ -2188,7 +2232,7 @@
       const b = project(Number(ev.to_lon), Number(ev.to_lat));
       el.tracks.append(svg("line", {
         x1: a.x, y1: a.y, x2: b.x, y2: b.y,
-        class: evidenceSegmentClass(state.highlighted),
+        class: evidenceSegmentClass(state.highlighted, true),
       }));
     }
     renderTrackPoints();
@@ -2204,7 +2248,8 @@
     if (!ev || !Number.isFinite(Number(ev.to_lat)) || !Number.isFinite(Number(ev.to_lon))) return;
     const p = project(Number(ev.to_lon), Number(ev.to_lat));
     const spot = svg("circle", {
-      cx: p.x.toFixed(coordDigits()), cy: p.y.toFixed(coordDigits()), class: "flag-point trigger-spot",
+      cx: p.x.toFixed(coordDigits()), cy: p.y.toFixed(coordDigits()),
+      class: "flag-point trigger-spot selected-flag",
     });
     spot.append(svg("title", {}, `Flagged location · ${state.highlighted.code}`));
     el.trackPoints.append(spot);
