@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope renderer alignment test</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1520;
+      --line: #2d4356;
+      --text: #e5eef5;
+      --muted: #9bb0c1;
+      --accent: #63c7d6;
+      --accent-bright: #00ffcc;
+      --warning: #ffbb00;
+      --danger: #ff5555;
+      --gap-line: #7755ff;
+      --teleport-line: #aa77ff;
+      --type-cargo: #ff3366;
+    }
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #stage { position: relative; width: 520px; height: 300px; }
+    #map { position: absolute; inset: 0; overflow: hidden; border: 1px solid var(--line); }
+    #map canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <div id="stage">
+    <div id="map">
+      <canvas id="basemap-canvas" aria-hidden="true"></canvas>
+      <canvas id="feature-canvas" aria-hidden="true"></canvas>
+      <div id="map-tooltip" hidden></div>
+    </div>
+  </div>
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import { MapRenderer } from "./renderer.js";
+
+    const lines = [];
+    let failures = 0;
+
+    function check(name, fn) {
+      try {
+        fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+    }
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    function near(actual, expected, tolerance) {
+      return actual.every((value, index) => Math.abs(value - expected[index]) <= tolerance);
+    }
+
+    const renderer = new MapRenderer({
+      stage: document.getElementById("stage"),
+      map: document.getElementById("map"),
+      basemapCanvas: document.getElementById("basemap-canvas"),
+      featureCanvas: document.getElementById("feature-canvas"),
+      tooltip: document.getElementById("map-tooltip"),
+    });
+
+    const target = { x: 350, y: 250 };
+    const land = new Path2D();
+    land.rect(300, 200, 100, 100);
+    const scene = {
+      grid: { W: 800, H: 600, project: (x, y) => ({ x, y }) },
+      land: [land],
+      cities: [],
+      vessels: [{
+        x: target.x, y: target.y, kind: "vessel", mmsi: "test",
+        type: "cargo", heading: 0, stale: false, label: "Test vessel",
+      }],
+      flaggedTracks: [], incidents: [], track: [], current: null,
+      selected: null, selectedPoint: null, highlight: null,
+    };
+
+    const map = document.getElementById("map");
+    const featureCanvas = document.getElementById("feature-canvas");
+    const baseCanvas = document.getElementById("basemap-canvas");
+
+    check("canvas geometry matches map content box", () => {
+      const mapRect = map.getBoundingClientRect();
+      const canvasRect = featureCanvas.getBoundingClientRect();
+      const borderLeft = parseFloat(getComputedStyle(map).borderLeftWidth) || 0;
+      const borderTop = parseFloat(getComputedStyle(map).borderTopWidth) || 0;
+      assert(Math.abs(canvasRect.left - (mapRect.left + borderLeft)) < 0.5,
+        `canvas left ${canvasRect.left} != map content left ${mapRect.left + borderLeft}`);
+      assert(Math.abs(canvasRect.top - (mapRect.top + borderTop)) < 0.5,
+        `canvas top ${canvasRect.top} != map content top ${mapRect.top + borderTop}`);
+      assert(Math.abs(canvasRect.width - renderer.width) < 0.5,
+        `canvas width ${canvasRect.width} != renderer width ${renderer.width}`);
+      assert(Math.abs(canvasRect.height - renderer.height) < 0.5,
+        `canvas height ${canvasRect.height} != renderer height ${renderer.height}`);
+    });
+
+    function pixel(canvas, screenX, screenY) {
+      const dpr = renderer.dpr;
+      const x = Math.round(screenX * dpr);
+      const y = Math.round(screenY * dpr);
+      const data = canvas.getContext("2d").getImageData(x, y, 1, 1).data;
+      return [data[0], data[1], data[2], data[3]];
+    }
+
+    const views = [
+      { name: "default", view: { x: 0, y: 0, w: 800, h: 600 } },
+      { name: "zoomed", view: { x: 100, y: 75, w: 400, h: 300 } },
+      { name: "panned", view: { x: 260, y: 170, w: 200, h: 150 } },
+      { name: "deep zoom", view: { x: 320, y: 220, w: 80, h: 60 } },
+    ];
+
+    for (const { name, view } of views) {
+      check(`${name}: land, vessel, picking and pointer share one projection`, () => {
+        renderer.setView(view);
+        renderer.setScene(scene);
+        renderer.refreshGeometry();
+        renderer.draw();
+
+        const transform = renderer.transform();
+        const screen = renderer.toScreen(target, transform);
+        const base = pixel(baseCanvas, screen.x, screen.y);
+        const feature = pixel(featureCanvas, screen.x, screen.y);
+        assert(near(base, [0x17, 0x30, 0x3a, 255], 2),
+          `land pixel at projected point was ${base}, expected [23,48,58,255]`);
+        assert(near(feature, [0xff, 0x33, 0x66, 255], 8),
+          `vessel pixel at projected point was ${feature}, expected [255,51,102,255]`);
+
+        const clientX = renderer.rect.left + screen.x;
+        const clientY = renderer.rect.top + screen.y;
+        const roundTrip = renderer.clientToView(clientX, clientY);
+        assert(Math.abs(roundTrip.x - target.x) < 0.01 &&
+          Math.abs(roundTrip.y - target.y) < 0.01,
+          `clientToView round trip was ${JSON.stringify(roundTrip)}, expected ${JSON.stringify(target)}`);
+
+        const picked = renderer.pick(clientX, clientY);
+        assert(picked && picked.kind === "vessel",
+          `pick returned ${JSON.stringify(picked)}, expected the vessel`);
+      });
+    }
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

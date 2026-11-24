@@ -204,12 +204,12 @@ export class MapRenderer {
   }
 
   resize() {
-    const r = this.stage.getBoundingClientRect();
     const dpr = clamp(window.devicePixelRatio || 1, 1, 3);
-    const width = Math.max(1, Math.round(r.width));
-    const height = Math.max(1, Math.round(r.height));
+    // The canvases live inside #map's content box. Measuring the stage would
+    // include #map's border and shift every pointer coordinate by that border.
+    const width = Math.max(1, Math.round(this.map.clientWidth));
+    const height = Math.max(1, Math.round(this.map.clientHeight));
     if (width === this.width && height === this.height && dpr === this.dpr) return;
-    this.rect = { left: r.left, top: r.top, width: r.width, height: r.height };
     this.width = width;
     this.height = height;
     this.dpr = dpr;
@@ -219,12 +219,15 @@ export class MapRenderer {
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
     }
+    this.refreshGeometry();
     this.buildSprites();
     this.render();
   }
 
   refreshGeometry() {
-    const r = this.stage.getBoundingClientRect();
+    // Get this from the canvas itself: absolute canvases are positioned in
+    // #map's padding box, and that origin moves when the page scrolls.
+    const r = this.featureCanvas.getBoundingClientRect();
     this.rect = { left: r.left, top: r.top, width: r.width, height: r.height };
   }
 
@@ -540,7 +543,10 @@ export class MapRenderer {
   drawLand(ctx, t) {
     if (!this.scene.land.length) return;
     ctx.save();
-    ctx.translate(t.offX, t.offY);
+    // Path2D geometry is in projected map coordinates. Apply the same
+    // view-origin subtraction as toScreen(); a bare offX/offY translation only
+    // aligned the land at view.x === 0 and drifted during pan and zoom.
+    ctx.translate(t.offX - this.view.x * t.scale, t.offY - this.view.y * t.scale);
     ctx.scale(t.scale, t.scale);
     ctx.fillStyle = this.palette.landFill;
     ctx.strokeStyle = this.palette.landStroke;
@@ -627,14 +633,18 @@ export class MapRenderer {
 
   drawFlaggedTracks(ctx, t) {
     for (const track of this.scene.flaggedTracks) {
-      const color = track.selected ? this.palette.accentBright
-        : track.reviewed ? this.palette.reviewed : this.palette.danger;
+      // A selected vessel's evidence is drawn once by drawIncidents() and its
+      // ordinary fixes by drawSelectedTrack(). Keeping its flagged-track path
+      // as well painted two dashed lines over the same pixels and made the
+      // selected evidence look blurred.
+      if (track.selected) continue;
+      const color = track.reviewed ? this.palette.reviewed : this.palette.danger;
       this.strokeScreenPolyline(ctx, track.points, t, {
         halo: this.palette.halo,
         color,
-        width: track.selected ? 2.8 : 2.2,
-        dash: track.selected ? [9, 5] : track.reviewed ? [5, 5] : [8, 5],
-        alpha: track.selected ? 1 : track.reviewed ? 0.7 : 0.95,
+        width: 2.2,
+        dash: track.reviewed ? [5, 5] : [8, 5],
+        alpha: track.reviewed ? 0.7 : 0.95,
       });
     }
   }
@@ -772,18 +782,16 @@ export class MapRenderer {
 
   drawSelection(ctx, t) {
     const highlight = this.scene.highlight;
-    if (!highlight || !highlight.from || !highlight.to) return;
-    this.strokeScreenPolyline(ctx, [highlight.from, highlight.to], t, {
-      color: this.palette.accentBright,
-      width: 2.6,
-      dash: [7, 5],
-      alpha: 1,
-    });
+    if (!highlight || !highlight.to) return;
     const p = this.toScreen(highlight.to, t);
+    if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) return;
+    // Ring only. The dashed evidence segment is already drawn by
+    // drawIncidents(); drawing a second dashed path over it made the selected
+    // finding harder to read instead of highlighting it.
     ctx.beginPath();
-    ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+    ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
     ctx.strokeStyle = this.palette.accentBright;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.5;
     ctx.stroke();
   }
 

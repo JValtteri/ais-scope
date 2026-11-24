@@ -35,11 +35,14 @@ real Postgres integration tests, and the replay/triage flows get Playwright E2E.
 ## 1.1 Current frontend validation
 
 The shipped UI has no build step. In addition to `node --check web/app.js` and
-`node --check web/renderer.js`, the Canvas2D renderer is validated in Chromium
-through the DevTools protocol against the local server and the real Baltic DB,
-not just a synthetic fixture. The measured baseline had 254,790 stored positions,
-roughly 950 vessels in the default viewport, 96 flagged MMSIs, 231 anomalies and
-25,099 flagged track points after the per-vessel cap.
+`node --check web/renderer.js`, `make test-frontend` runs
+`web/renderer-alignment.test.html` in headless Chromium. That test builds a small
+deterministic scene and checks, at four view states covering zoom and pan, that
+the shoreline pixel, vessel sprite pixel, `pick()` result and pointer-to-view
+round trip all agree on the same projected point. It also checks that both
+canvases are measured from `#map`'s content box rather than its border box; this
+is the regression test for land/feature drift and for pointer coordinates that
+are off by the map border.
 
 The current release gate checks:
 
@@ -60,6 +63,11 @@ The current release gate checks:
   canvases resize to 664 × 768 device pixels, and full traffic still renders.
 - Review decisions, playhead and view survive reload through `localStorage`;
   review state is never written to the database.
+
+The live full-load pass uses the real local Baltic DB rather than a synthetic
+fixture. The measured baseline had 254,790 stored positions, roughly 950 vessels
+in the default viewport, 96 flagged MMSIs, 231 anomalies and 25,099 flagged
+track points after the per-vessel cap.
 
 The Playwright/Vitest stack below remains the longer-term automated target; the
 checks above are the manual/CDP gate used for the current no-build frontend.

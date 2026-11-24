@@ -1,7 +1,7 @@
 GO ?= go
 BIN := bin/ais-scope
 
-.PHONY: all fmt test vet build smoke clean
+.PHONY: all fmt test test-frontend vet build smoke clean
 
 all: fmt test vet build
 
@@ -10,6 +10,9 @@ fmt:
 
 test:
 	$(GO) test ./...
+
+test-frontend:
+	bash scripts/test-frontend-alignment.sh
 
 vet:
 	$(GO) vet ./...

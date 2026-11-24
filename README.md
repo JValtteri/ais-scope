@@ -45,11 +45,13 @@ one data source keep the development dataset within the 1 GB cap. See
 
 ## Quickstart
 
-Requires Go 1.26+ (the module pins the toolchain) and `jq` for the smoke check.
-No Docker, database server, or API key is needed.
+Requires Go 1.26+ (the module pins the toolchain), `jq` for the smoke check, and
+Chromium for the frontend alignment check. No Docker, database server, or API
+key is needed.
 
 ```bash
 make test                 # unit, store, adapter, API, and detector tests
+make test-frontend        # Canvas2D alignment across zoom/pan in headless Chromium
 make smoke                # offline fixture ingest + API/UI + 1 GB budget check
 
 go run ./cmd/ais-scope ingest --fixture-locations testdata/digitraffic_locations.json \

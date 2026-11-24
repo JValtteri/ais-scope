@@ -626,7 +626,10 @@ state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canva
 ```
 
 - **Basemap canvas** is redrawn when the view or static geometry changes. The
-  shoreline GeoJSON becomes reusable `Path2D` objects once.
+  shoreline GeoJSON becomes reusable `Path2D` objects once. Those paths are in
+  projected map coordinates, so the land transform must subtract `view.x`/`view.y`
+  exactly like `toScreen()`; `make test-frontend` verifies this at several zoom
+  and pan states.
 - **Feature canvas** draws pre-rasterised heading/type vessel sprites, flagged
   track segments, incident markers, the selected track and its points. Screen-space
   clipping and point decimation bound the work even with the full Baltic dataset.

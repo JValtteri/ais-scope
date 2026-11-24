@@ -991,7 +991,9 @@ changes zoom. No gesture-only stand-in or SVG map layer remains.
   the low-power server viable.
 - Keyboard, mouse, wheel and pointer-event paths are tested against real Baltic
   data at desktop and phone viewport sizes; visual regression checks use canvas
-  pixels rather than SVG selectors.
+  pixels rather than SVG selectors. `make test-frontend` is a fast deterministic
+  check that shoreline, vessel sprites, picking and pointer coordinates agree
+  across zoom and pan states.
 - If the dataset grows by an order of magnitude, revisit WebGL or server tiles
   with measurements from this renderer first.
 
