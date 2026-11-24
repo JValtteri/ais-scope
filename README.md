@@ -160,9 +160,10 @@ The UI has no build step, CDN, or external tiles:
   `python3 scripts/generate-map-data.py --source-dir <dir-with-ne_10m-geojson>`.
 - The replay time turns warning-orange when the playhead is earlier than the
   latest stored data. Timeline ticks sit on hour boundaries with a spacing that
-  adapts to the available width, and incident ticks are clustered so dense
-  ranges stay readable. Lower-priority findings use a slate-blue palette instead
-  of the high-priority red.
+  adapts to the available width; multi-day ranges include 0:00, and ticks on
+  today omit the date. Incident ticks are clustered so dense ranges stay
+  readable. Lower-priority findings use a slate-blue palette instead of the
+  high-priority red; motion speed mismatch is one of them.
 - The UI checks `/health` every five seconds and whenever the browser tab becomes
   visible again, and only re-fetches the map endpoints when the reported
   `data_version` changes (or a review decision forces a refresh). Identical

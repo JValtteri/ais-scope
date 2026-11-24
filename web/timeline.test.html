@@ -12,7 +12,10 @@
   <pre id="results">running</pre>
 
   <script type="module">
-    import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
+    import {
+      clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
+    } from "./timeline.js";
+    import { isHighPriorityIncident } from "./incident-priority.js";
 
     const lines = [];
     let failures = 0;
@@ -32,6 +35,11 @@
       if (!condition) throw new Error(message);
     }
 
+    function isMidnight(ts) {
+      const date = new Date(ts);
+      return date.getHours() === 0 && date.getMinutes() === 0;
+    }
+
     const first = Date.parse("2026-11-21T13:37:05Z");
     const last = first + 3 * 24 * HOUR;
 
@@ -42,6 +50,7 @@
       const slots = Math.floor(600 / 74) + 1;
       assert(times.length <= slots, `${times.length} labels do not fit ${slots} slots`);
       assert(times.every((ts) => new Date(ts).getMinutes() === 0), "labels drifted off the hour");
+      assert(times.some((ts) => isMidnight(ts)), "multi-day timeline is missing its 0:00 tick");
     });
 
     check("phone timeline widens the step instead of crowding labels", () => {
@@ -50,6 +59,7 @@
       const times = hourTickTimes(first, last, step);
       assert(times.length <= Math.floor(300 / 74) + 1, "phone labels are too dense");
       assert(times.every((ts) => new Date(ts).getMinutes() === 0), "labels drifted off the hour");
+      assert(times.some((ts) => isMidnight(ts)), "phone timeline is missing its 0:00 tick");
     });
 
     check("short replay ranges keep hourly ticks", () => {
@@ -58,14 +68,44 @@
       assert(times.length === 2, `expected two hourly ticks, got ${times.length}`);
     });
 
-    check("hour ticks start after the range begins and never pass its end", () => {
+    check("multi-day ticks start at local midnight and never pass the range end", () => {
+      assert(spansMultipleDays(first, last), "fixture should cover multiple days");
       const times = hourTickTimes(first, last, 6 * HOUR);
-      assert(times[0] > first && times[0] === Date.parse("2026-11-21T14:00:00Z"),
+      assert(times[0] > first && isMidnight(times[0]),
         `first tick was ${new Date(times[0]).toISOString()}`);
       assert(times.at(-1) <= last, "tick passed the final stored fix");
+      assert(times.filter(isMidnight).length >= 3, "midnight was not repeated each day");
       for (let i = 1; i < times.length; i++) {
         assert(times[i] - times[i - 1] === 6 * HOUR, "tick spacing changed unexpectedly");
       }
+    });
+
+    check("a range inside one day is not forced onto midnight", () => {
+      const sameDayFirst = Date.parse("2026-11-21T13:37:05Z");
+      const sameDayLast = sameDayFirst + 90 * 60 * 1000;
+      assert(!spansMultipleDays(sameDayFirst, sameDayLast), "fixture should stay inside one day");
+      const times = hourTickTimes(sameDayFirst, sameDayLast, HOUR);
+      assert(times.length === 2 && !times.some(isMidnight),
+        `single-day ticks were ${JSON.stringify(times)}`);
+    });
+
+    check("today's ticks omit the date while earlier days keep it", () => {
+      const today = { year: "2026", month: "11", day: "24" };
+      const yesterday = { year: "2026", month: "11", day: "23" };
+      assert(tickLabel("0:00", today, true, today) === "0:00", "today's midnight kept a date");
+      assert(tickLabel("0:00", yesterday, true, today) === "11/23 0:00",
+        "earlier midnight lost its date");
+      assert(tickLabel("14:00", yesterday, false, today) === "14:00",
+        "single-day ticks should not carry a date");
+    });
+
+    check("motion speed mismatch belongs to the lower-priority tab", () => {
+      assert(isHighPriorityIncident({ code: "MOTION_DIRECTION_MISMATCH" }),
+        "direction mismatch should stay high priority");
+      assert(!isHighPriorityIncident({ code: "MOTION_SPEED_MISMATCH" }),
+        "speed mismatch must be lower priority");
+      assert(isHighPriorityIncident({ code: "SUSPECTED_COLLISION" }),
+        "collision findings should stay high priority");
     });
 
     check("incident ticks cluster by screen width and keep the most severe finding", () => {

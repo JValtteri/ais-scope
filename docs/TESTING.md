@@ -44,7 +44,9 @@ that both canvases are measured from `#map`'s content box rather than its border
 box; this is the regression test for land/feature drift and for pointer
 coordinates that are off by the map border. The runner also executes
 `web/timeline.test.html`, which pins hour-aligned tick selection at desktop and
-phone widths and verifies screen-space clustering of incident markers.
+phone widths, requires a local 0:00 tick for multi-day ranges, hides the date on
+today's ticks, verifies screen-space clustering of incident markers, and checks
+that motion speed mismatch is routed to the lower-priority tab.
 
 The same page tests track-section classification and painting. Overlapping
 incident windows must resolve to one kind (pending evidence outranks reviewed,

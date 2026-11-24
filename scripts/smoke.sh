@@ -116,6 +116,14 @@ grep -q "tab-flagged-low .badge" web/styles.css
 grep -q "niceTickStep" web/timeline.js
 grep -q "hourTickTimes" web/timeline.js
 grep -q "clusterEvents" web/timeline.js
+grep -q "spansMultipleDays" web/timeline.js
+grep -q "tickLabel" web/timeline.js
+grep -q "isHighPriorityIncident" web/incident-priority.js
+grep -q "MOTION_DIRECTION_MISMATCH" web/incident-priority.js
+if grep -q "MOTION_SPEED_MISMATCH" web/incident-priority.js; then
+  echo "MOTION_SPEED_MISMATCH should be lower priority" >&2
+  exit 1
+fi
 grep -q "loadWater" web/app.js
 grep -q "drawWater" web/renderer.js
 grep -q "filter-menu" "$TMP/index.html"

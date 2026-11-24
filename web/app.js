@@ -3,7 +3,10 @@ import {
   DARK_GAP_CODES, INCIDENT_WINDOW_MS, classifiedTrackRuns,
   incidentTrackWindows, sectionKindAt,
 } from "./track-sections.js";
-import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
+import {
+  clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
+} from "./timeline.js";
+import { isHighPriorityIncident } from "./incident-priority.js";
 
 (() => {
   "use strict";
@@ -74,19 +77,6 @@ import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
   // Incident cards are collapsed by default so a vessel with a long review
   // history does not push the track lists off the bottom of the sidebar.
   const INCIDENT_PREVIEW = 3;
-  // The three detector families that deserve a reviewer's attention first.
-  // Everything else (jumps, gaps, speed changes, land, encounters, …) is the
-  // lower-priority tab.
-  const HIGH_PRIORITY_CODES = new Set([
-    // Sustained course/speed mismatch
-    "SIDESLIP", "HEADING_OFFSET_PERSISTENT",
-    "MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH",
-    // Contradictory identity
-    "MMSI_SIMULTANEOUS_POSITIONS", "IMO_INVALID", "MID_MISMATCH",
-    "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED", "IMO_CONFLICT",
-    // Suspected collision
-    "SUSPECTED_COLLISION",
-  ]);
   // Storage and API timestamps stay UTC; displayed times are converted to the
   // browser's local zone. Today's date is redundant, and the compact playhead
   // ticks omit the zone to keep the timeline readable.
@@ -697,14 +687,12 @@ import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
 
   function fmtClock(value) {
     const p = localParts(LOCAL_CLOCK, value);
-    return p ? `${p.hour}:${p.minute}` : "—";
+    return p ? `${Number(p.hour)}:${p.minute}` : "—";
   }
 
-  function fmtTick(value, spanMs) {
+  function fmtTick(value, multiDay, todayParts) {
     const clock = fmtClock(value);
-    if (spanMs < 24 * 60 * 60 * 1000) return clock;
-    const p = localParts(LOCAL_DATETIME, value);
-    return p ? `${Number(p.month)}/${Number(p.day)} ${clock}` : clock;
+    return tickLabel(clock, localParts(LOCAL_DATETIME, value), multiDay, todayParts);
   }
 
   function renderTimeTicks() {
@@ -714,6 +702,8 @@ import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
     const span = last - first;
     const width = el.timeTicks.clientWidth || el.slider.clientWidth || 300;
     const step = niceTickStep(span, width);
+    const multiDay = spansMultipleDays(first, last);
+    const todayParts = localParts(LOCAL_DATETIME, Date.now());
     for (const ts of hourTickTimes(first, last, step)) {
       const pct = ((ts - first) / span) * 100;
       const tick = document.createElement("span");
@@ -721,7 +711,7 @@ import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
       if (pct < 4) tick.classList.add("edge-start");
       else if (pct > 96) tick.classList.add("edge-end");
       tick.style.left = `${pct}%`;
-      tick.textContent = fmtTick(ts, span);
+      tick.textContent = fmtTick(ts, multiDay, todayParts);
       tick.title = fmtTime(ts, false);
       el.timeTicks.append(tick);
     }
@@ -786,10 +776,6 @@ import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
   function incidentsOf(item) {
     if (item.incidents && item.incidents.length) return item.incidents;
     return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
-  }
-
-  function isHighPriorityIncident(a) {
-    return HIGH_PRIORITY_CODES.has(a?.code);
   }
 
   function incidentCodes(items) {

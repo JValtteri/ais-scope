@@ -15,18 +15,43 @@ export function niceTickStep(spanMs, width) {
   return TICK_STEPS_H[TICK_STEPS_H.length - 1] * 60 * 60 * 1000;
 }
 
+export function spansMultipleDays(first, last) {
+  const start = new Date(first);
+  const end = new Date(last);
+  return start.getFullYear() !== end.getFullYear() ||
+    start.getMonth() !== end.getMonth() ||
+    start.getDate() !== end.getDate();
+}
+
 export function hourTickTimes(first, last, stepMs) {
   if (!Number.isFinite(first) || !Number.isFinite(last) || last <= first || stepMs <= 0) return [];
   const times = [];
   const cursor = new Date(first);
   cursor.setMinutes(0, 0, 0);
-  if (cursor.getTime() < first) cursor.setHours(cursor.getHours() + 1);
+  if (spansMultipleDays(first, last)) {
+    // Anchor multi-day ranges to local midnight so 0:00 is always a labelled
+    // tick, including when the step is a whole number of days.
+    cursor.setHours(0, 0, 0, 0);
+    if (cursor.getTime() < first) cursor.setDate(cursor.getDate() + 1);
+  } else if (cursor.getTime() < first) {
+    cursor.setHours(cursor.getHours() + 1);
+  }
   const hours = stepMs / (60 * 60 * 1000);
   while (cursor.getTime() <= last) {
     times.push(cursor.getTime());
-    cursor.setHours(cursor.getHours() + hours);
+    // Day-sized steps use setDate so local midnight survives DST changes.
+    if (hours % 24 === 0) cursor.setDate(cursor.getDate() + hours / 24);
+    else cursor.setHours(cursor.getHours() + hours);
   }
   return times;
+}
+
+export function tickLabel(clock, parts, multiDay, todayParts) {
+  if (!multiDay || !parts || !todayParts) return clock;
+  const sameDay = parts.year === todayParts.year &&
+    parts.month === todayParts.month &&
+    parts.day === todayParts.day;
+  return sameDay ? clock : `${Number(parts.month)}/${Number(parts.day)} ${clock}`;
 }
 
 // Incident markers are grouped into screen-space slots so a dense replay range
