@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,6 +128,187 @@ func TestLatestUsesHistoricalPositionBeforeNewest(t *testing.T) {
 	}
 	if !latest[0].Fix.EventTS.Equal(older.EventTS) || latest[0].Fix.Lon != 24 {
 		t.Fatalf("historical lookup returned wrong fix: %+v", latest[0].Fix)
+	}
+}
+
+func TestHistoricalLatestUsesBoundedSnapshots(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	first := sampleFix(230000001, 0, 60, 24)
+	second := sampleFix(230000001, time.Minute, 60.1, 24.1)
+	// Keep a newer fix so both queried times remain historical lookups.
+	newest := sampleFix(230000001, 5*time.Minute, 60.2, 24.2)
+	other := sampleFix(230000002, 0, 60.5, 24.5)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{first, second, newest, other}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	countSnapshots := func() int {
+		t.Helper()
+		var exists int
+		if err := st.db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='replay_snapshot_meta'").Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists == 0 {
+			return 0
+		}
+		var n int
+		if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM replay_snapshot_meta").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	at1 := first.EventTS.Add(30 * time.Second)
+	rows, err := st.Latest(ctx, bbox, at1, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("first historical lookup = %+v, err = %v", rows, err)
+	}
+	if rows[0].Fix.MMSI != 230000001 || rows[0].Fix.Lon != 24 {
+		t.Fatalf("historical snapshot returned the newer fix: %+v", rows[0].Fix)
+	}
+	if countSnapshots() != 1 {
+		t.Fatalf("expected one materialised snapshot, got %d", countSnapshots())
+	}
+	if _, err := st.Latest(ctx, bbox, at1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if countSnapshots() != 1 {
+		t.Fatalf("repeat lookup rebuilt the snapshot: %d", countSnapshots())
+	}
+
+	at2 := second.EventTS.Add(30 * time.Second)
+	rows, err = st.Latest(ctx, bbox, at2, 10)
+	if err != nil || len(rows) != 2 || rows[0].Fix.Lon != 24.1 {
+		t.Fatalf("later historical lookup = %+v, err = %v", rows, err)
+	}
+	if countSnapshots() != 2 {
+		t.Fatalf("expected an incrementally built second snapshot, got %d", countSnapshots())
+	}
+
+	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000001, 6*time.Minute, 60.3, 24.3)}); err != nil {
+		t.Fatal(err)
+	}
+	if countSnapshots() != 0 {
+		t.Fatalf("new position did not invalidate replay snapshots: %d", countSnapshots())
+	}
+}
+
+func TestReplaySnapshotsAreLruBounded(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	base := sampleFix(230000001, 0, 60, 24)
+	newest := sampleFix(230000001, time.Hour, 60.1, 24.1)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{base, newest}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	for i := 0; i < maxReplaySnapshots+4; i++ {
+		at := base.EventTS.Add(time.Duration(i) * time.Second)
+		if _, err := st.Latest(ctx, bbox, at, 10); err != nil {
+			t.Fatalf("lookup %d: %v", i, err)
+		}
+	}
+	var n int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM replay_snapshot_meta").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n > maxReplaySnapshots {
+		t.Fatalf("replay snapshot LRU grew to %d", n)
+	}
+	var orphaned int
+	if err := st.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM replay_snapshot WHERE snapshot_ms NOT IN (SELECT snapshot_ms FROM replay_snapshot_meta)").Scan(&orphaned); err != nil {
+		t.Fatal(err)
+	}
+	if orphaned != 0 {
+		t.Fatalf("%d snapshot rows lost their metadata", orphaned)
+	}
+}
+
+func TestReplaySnapshotsHandleOutOfOrderKeysAndBoundaries(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	first := sampleFix(230000001, 0, 60, 24)
+	second := sampleFix(230000001, time.Minute, 60.1, 24.1)
+	newest := sampleFix(230000001, 5*time.Minute, 60.2, 24.2)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{first, second, newest}); err != nil {
+		t.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+
+	// Build a later bucket first; an earlier bucket must not inherit its fixes.
+	later := first.EventTS.Add(3 * time.Minute)
+	rows, err := st.Latest(ctx, bbox, later, 10)
+	if err != nil || len(rows) != 1 || rows[0].Fix.Lon != 24.1 {
+		t.Fatalf("later bucket = %+v, err = %v", rows, err)
+	}
+	earlier := first.EventTS
+	rows, err = st.Latest(ctx, bbox, earlier, 10)
+	if err != nil || len(rows) != 1 || rows[0].Fix.Lon != 24 {
+		t.Fatalf("earlier bucket = %+v, err = %v", rows, err)
+	}
+	// A fix exactly at the requested boundary is included.
+	rows, err = st.Latest(ctx, bbox, second.EventTS, 10)
+	if err != nil || len(rows) != 1 || rows[0].Fix.Lon != 24.1 {
+		t.Fatalf("boundary bucket = %+v, err = %v", rows, err)
+	}
+}
+
+func TestConcurrentHistoricalReadsAndWrites(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	first := sampleFix(230000001, 0, 60, 24)
+	newest := sampleFix(230000001, time.Hour, 60.1, 24.1)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{first, newest}); err != nil {
+		t.Fatal(err)
+	}
+	// Prime the lazy schema so readers and writers race on populated tables.
+	at := first.EventTS.Add(30 * time.Second)
+	bbox := core.BBox{MinLon: 24, MinLat: 60, MaxLon: 25, MaxLat: 61}
+	if _, err := st.Latest(ctx, bbox, at, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 20
+	errs := make(chan error, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			rows, err := st.Latest(ctx, bbox, at, 10)
+			if err != nil {
+				errs <- fmt.Errorf("historical read: %w", err)
+				return
+			}
+			// A writer clearing snapshots between the reader's statements used
+			// to produce an empty result without an error. The seeded fix must
+			// survive every unrelated write.
+			for _, row := range rows {
+				if row.Fix.MMSI != first.MMSI {
+					continue
+				}
+				if row.Fix.Lon != first.Lon || row.Fix.Lat != first.Lat {
+					errs <- fmt.Errorf("historical read returned %+v, want %+v", row.Fix, first)
+				}
+				return
+			}
+			errs <- fmt.Errorf("historical read lost the seeded fix: %d rows", len(rows))
+		}()
+		go func(i int) {
+			defer wg.Done()
+			fix := sampleFix(230000003+int64(i), 0, 60, 24)
+			if _, err := st.UpsertFixes(ctx, []core.Fix{fix}); err != nil {
+				errs <- fmt.Errorf("write: %w", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 
@@ -497,5 +679,103 @@ func TestIngestState(t *testing.T) {
 	got, err := st.IngestState(ctx, "digitraffic")
 	if err != nil || got.Snapshots != 3 || got.RowsTotal != 123 || got.LastSuccessAt.UnixMilli() != now.UnixMilli() {
 		t.Fatalf("got %+v, err = %v", got, err)
+	}
+}
+
+// newHistoricalBenchStore seeds 5,000 fixes across 200 vessels. The newest fix
+// is later than the query time so Latest() must use the historical path.
+func newHistoricalBenchStore(tb testing.TB) (*Store, context.Context, core.BBox, time.Time) {
+	tb.Helper()
+	st, err := Open(filepath.Join(tb.TempDir(), "bench.db"), 200<<20, 24*time.Hour)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ctx := context.Background()
+	base := sampleFix(230000001, 0, 60, 24).EventTS
+	fixes := make([]core.Fix, 0, 5001)
+	for vessel := 0; vessel < 200; vessel++ {
+		for step := 0; step < 25; step++ {
+			fixes = append(fixes, sampleFix(
+				230000001+int64(vessel),
+				time.Duration(step)*time.Minute,
+				59+float64(vessel)/1000, 24+float64(step)/1000,
+			))
+		}
+	}
+	fixes = append(fixes, sampleFix(230000001, 3*time.Hour, 60, 24))
+	if _, err := st.UpsertFixes(ctx, fixes); err != nil {
+		tb.Fatal(err)
+	}
+	bbox := core.BBox{MinLon: 24, MinLat: 59, MaxLon: 25, MaxLat: 60}
+	return st, ctx, bbox, base.Add(75 * time.Minute)
+}
+
+func BenchmarkLatestHistoricalSnapshot(b *testing.B) {
+	st, ctx, bbox, at := newHistoricalBenchStore(b)
+	defer st.Close()
+	if _, err := st.Latest(ctx, bbox, at, 1000); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := st.Latest(ctx, bbox, at, 1000); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLatestHistoricalCold(b *testing.B) {
+	st, ctx, bbox, at := newHistoricalBenchStore(b)
+	defer st.Close()
+	write := sampleFix(230999999, 4*time.Hour, 60, 24)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// The write only invalidates the bucket; time the resulting cold read.
+		b.StopTimer()
+		if _, err := st.UpsertFixes(ctx, []core.Fix{write}); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if _, err := st.Latest(ctx, bbox, at, 1000); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func replaySnapshotCount(t *testing.T, st *Store, ctx context.Context) int {
+	t.Helper()
+	var count int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM replay_snapshot_meta").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// Reverting to the old full-history window query costs ~27ms on this fixture.
+// Keep the average guard below that with headroom, and also assert that the
+// bucket is never rebuilt during the timed loop.
+func TestReplaySnapshotLookupBudget(t *testing.T) {
+	st, ctx, bbox, at := newHistoricalBenchStore(t)
+	defer st.Close()
+	if _, err := st.Latest(ctx, bbox, at, 1000); err != nil {
+		t.Fatal(err)
+	}
+	before := replaySnapshotCount(t, st, ctx)
+	if before != 1 {
+		t.Fatalf("expected one warm replay bucket, got %d", before)
+	}
+	const iterations = 200
+	start := time.Now()
+	for i := 0; i < iterations; i++ {
+		if _, err := st.Latest(ctx, bbox, at, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perLookup := time.Since(start) / iterations
+	if after := replaySnapshotCount(t, st, ctx); after != before {
+		t.Fatalf("warm bucket was rebuilt: %d -> %d snapshots", before, after)
+	}
+	if perLookup > replayLookupBudget {
+		t.Fatalf("cached historical lookup averaged %s, budget is %s", perLookup, replayLookupBudget)
 	}
 }

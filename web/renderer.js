@@ -152,6 +152,13 @@ export class MapRenderer {
     this.height = 0;
     this.dpr = 1;
     this.frame = 0;
+    // The basemap only changes with the view, canvas size, or static geometry.
+    // Playback refreshes vessels without touching any of those.
+    this.baseKey = null;
+    // Drawing hot loops reuse these objects. toScreen() still returns a fresh
+    // point for callers that need to retain one.
+    this.transformCache = { scale: 1, offX: 0, offY: 0 };
+    this.scratch = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
     this.vesselGrid = new Map();
     this.incidentGrid = new Map();
     this.pointGrid = new Map();
@@ -228,6 +235,7 @@ export class MapRenderer {
     }
     this.refreshGeometry();
     this.buildSprites();
+    this.baseKey = null;
     this.render();
   }
 
@@ -244,28 +252,38 @@ export class MapRenderer {
   }
 
   setScene(scene) {
+    const previous = this.scene;
     this.scene = scene || emptyScene();
-    this.buildPickIndex();
+    let staticChanged = !previous || !previous.grid;
+    for (const key of ["grid", "land", "water", "waterways", "cities", "waterLabels"]) {
+      if (this.scene[key] !== previous?.[key]) staticChanged = true;
+    }
+    if (staticChanged) this.baseKey = null;
+    const pickingChanged = !previous ||
+      ["vessels", "incidents", "track", "flaggedTracks", "selected"].some(
+        (key) => this.scene[key] !== previous[key]);
+    if (pickingChanged) this.buildPickIndex();
     this.render();
   }
 
   // --- coordinate helpers --------------------------------------------------
 
+  // Returns a shared, reused object. Callers must consume it synchronously;
+  // setView()/resize() overwrite the same fields on the next frame.
   transform() {
     const v = this.view;
-    const scale = Math.max(this.width / v.w, this.height / v.h) || 1;
-    return {
-      scale,
-      offX: (this.width - v.w * scale) / 2,
-      offY: (this.height - v.h * scale) / 2,
-    };
+    const t = this.transformCache;
+    t.scale = Math.max(this.width / v.w, this.height / v.h) || 1;
+    t.offX = (this.width - v.w * t.scale) / 2;
+    t.offY = (this.height - v.h * t.scale) / 2;
+    return t;
   }
 
-  toScreen(point, t = this.transform()) {
-    return {
-      x: (point.x - this.view.x) * t.scale + t.offX,
-      y: (point.y - this.view.y) * t.scale + t.offY,
-    };
+  toScreen(point, t = this.transform(), out) {
+    const target = out || {};
+    target.x = (point.x - this.view.x) * t.scale + t.offX;
+    target.y = (point.y - this.view.y) * t.scale + t.offY;
+    return target;
   }
 
   clientToView(clientX, clientY) {
@@ -337,7 +355,7 @@ export class MapRenderer {
     for (const track of scene.flaggedTracks) {
       if (track.points.length < 2) continue;
       const line = {
-        kind: "flagged", mmsi: track.mmsi, label: track.label,
+        kind: "flagged", mmsi: track.mmsi,
         anomaly: track.anomaly, points: track.points,
       };
       this.pickLines.push(line);
@@ -346,7 +364,6 @@ export class MapRenderer {
     if (scene.track.length >= 2) {
       const line = {
         kind: "track", mmsi: scene.selected, points: scene.track,
-        label: "Selected AIS track · click to fit",
       };
       this.pickLines.push(line);
       this.indexLine(line);
@@ -453,11 +470,18 @@ export class MapRenderer {
 
   setHover(pick, clientX, clientY) {
     this.map.classList.toggle("hit-target", Boolean(pick));
-    if (!pick || !pick.label) {
+    // Labels are built on demand and memoised on the pick object; scene syncs
+    // must not format timestamps for features the user never hovers.
+    let label = pick && pick.label;
+    if (!label && pick && typeof this.scene?.labelFor === "function") {
+      label = this.scene.labelFor(pick);
+      pick.label = label;
+    }
+    if (!label) {
       this.tooltip.hidden = true;
       return;
     }
-    this.tooltip.textContent = pick.label;
+    this.tooltip.textContent = label;
     this.tooltip.hidden = false;
     // The tooltip is capped by CSS; use that bound instead of reading
     // offsetWidth on every pointer move, which forces a synchronous layout.
@@ -489,16 +513,24 @@ export class MapRenderer {
     const base = this.baseCtx;
     const ctx = this.ctx;
 
-    base.setTransform(dpr, 0, 0, dpr, 0, 0);
-    base.clearRect(0, 0, this.width, this.height);
-    base.fillStyle = this.palette.bg;
-    base.fillRect(0, 0, this.width, this.height);
-    this.drawGrid(base, t);
-    this.drawLand(base, t);
-    this.drawWater(base, t);
-    this.drawWaterways(base, t);
-    this.drawWaterLabels(base, t);
-    this.drawCities(base, t);
+    // Pan changes the basemap even when zoom and canvas size stay the same.
+    const nextBaseKey = [
+      this.width, this.height, dpr,
+      this.view.x, this.view.y, t.scale, t.offX, t.offY,
+    ].join("|");
+    if (this.baseKey !== nextBaseKey) {
+      base.setTransform(dpr, 0, 0, dpr, 0, 0);
+      base.clearRect(0, 0, this.width, this.height);
+      base.fillStyle = this.palette.bg;
+      base.fillRect(0, 0, this.width, this.height);
+      this.drawGrid(base, t);
+      this.drawLand(base, t);
+      this.drawWater(base, t);
+      this.drawWaterways(base, t);
+      this.drawWaterLabels(base, t);
+      this.drawCities(base, t);
+      this.baseKey = nextBaseKey;
+    }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, this.width, this.height);
@@ -648,21 +680,29 @@ export class MapRenderer {
     if (points.length < 2) return;
     const minX = -16, minY = -16, maxX = this.width + 16, maxY = this.height + 16;
     const path = new Path2D();
-    let previous = null;
-    let lastAdded = null;
+    const current = this.scratch[0];
+    const previous = this.scratch[1];
+    const lastAdded = this.scratch[2];
+    let hasPrevious = false;
+    let hasLastAdded = false;
     for (const point of points) {
-      const screen = this.toScreen(point, t);
-      if (!Number.isFinite(screen.x) || !Number.isFinite(screen.y)) continue;
-      if (lastAdded && Math.hypot(screen.x - lastAdded.x, screen.y - lastAdded.y) < tolerance) continue;
-      if (previous) {
-        const seg = clipSegment(previous, screen, minX, minY, maxX, maxY);
+      this.toScreen(point, t, current);
+      if (!Number.isFinite(current.x) || !Number.isFinite(current.y)) continue;
+      if (hasLastAdded &&
+          Math.hypot(current.x - lastAdded.x, current.y - lastAdded.y) < tolerance) continue;
+      if (hasPrevious) {
+        const seg = clipSegment(previous, current, minX, minY, maxX, maxY);
         if (seg) {
           path.moveTo(seg[0].x, seg[0].y);
           path.lineTo(seg[1].x, seg[1].y);
-          lastAdded = screen;
+          lastAdded.x = current.x;
+          lastAdded.y = current.y;
+          hasLastAdded = true;
         }
       }
-      previous = screen;
+      previous.x = current.x;
+      previous.y = current.y;
+      hasPrevious = true;
     }
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -749,9 +789,11 @@ export class MapRenderer {
     let drawn = 0;
     ctx.save();
     ctx.fillStyle = this.palette.accentBright;
+    const a = this.scratch[0];
+    const b = this.scratch[1];
     for (let i = 1; i < points.length && drawn < 40; i++) {
-      const a = this.toScreen(points[i - 1], t);
-      const b = this.toScreen(points[i], t);
+      this.toScreen(points[i - 1], t, a);
+      this.toScreen(points[i], t, b);
       const length = Math.hypot(b.x - a.x, b.y - a.y);
       if (length < 0.001) continue;
       if (distance + length >= stepPx) {
@@ -783,12 +825,16 @@ export class MapRenderer {
   drawTrackPoints(ctx, t) {
     if (!this.scene.track.length) return;
     const selected = this.scene.selectedPoint;
-    let previous = null;
+    const p = this.scratch[0];
+    const previous = this.scratch[1];
+    let hasPrevious = false;
     for (const hit of this.pointHits) {
-      const p = this.toScreen(hit, t);
+      this.toScreen(hit, t, p);
       if (p.x < -8 || p.y < -8 || p.x > this.width + 8 || p.y > this.height + 8) continue;
-      if (previous && Math.hypot(p.x - previous.x, p.y - previous.y) < 3.5) continue;
-      previous = p;
+      if (hasPrevious && Math.hypot(p.x - previous.x, p.y - previous.y) < 3.5) continue;
+      previous.x = p.x;
+      previous.y = p.y;
+      hasPrevious = true;
       // The newest fix is called out by drawCurrent(); a green dot underneath
       // it only adds visual noise.
       const kind = hit.index === selected ? "pointSelected" : "point";
@@ -798,11 +844,12 @@ export class MapRenderer {
   }
 
   drawIncidents(ctx, t) {
+    const p = this.scratch[0];
     for (const incident of this.scene.incidents) {
       // Incident evidence lines are part of the classified track sections now.
       // This layer only draws the event marker, so no second dashed line is
       // painted over the selected or unselected track.
-      const p = this.toScreen(incident.to, t);
+      this.toScreen(incident.to, t, p);
       if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) continue;
       const kind = this.incidentSpriteKind(incident);
       const sprite = this.sprites[kind];
@@ -814,8 +861,9 @@ export class MapRenderer {
   drawVessels(ctx, t) {
     const atlas = this.shipAtlas;
     const selected = this.scene.selected;
+    const p = this.scratch[0];
     for (const vessel of this.scene.vessels) {
-      const p = this.toScreen(vessel, t);
+      this.toScreen(vessel, t, p);
       if (p.x < -20 || p.y < -20 || p.x > this.width + 20 || p.y > this.height + 20) continue;
       const typeIndex = Math.max(0, SHIP_TYPES.indexOf(vessel.type || "unknown"));
       const heading = clamp(Math.round((vessel.heading || 0) / 5) % HEADING_STEPS, 0, HEADING_STEPS - 1);
@@ -841,7 +889,7 @@ export class MapRenderer {
   drawSelection(ctx, t) {
     const highlight = this.scene.highlight;
     if (!highlight || !highlight.to) return;
-    const p = this.toScreen(highlight.to, t);
+    const p = this.toScreen(highlight.to, t, this.scratch[0]);
     if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) return;
     // Ring only. The dashed evidence segment is already drawn by
     // drawSelectedTrack(); drawing a second dashed path over it made the
@@ -858,7 +906,7 @@ export class MapRenderer {
   drawCurrent(ctx, t) {
     const point = this.scene.current;
     if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
-    const p = this.toScreen(point, t);
+    const p = this.toScreen(point, t, this.scratch[0]);
     if (p.x < -60 || p.y < -60 || p.x > this.width + 60 || p.y > this.height + 60) return;
     ctx.save();
     ctx.strokeStyle = this.palette.accentBright;

@@ -16,6 +16,7 @@
       clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
     } from "./timeline.js";
     import { isHighPriorityIncident } from "./incident-priority.js";
+    import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
 
     const lines = [];
     let failures = 0;
@@ -123,6 +124,26 @@
         `first slot was ${JSON.stringify(chosen[0])}`);
       assert(chosen[1].id === "end" && chosen[1].count === 1,
         `last slot was ${JSON.stringify(chosen[1])}`);
+    });
+
+    check("playback clock advances smoothly and clamps at the range end", () => {
+      assert(playbackSlider(0, 0) === 0, "clock did not start at the requested position");
+      assert(playbackSlider(0, 20_000) === 500, "clock is not linear in elapsed time");
+      assert(playbackSlider(0, 100_000) === 1000, "clock passed the end of the range");
+      assert(playbackSlider(400, 20_000) === 700, "seek start was not preserved");
+    });
+
+    check("replay requests share stable cache buckets", () => {
+      const bucketA = replaySnapshotMs(first + 1000, first, last);
+      const bucketB = replaySnapshotMs(first + 60_000, first, last);
+      assert(bucketA === bucketB, "nearby playhead times produced different URLs");
+      assert(replaySnapshotMs(first - 1000, first, last) === first, "bucket passed range start");
+      assert(replaySnapshotMs(last + 1000, first, last) === last, "bucket passed range end");
+      assert(replaySnapshotMs(first + 2 * HOUR, first, last) > bucketB,
+        "distant playhead times never advanced to a new bucket");
+      const shortLast = first + 10 * 1000;
+      assert(replaySnapshotMs(first + 1000, first, shortLast) < shortLast,
+        "a short replay collapsed every position onto the newest fix");
     });
 
     const result = failures ? "fail" : "pass";

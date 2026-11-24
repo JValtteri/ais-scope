@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope vessel snapshot loader regression test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+
+    window.addEventListener("unhandledrejection", (event) => {
+      document.body.dataset.test = "fail";
+      document.getElementById("results").textContent = `UNHANDLED ${event.reason?.message || event.reason}`;
+    });
+
+    const lines = [];
+    let failures = 0;
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    async function check(name, fn) {
+      try {
+        await fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+      document.getElementById("results").textContent = lines.join("\n");
+    }
+
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    await check("identical snapshot keys reuse one request", async () => {
+      const calls = [];
+      const applied = [];
+      const loader = createSnapshotLoader(
+        (key) => { calls.push(key); return Promise.resolve({ key }); },
+        (data) => applied.push(data.key),
+        0,
+      );
+      const first = loader.request("a");
+      const second = loader.request("a");
+      await Promise.all([first, second]);
+      assert(calls.length === 1, `expected one fetch, got ${calls.length}`);
+      assert(applied.length === 1 && applied[0] === "a", `unexpected applies ${applied}`);
+    });
+
+    await check("a newer key aborts and replaces the in-flight request", async () => {
+      const calls = [];
+      const applied = [];
+      let resolveA;
+      let resolveB;
+      let signalA;
+      const loader = createSnapshotLoader((key, signal) => {
+        calls.push(key);
+        if (key === "a") {
+          signalA = signal;
+          return new Promise((resolve) => { resolveA = resolve; });
+        }
+        return new Promise((resolve) => { resolveB = resolve; });
+      }, (data) => applied.push(data.key), 0);
+
+      const first = loader.request("a");
+      const second = loader.request("b");
+      let firstAborted = false;
+      first.catch((err) => { firstAborted = isAbortError(err); });
+      await flush();
+      assert(signalA && signalA.aborted, "superseded fetch was not aborted");
+      resolveA({ key: "a" });
+      await flush();
+      assert(calls.join(",") === "a,b", `expected stale then fresh fetch, got ${calls}`);
+      assert(applied.length === 0, "stale response was applied");
+      resolveB({ key: "b" });
+      await second;
+      await flush();
+      assert(firstAborted, "superseded waiter did not report an abort");
+      assert(applied.join(",") === "b", `only the newest snapshot should apply, got ${applied}`);
+    });
+
+    await check("a failed snapshot rejects its waiter and the loader recovers", async () => {
+      let attempt = 0;
+      const applied = [];
+      const loader = createSnapshotLoader(() => {
+        attempt++;
+        return attempt === 1
+          ? Promise.reject(new Error("network down"))
+          : Promise.resolve({ ok: true });
+      }, (data) => applied.push(data.ok), 0);
+
+      let message = "";
+      try {
+        await loader.request("a");
+      } catch (err) {
+        message = err.message;
+      }
+      assert(message === "network down", `failure was not propagated: ${message}`);
+      await loader.request("b");
+      assert(applied.join(",") === "true", `loader did not recover: ${applied}`);
+    });
+
+    await check("A -> B -> A does not revive a stale queued key", async () => {
+      const calls = [];
+      const applied = [];
+      const resolvers = {};
+      const loader = createSnapshotLoader((key) => {
+        calls.push(key);
+        return new Promise((resolve) => { resolvers[key] = resolve; });
+      }, (data) => applied.push(data.key), 0);
+
+      const firstA = loader.request("a");
+      firstA.catch(() => {});
+      const b = loader.request("b");
+      b.catch(() => {});
+      await flush();
+      const secondA = loader.request("a");
+      await flush();
+      resolvers.a({ key: "a" });
+      await flush();
+      assert(calls.join(",") === "a,a", `stale B was fetched: ${calls}`);
+      assert(applied.length === 0, "a superseded response was applied");
+      resolvers.a({ key: "a" });
+      await secondA;
+      assert(applied.join(",") === "a", `newest A was not applied: ${applied}`);
+    });
+
+    await check("a waiter settles only after its snapshot is applied", async () => {
+      const applied = [];
+      let resolveFetch;
+      const loader = createSnapshotLoader(() => (
+        new Promise((resolve) => { resolveFetch = resolve; })
+      ), (data) => applied.push(data.key), 0);
+
+      let settled = false;
+      const waiter = loader.request("a").then(() => { settled = true; });
+      await flush();
+      assert(!settled, "waiter resolved before the response arrived");
+      resolveFetch({ key: "a" });
+      await waiter;
+      assert(settled && applied.join(",") === "a", "waiter and apply order drifted");
+    });
+
+    await check("reset discards active and queued snapshots", async () => {
+      const calls = [];
+      const applied = [];
+      let resolveFetch;
+      const loader = createSnapshotLoader((key) => {
+        calls.push(key);
+        return new Promise((resolve) => { resolveFetch = resolve; });
+      }, (data) => applied.push(data.key), 0);
+
+      const first = loader.request("a");
+      const second = loader.request("b");
+      await flush();
+      let rejected = 0;
+      first.catch(() => { rejected++; });
+      second.catch(() => { rejected++; });
+      loader.reset();
+      resolveFetch({ key: "a" });
+      await flush();
+      assert(calls.join(",") === "a", `reset started a queued fetch: ${calls}`);
+      assert(applied.length === 0, `reset applied a snapshot: ${applied}`);
+      assert(rejected === 2, `expected both waiters to reject, got ${rejected}`);
+    });
+
+    await check("abort errors are recognised", () => {
+      assert(isAbortError(new DOMException("aborted", "AbortError")), "DOM abort not recognised");
+      assert(!isAbortError(new Error("boom")), "ordinary error treated as abort");
+    });
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

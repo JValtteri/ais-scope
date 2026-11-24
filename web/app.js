@@ -7,6 +7,9 @@ import {
   clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
 } from "./timeline.js";
 import { isHighPriorityIncident } from "./incident-priority.js";
+import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
+import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+import { cachedProjection } from "./geometry-cache.js";
 
 (() => {
   "use strict";
@@ -170,7 +173,7 @@ import { isHighPriorityIncident } from "./incident-priority.js";
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
       flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
     },
-    timer: null,
+    playback: null,
     debounce: null,
     viewDebounce: null,
   };
@@ -255,6 +258,10 @@ import { isHighPriorityIncident } from "./incident-priority.js";
       y: ((BBOX.maxLat - lat) / (BBOX.maxLat - BBOX.minLat)) * H,
     };
   }
+
+  // Stable reference so MapRenderer can tell vessel refreshes from changes to
+  // the static projection/base layer.
+  const mapGrid = { W, H, project };
 
   function clampView() {
     const v = state.view;
@@ -404,7 +411,7 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     updateTimeLabel();
     saveState();
     clearTimeout(state.debounce);
-    loadVessels().catch((err) => console.error(err));
+    loadVessels().catch(reportVesselError);
   }
 
   // Clicking an incident centres the triggering fix (or the midpoint of a close
@@ -502,13 +509,22 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     return value === null || value === undefined ? "—" : Number(value).toFixed(digits);
   }
 
-  async function api(path, attempt = 0) {
+  async function api(path, options = {}) {
+    const { attempt = 0, signal } = options;
     // Let the browser use ETag revalidation instead of forcing a full download.
-    const resp = await fetch(path, { headers: { Accept: "application/json" } });
+    const resp = await fetch(path, { headers: { Accept: "application/json" }, signal });
     if ((resp.status === 429 || resp.status === 503) && attempt < 2) {
       const delay = Math.min(2000, Number(resp.headers.get("Retry-After")) * 1000 || 500);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      return api(path, attempt + 1);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, delay);
+        if (signal) {
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(signal.reason || new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        }
+      });
+      return api(path, { ...options, attempt: attempt + 1 });
     }
     if (!resp.ok) {
       let detail = "";
@@ -518,7 +534,8 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     return resp.json();
   }
 
-  // Coalesce identical requests from the poll, playback and selection paths.
+  // Coalesce identical static-payload requests (flags, health, catalog).
+  // Vessel snapshots use the aborting loader below instead.
   const inFlight = new Map();
   function apiOnce(path) {
     if (inFlight.has(path)) return inFlight.get(path);
@@ -677,6 +694,13 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     return Date.now();
   }
 
+  // One canonical request key shared by playback comparison and the loader.
+  function vesselSnapshotKey() {
+    const t = selectedTime();
+    if (!t) return null;
+    return new Date(replaySnapshotMs(Date.parse(t), state.range.first, state.range.last)).toISOString();
+  }
+
   function updateTimeLabel() {
     const historical = Number(el.slider.value) < 1000;
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
@@ -737,22 +761,32 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     }
   }
 
-  async function loadVessels() {
-    const t = selectedTime();
-    if (!t) {
-      state.vessels = [];
-      renderVessels();
-      return;
-    }
+  const vesselLoader = createSnapshotLoader(async (key, signal) => {
     const query = new URLSearchParams({
       bbox: `${BBOX.minLon},${BBOX.minLat},${BBOX.maxLon},${BBOX.maxLat}`,
-      t,
+      t: key,
       limit: "1000",
     });
-    const data = await apiOnce(`/api/v1/vessels?${query}`);
+    return api(`/api/v1/vessels?${query}`, { signal });
+  }, (data) => {
     state.vessels = data.items || [];
     refreshFilterOptions();
     renderVessels();
+  });
+
+  function reportVesselError(err) {
+    if (!isAbortError(err)) console.error(err);
+  }
+
+  function loadVessels() {
+    const key = vesselSnapshotKey();
+    if (!key) {
+      vesselLoader.reset();
+      state.vessels = [];
+      renderVessels();
+      return Promise.resolve();
+    }
+    return vesselLoader.request(key);
   }
 
   async function loadFlags() {
@@ -830,6 +864,36 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     const windows = incidentTrackWindows(
       incidentsOf(item), Boolean(item?.reviewed), INCIDENT_WINDOW_MS);
     return classifiedTrackRuns(item?.points || [], windows);
+  }
+
+  // A short signature is enough to know whether a cached projection is still
+  // valid: raw fix arrays are replaced on load, and review changes are the only
+  // mutation that can alter section classification in place. Marker evidence
+  // and filter metadata are included as well so an in-place data update cannot
+  // leave stale flagged geometry behind.
+  function anomalySignature(a) {
+    const ev = a?.evidence || {};
+    return [
+      a?.incident_key || "", a?.code || "", a?.summary || "",
+      a?.started_at || "", a?.ended_at || "", Boolean(a?.reviewed),
+      ev.from_lat ?? "", ev.from_lon ?? "", ev.to_lat ?? "", ev.to_lon ?? "",
+    ].join(":");
+  }
+
+  function incidentSignature(item) {
+    const incidents = incidentsOf(item);
+    const anomalies = item?.anomalies || [];
+    return [
+      item?.mmsi, item?.name || "", item?.flag || "", item?.ship_type?.group || "",
+      Boolean(item?.reviewed), incidents.length,
+      ...incidents.map(anomalySignature),
+      `all:${anomalies.length}`, ...anomalies.map(anomalySignature),
+    ].join("|");
+  }
+
+  function projectRaw(raw) {
+    const p = project(Number(raw[0]), Number(raw[1]));
+    return Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null;
   }
 
   // Great-circle initial bearing, matching core.BearingDeg on the API side.
@@ -953,6 +1017,31 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     });
   }
 
+  // Hover text is derived only when the pointer actually rests on a feature.
+  // Building these strings for all 5,000 track fixes and 1,000 vessels on every
+  // playback refresh was the largest avoidable cost in the old scene sync.
+  function sceneLabel(pick) {
+    if (!pick) return null;
+    if (pick.kind === "vessel") {
+      return `${pick.flag_emoji || "🏳"} ${pick.name || "Unknown"} (${pick.mmsi}) · ` +
+        `${pick.ship_type_label || "Not reported"} · ${fmtNum(pick.sog_kn)} kn`;
+    }
+    if (pick.kind === "point") {
+      const raw = state.track[pick.index];
+      if (!raw) return null;
+      return `${fmtTime(Number(raw[2]), false)} · ${fmtNum(raw[3])} kn · click for details`;
+    }
+    if (pick.kind === "incident") {
+      return `${pick.code} · ${pick.summary || "incident"} · MMSI ${pick.mmsi}`;
+    }
+    if (pick.kind === "flagged") {
+      const item = state.flagged.find((v) => v.mmsi === pick.mmsi);
+      return `${item?.flag_emoji || "🏳"} ${item?.name || pick.mmsi} · flagged track`;
+    }
+    if (pick.kind === "track") return "Selected AIS track · click to fit";
+    return pick.label || null;
+  }
+
   // Rebuild the renderer's scene from application state. This is the only
   // bridge between the data model and the canvas; no SVG nodes are created.
   function syncScene() {
@@ -963,17 +1052,21 @@ import { isHighPriorityIncident } from "./incident-priority.js";
         incidentsOf(selectedFlagged), Boolean(selectedFlagged.reviewed), INCIDENT_WINDOW_MS)
       : [];
 
-    const track = [];
-    for (let index = 0; index < state.track.length; index++) {
-      const raw = state.track[index];
-      const p = project(Number(raw[0]), Number(raw[1]));
-      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
-      track.push({
-        ...p, index,
-        section: sectionKindAt(Number(raw[2]), windows),
-        label: `${fmtTime(Number(raw[2]), false)} · ${fmtNum(raw[3])} kn · click for details`,
-      });
-    }
+    const trackKey = selectedFlagged
+      ? `track:${incidentSignature(selectedFlagged)}` : "track:none";
+    const track = cachedProjection(state.track, trackKey, () => {
+      const projected = [];
+      for (let index = 0; index < state.track.length; index++) {
+        const raw = state.track[index];
+        const p = projectRaw(raw);
+        if (!p) continue;
+        projected.push({
+          ...p, index,
+          section: sectionKindAt(Number(raw[2]), windows),
+        });
+      }
+      return projected;
+    });
 
     const vessels = filteredVessels().map((v) => {
       const p = project(Number(v.lon), Number(v.lat));
@@ -983,51 +1076,65 @@ import { isHighPriorityIncident } from "./incident-priority.js";
         type: v.ship_type_group || "unknown",
         heading: v.cog_deg ?? 0,
         stale: v.stale_s > STALE_SECONDS,
-        label: `${v.flag_emoji || "🏳"} ${v.name || "Unknown"} (${v.mmsi}) · ` +
-          `${v.ship_type_label || "Not reported"} · ${fmtNum(v.sog_kn)} kn`,
       };
     });
 
-    const flaggedTracks = [];
-    const incidents = [];
-    for (const item of flaggedItems) {
-      const label = `${item.flag_emoji || "🏳"} ${item.name || item.mmsi} · flagged track`;
-      for (const run of incidentTrackSegments(item)) {
-        const points = run.points.map((raw) => project(Number(raw[0]), Number(raw[1])))
-          .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
-        if (points.length < 2) continue;
-        flaggedTracks.push({
-          kind: "flagged", mmsi: item.mmsi, points, label, section: run.kind,
-          selected: item.mmsi === state.selected,
-        });
-      }
-      for (const anomaly of item.anomalies || []) {
-        const pts = anomalyPoints(anomaly);
-        if (!pts) continue;
-        incidents.push({
-          ...anomaly, ...pts.to, kind: "incident", mmsi: item.mmsi,
-          from: pts.from, to: pts.to,
-          label: `${anomaly.code} · ${anomaly.summary || "incident"} · MMSI ${item.mmsi}`,
-          reviewed: Boolean(anomaly.reviewed),
-          selected: item.mmsi === state.selected,
-        });
-      }
-    }
+    // Flagged geometry changes with the data set, filters, review decisions or
+    // selection, but not with each vessel refresh. Keep one array for all of
+    // those refreshes so the renderer does not rebuild its line index.
+    const flagFilterKey = [
+      state.filters.query, state.filters.flag, state.filters.types.join(","),
+    ].join("|");
+    const flaggedSceneKey = [
+      state.selected, flagFilterKey, ...flaggedItems.map(incidentSignature),
+    ].join(";");
+    const { flaggedTracks, incidents } = cachedProjection(
+      state.flagged, `flagged-scene:${flaggedSceneKey}`, () => {
+        const tracks = [];
+        const markers = [];
+        for (const item of flaggedItems) {
+          const runs = cachedProjection(item?.points || [], `flagged:${incidentSignature(item)}`, () =>
+            incidentTrackSegments(item)
+              .map((run) => ({
+                section: run.kind,
+                points: run.points.map(projectRaw).filter(Boolean),
+              }))
+              .filter((run) => run.points.length >= 2));
+          for (const run of runs) {
+            tracks.push({
+              kind: "flagged", mmsi: item.mmsi, points: run.points, section: run.section,
+              selected: item.mmsi === state.selected,
+            });
+          }
+          for (const anomaly of item.anomalies || []) {
+            const pts = anomalyPoints(anomaly);
+            if (!pts) continue;
+            markers.push({
+              ...anomaly, ...pts.to, kind: "incident", mmsi: item.mmsi,
+              from: pts.from, to: pts.to,
+              reviewed: Boolean(anomaly.reviewed),
+              selected: item.mmsi === state.selected,
+            });
+          }
+        }
+        return { flaggedTracks: tracks, incidents: markers };
+      });
 
     let highlight = null;
     const highlightPts = state.highlighted ? anomalyPoints(state.highlighted) : null;
     if (highlightPts) {
-      highlight = { ...highlightPts, label: state.highlighted.code };
+      highlight = { ...highlightPts };
     }
 
     renderer.setScene({
       ...renderer.scene,
-      grid: { W, H, project },
+      grid: mapGrid,
       land: landPaths,
       water: waterPaths,
       waterways: waterwayPaths,
       cities: cityPoints,
       waterLabels,
+      labelFor: sceneLabel,
       vessels,
       flaggedTracks,
       incidents,
@@ -1099,9 +1206,22 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     if (el.filterFlag.value !== state.filters.flag) state.filters.flag = el.filterFlag.value;
   }
 
+  // Sidebar rows are keyed by MMSI. A replay refresh changes speeds, staleness
+  // and ordering, but most vessels keep the same row; rebuilding 1,000 <li>
+  // elements and their listeners on every tick was pure churn.
+  const vesselRows = new Map();
+
   function renderVessels() {
     renderVesselList();
     syncScene();
+  }
+
+  function vesselRowContent(v) {
+    return `<span class="sog">${fmtNum(v.sog_kn)} kn</span>` +
+      `<span class="flag">${h(v.flag_emoji)}</span> ` +
+      `<strong>${h(v.name || "(unnamed)")}</strong> ` +
+      `<span class="mmsi">${h(v.mmsi)} · ${h(v.country_name || v.flag)}</span><br>` +
+      `<span class="type">${h(v.ship_type_label)}</span>`;
   }
 
   // The sidebar list is separate from the marker layer so a zoom (which only
@@ -1117,39 +1237,64 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     el.vesselCount.title = query
       ? `${shown.length} of ${vessels.length} vessels in the list`
       : `${vessels.length} of ${state.vessels.length} vessels shown`;
-    el.vesselList.innerHTML = shown.length
-      ? ""
-      : query
-        ? `<li>No vessels match the vessel search.</li>`
-        : `<li>No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.</li>`;
 
-    for (const v of shown) {
-      const li = document.createElement("li");
-      li.tabIndex = 0;
-      li.className = v.mmsi === state.selected ? "selected" : "";
-      li.innerHTML =
-        `<span class="sog">${fmtNum(v.sog_kn)} kn</span>` +
-        `<span class="flag">${h(v.flag_emoji)}</span> ` +
-        `<strong>${h(v.name || "(unnamed)")}</strong> ` +
-        `<span class="mmsi">${h(v.mmsi)} · ${h(v.country_name || v.flag)}</span><br>` +
-        `<span class="type">${h(v.ship_type_label)}</span>`;
-      const choose = () => {
-        if (v.mmsi === state.selected && state.track.length) {
-          const last = state.track[state.track.length - 1];
-          centerOn(project(Number(last[0]), Number(last[1])));
-        } else {
-          const anchor = project(Number(v.lon), Number(v.lat));
-          selectVessel(v.mmsi, true, anchor);
-        }
-      };
-      li.addEventListener("click", choose);
-      li.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          choose();
-        }
-      });
-      el.vesselList.append(li);
+    if (!shown.length) {
+      const empty = document.createElement("li");
+      empty.innerHTML = query
+        ? "No vessels match the vessel search."
+        : "No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.";
+      el.vesselList.replaceChildren(empty);
+      vesselRows.clear();
+      return;
+    }
+
+    const wanted = new Set(shown.map((v) => v.mmsi));
+    for (const [mmsi, row] of vesselRows) {
+      if (!wanted.has(mmsi)) {
+        row.li.remove();
+        vesselRows.delete(mmsi);
+      }
+    }
+    for (const child of [...el.vesselList.children]) {
+      if (!vesselRows.has(Number(child.dataset.mmsi))) child.remove();
+    }
+
+    for (let index = 0; index < shown.length; index++) {
+      const v = shown[index];
+      let row = vesselRows.get(v.mmsi);
+      if (!row) {
+        const li = document.createElement("li");
+        li.tabIndex = 0;
+        li.dataset.mmsi = String(v.mmsi);
+        row = { li, mmsi: v.mmsi, html: "" };
+        const choose = () => {
+          const vessel = state.vessels.find((item) => item.mmsi === row.mmsi);
+          if (!vessel) return;
+          if (row.mmsi === state.selected && state.track.length) {
+            const last = state.track[state.track.length - 1];
+            centerOn(project(Number(last[0]), Number(last[1])));
+          } else {
+            const anchor = project(Number(vessel.lon), Number(vessel.lat));
+            selectVessel(row.mmsi, true, anchor);
+          }
+        };
+        li.addEventListener("click", choose);
+        li.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            choose();
+          }
+        });
+        vesselRows.set(row.mmsi, row);
+      }
+      const html = vesselRowContent(v);
+      if (row.html !== html) {
+        row.li.innerHTML = html;
+        row.html = html;
+      }
+      row.li.classList.toggle("selected", v.mmsi === state.selected);
+      const current = el.vesselList.children[index];
+      if (current !== row.li) el.vesselList.insertBefore(row.li, current || null);
     }
   }
 
@@ -1835,7 +1980,7 @@ import { isHighPriorityIncident } from "./incident-priority.js";
   el.pointNext.addEventListener("click", () => stepTrackPoint(1));
   el.pointLatest.addEventListener("click", showLatestPoint);
   window.addEventListener("resize", () => {
-    renderer.refreshGeometry();
+    renderer.resize();
     refreshOverlays();
     fitDetailColumns();
     renderTimeTicks();
@@ -1876,35 +2021,55 @@ import { isHighPriorityIncident } from "./incident-priority.js";
   el.slider.addEventListener("input", () => {
     stopPlayback();
     updateTimeLabel();
-    saveState();
     clearTimeout(state.debounce);
     state.debounce = setTimeout(() => {
-      loadVessels().catch((err) => console.error(err));
+      loadVessels().catch(reportVesselError);
     }, 120);
   });
 
+  function setSliderValue(value) {
+    const next = Math.max(0, Math.min(1000, Math.round(value)));
+    el.slider.value = String(next);
+    updateTimeLabel();
+    return next;
+  }
+
   function stopPlayback() {
-    if (state.timer) clearInterval(state.timer);
-    state.timer = null;
+    if (state.playback) cancelAnimationFrame(state.playback.frame);
+    state.playback = null;
     el.play.textContent = "Play";
     el.play.setAttribute("aria-label", "Play replay");
+    saveState();
   }
 
   el.play.addEventListener("click", () => {
-    if (state.timer) {
+    if (state.playback) {
       stopPlayback();
       return;
     }
     if (!state.range.first || !state.range.last) return;
+    if (Number(el.slider.value) >= 1000) setSliderValue(0);
+    const from = Number(el.slider.value);
+    const startedAt = performance.now();
+    state.playback = { from, startedAt, frame: 0, snapshot: vesselSnapshotKey() };
     el.play.textContent = "Pause";
     el.play.setAttribute("aria-label", "Pause replay");
-    state.timer = setInterval(() => {
-      const next = Math.min(1000, Number(el.slider.value) + 10);
-      el.slider.value = String(next);
-      updateTimeLabel();
-      loadVessels().catch((err) => console.error(err));
-      if (next >= 1000) stopPlayback();
-    }, 400);
+    loadVessels().catch(reportVesselError);
+    const step = (now) => {
+      if (!state.playback) return;
+      const value = setSliderValue(playbackSlider(from, now - startedAt));
+      const snapshot = vesselSnapshotKey();
+      if (snapshot !== state.playback.snapshot) {
+        state.playback.snapshot = snapshot;
+        loadVessels().catch(reportVesselError);
+      }
+      if (value >= 1000) {
+        stopPlayback();
+        return;
+      }
+      state.playback.frame = requestAnimationFrame(step);
+    };
+    state.playback.frame = requestAnimationFrame(step);
   });
 
   el.latest.addEventListener("click", () => {
@@ -1912,7 +2077,7 @@ import { isHighPriorityIncident } from "./incident-priority.js";
     el.slider.value = "1000";
     updateTimeLabel();
     saveState();
-    loadVessels().catch((err) => console.error(err));
+    loadVessels().catch(reportVesselError);
   });
 
   // --- filters --------------------------------------------------------------
@@ -2025,6 +2190,9 @@ import { isHighPriorityIncident } from "./incident-priority.js";
   // --- live refresh ---------------------------------------------------------
   let refreshing = false;
   let loadedVersion = null;
+  function reportRefreshError(err) {
+    if (!isAbortError(err)) console.warn("live refresh failed", err);
+  }
   async function refreshData(force = false) {
     if (refreshing && !force) return;
     refreshing = true;
@@ -2046,13 +2214,18 @@ import { isHighPriorityIncident } from "./incident-priority.js";
 
   setInterval(() => {
     if (document.visibilityState === "visible") {
-      refreshData().catch((err) => console.warn("live refresh failed", err));
+      refreshData().catch(reportRefreshError);
     }
   }, LIVE_REFRESH_MS);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      refreshData().catch((err) => console.warn("live refresh failed", err));
+    if (document.visibilityState !== "visible") {
+      // Avoid accumulating playback work in a hidden tab; the rAF clock would
+      // be throttled, but the playhead would jump on return.
+      clearTimeout(state.debounce);
+      if (state.playback) stopPlayback();
+      return;
     }
+    refreshData().catch(reportRefreshError);
   });
 
   // --- boot -----------------------------------------------------------------

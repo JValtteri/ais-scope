@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope projected geometry cache test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import { cachedProjection } from "./geometry-cache.js";
+
+    const lines = [];
+    let failures = 0;
+
+    function check(name, fn) {
+      try {
+        fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+      document.getElementById("results").textContent = lines.join("\n");
+    }
+
+    check("the same raw array and key reuse derived geometry", () => {
+      const source = [[24, 60, 1]];
+      let builds = 0;
+      const first = cachedProjection(source, "windows:A", () => {
+        builds++;
+        return [{ x: 1, y: 2 }];
+      });
+      const second = cachedProjection(source, "windows:A", () => {
+        builds++;
+        return [{ x: 99, y: 99 }];
+      });
+      if (builds !== 1) throw new Error(`expected one build, got ${builds}`);
+      if (first !== second || first[0].x !== 1) throw new Error("cached value changed");
+    });
+
+    check("a changed incident signature rebuilds sections", () => {
+      const source = [[24, 60, 1]];
+      let builds = 0;
+      cachedProjection(source, "windows:A", () => { builds++; return [{ section: "flag" }]; });
+      cachedProjection(source, "windows:A", () => { builds++; return [{ section: "flag" }]; });
+      const changed = cachedProjection(source, "windows:B", () => {
+        builds++;
+        return [{ section: "reviewed" }];
+      });
+      if (builds !== 2) throw new Error(`expected two builds, got ${builds}`);
+      if (changed[0].section !== "reviewed") throw new Error("new signature was not applied");
+    });
+
+    check("a 5,000-fix projection is built once and reused across 50 cache reads", () => {
+      const points = Array.from({ length: 5000 }, (_, i) => [
+        24 + i / 1_000_000, 60 + i / 1_000_000, i,
+      ]);
+      let builds = 0;
+      const projected = cachedProjection(points, "windows:A", () => {
+        builds++;
+        return points.map(([x, y], index) => ({ x, y, index }));
+      });
+      if (builds !== 1) throw new Error(`initial build ran ${builds} time(s)`);
+      const start = performance.now();
+      for (let i = 0; i < 50; i++) {
+        const cached = cachedProjection(points, "windows:A", () => {
+          builds++;
+          return [];
+        });
+        if (cached !== projected) throw new Error(`read ${i} returned different geometry`);
+      }
+      const elapsed = performance.now() - start;
+      // The build count is the real guard; timing only catches pathological
+      // key/WeakMap regressions. This is a cache microbenchmark, not a full
+      // syncScene() frame budget.
+      if (builds !== 1) throw new Error(`re-projected the track ${builds} time(s)`);
+      if (elapsed > 50) throw new Error(`50 cached geometry reads took ${elapsed.toFixed(1)}ms`);
+    });
+
+    check("different raw arrays do not share geometry", () => {
+      let builds = 0;
+      const build = () => { builds++; return [builds]; };
+      cachedProjection([[24, 60, 1]], "same", build);
+      cachedProjection([[24.1, 60.1, 2]], "same", build);
+      if (builds !== 2) throw new Error(`expected two builds, got ${builds}`);
+    });
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

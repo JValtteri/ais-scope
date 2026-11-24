@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -102,6 +104,43 @@ CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
 CREATE INDEX IF NOT EXISTS anomaly_mmsi_idx ON anomaly(mmsi);
 `
 
+// The replay snapshot tables are created on first historical lookup so a
+// freshly installed database does not spend pages on a feature that may never
+// be used. This also keeps the tiny-database byte-cap tests meaningful.
+const replaySchema = `
+CREATE TABLE IF NOT EXISTS replay_snapshot (
+    snapshot_ms  INTEGER NOT NULL,
+    mmsi         INTEGER NOT NULL,
+    event_ts     INTEGER NOT NULL,
+    received_at  INTEGER NOT NULL,
+    lat          REAL NOT NULL,
+    lon          REAL NOT NULL,
+    sog          REAL,
+    cog          REAL,
+    heading      REAL,
+    rot          REAL,
+    nav_status   INTEGER,
+    pos_accuracy INTEGER NOT NULL,
+    raim         INTEGER NOT NULL,
+    msg_type     INTEGER NOT NULL,
+    source       TEXT NOT NULL,
+    flag_code    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (snapshot_ms, mmsi)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS replay_snapshot_ts_idx ON replay_snapshot(snapshot_ms, event_ts);
+CREATE TABLE IF NOT EXISTS replay_snapshot_meta (
+    snapshot_ms INTEGER PRIMARY KEY,
+    last_used   INTEGER NOT NULL
+);
+`
+
+const fixColumns = `mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
+    nav_status, pos_accuracy, raim, msg_type, source, flag_code`
+
+// Only a handful of replay buckets are kept. Each row is one MMSI, so sixteen
+// snapshots of 5,000 tracks stay well below the 100 MiB database budget.
+const maxReplaySnapshots = 16
+
 // DefaultFlaggedRetention keeps tracks with review flags for a year; unflagged
 // history uses the shorter retention supplied to Open.
 const DefaultFlaggedRetention = 365 * 24 * time.Hour
@@ -113,6 +152,10 @@ type Store struct {
 	path      string
 	maxBytes  int64
 	retention time.Duration
+	// replayMu serialises lazy snapshot construction; the SQLite pool itself
+	// has one connection, but this also prevents a duplicate build on the
+	// first two requests for the same bucket.
+	replayMu sync.Mutex
 }
 
 // Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
@@ -340,6 +383,10 @@ func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) 
 	if len(fixes) == 0 {
 		return 0, nil
 	}
+	// Historical reads build snapshots across several statements; they must not
+	// observe a table being invalidated halfway through.
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -392,6 +439,9 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 			return 0, fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 	}
+	if err := clearReplaySnapshots(ctx, tx); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -405,6 +455,33 @@ func fixArgs(f core.Fix) []any {
 		nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
 		boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source, f.FlagCode,
 	}
+}
+
+type sqlExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// clearReplaySnapshots must run in the same transaction as any position write,
+// so a committed fix can never coexist with a snapshot that predates it.
+// Tables are created lazily, so a write before the first replay lookup simply
+// has nothing to clear. DELETE (rather than DROP) avoids DDL churn and leaves
+// concurrent readers with a well-formed, empty snapshot table.
+func clearReplaySnapshots(ctx context.Context, exec sqlExecer) error {
+	for _, table := range []string{"replay_snapshot", "replay_snapshot_meta"} {
+		var exists int
+		if err := exec.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists); err != nil {
+			return fmt.Errorf("check replay table %s: %w", table, err)
+		}
+		if exists == 0 {
+			continue
+		}
+		if _, err := exec.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			return fmt.Errorf("clear %s: %w", table, err)
+		}
+	}
+	return nil
 }
 
 // UpsertVessels stores the latest metadata snapshot.
@@ -509,6 +586,8 @@ type FlagCodeUpdate struct {
 // re-evaluated set and refreshes the flag codes of the positions they came
 // from. A failed migration therefore never leaves the database half-updated.
 func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, flagCodes []FlagCodeUpdate) (int, error) {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -540,6 +619,9 @@ func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, 
 			return 0, fmt.Errorf("update latest flag code: %w", err)
 		}
 	}
+	if err := clearReplaySnapshots(ctx, tx); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -559,8 +641,8 @@ func (s *Store) MaxIncidentID(ctx context.Context) (int64, error) {
 
 // Latest returns the newest fix per MMSI at or before at, limited to bbox.
 // Current-time lookups use the indexed latest-position table. Historical
-// lookups fall back to the window query so scrubbing the timeline still sees
-// the position that was current at that moment.
+// lookups read a bounded, lazily built as-of snapshot so scrubbing never has
+// to rank the whole position history on every request.
 func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -568,50 +650,52 @@ func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit 
 	if limit <= 0 {
 		limit = 1000
 	}
-	var newest sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, "SELECT MAX(event_ts) FROM latest_position").Scan(&newest); err != nil {
-		return nil, err
-	}
-	const columns = `SELECT mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
-       nav_status, pos_accuracy, raim, msg_type, source, flag_code`
-	args := []any{at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat, limit}
-	query := columns + `
-FROM latest_position
-WHERE event_ts <= ? AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
-ORDER BY event_ts DESC LIMIT ?`
-	if !newest.Valid || at.UnixMilli() < newest.Int64 {
-		query = columns + `
-FROM (
-  SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
-  FROM position p WHERE event_ts <= ?
-)
-WHERE rn = 1 AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
-ORDER BY event_ts DESC LIMIT ?`
-	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	// The limit is a row cap, not a sizing hint for a huge buffer. Keep a
-	// modest initial capacity and let append grow it if needed.
 	prealloc := limit
 	if prealloc > 1024 {
 		prealloc = 1024
 	}
-	fixes := make([]core.Fix, 0, prealloc)
-	ids := make([]any, 0, prealloc)
-	for rows.Next() {
-		fix, err := scanFix(rows)
+	var newest sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, "SELECT MAX(event_ts) FROM latest_position").Scan(&newest); err != nil {
+		return nil, err
+	}
+	var fixes []core.Fix
+	if !newest.Valid || at.UnixMilli() >= newest.Int64 {
+		rows, err := s.db.QueryContext(ctx, `SELECT `+fixColumns+`
+FROM latest_position
+WHERE event_ts <= ? AND lon >= ? AND lon <= ? AND lat >= ? AND lat <= ?
+ORDER BY event_ts DESC LIMIT ?`,
+			at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat, limit)
 		if err != nil {
 			return nil, err
 		}
-		fixes = append(fixes, fix)
-		ids = append(ids, fix.MMSI)
+		fixes, err = readFixes(rows, prealloc)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		snapshot, err := s.historicalFixes(ctx, at)
+		if err != nil {
+			return nil, err
+		}
+		fixes = make([]core.Fix, 0, prealloc)
+		for _, fix := range snapshot {
+			if fixInBBox(fix, bbox) {
+				fixes = append(fixes, fix)
+			}
+		}
+		sort.Slice(fixes, func(i, j int) bool {
+			if fixes[i].EventTS.Equal(fixes[j].EventTS) {
+				return fixes[i].MMSI < fixes[j].MMSI
+			}
+			return fixes[i].EventTS.After(fixes[j].EventTS)
+		})
+		if len(fixes) > limit {
+			fixes = fixes[:limit]
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	ids := make([]any, 0, len(fixes))
+	for _, fix := range fixes {
+		ids = append(ids, fix.MMSI)
 	}
 	vessels, err := s.vesselsByMMSI(ctx, ids)
 	if err != nil {
@@ -626,6 +710,138 @@ ORDER BY event_ts DESC LIMIT ?`
 		out = append(out, core.VesselPosition{Vessel: v, Fix: fix})
 	}
 	return out, nil
+}
+
+func fixInBBox(fix core.Fix, bbox core.BBox) bool {
+	return fix.Lon >= bbox.MinLon && fix.Lon <= bbox.MaxLon &&
+		fix.Lat >= bbox.MinLat && fix.Lat <= bbox.MaxLat
+}
+
+func readFixes(rows *sql.Rows, prealloc int) ([]core.Fix, error) {
+	defer rows.Close()
+	fixes := make([]core.Fix, 0, prealloc)
+	for rows.Next() {
+		fix, err := scanFix(rows)
+		if err != nil {
+			return nil, err
+		}
+		fixes = append(fixes, fix)
+	}
+	return fixes, rows.Err()
+}
+
+// historicalFixes returns every MMSI's newest fix at or before at. Repeated
+// seeks to the quantised replay buckets read the materialised table directly.
+func (s *Store) historicalFixes(ctx context.Context, at time.Time) ([]core.Fix, error) {
+	key := at.UnixMilli()
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	if _, err := s.db.ExecContext(ctx, replaySchema); err != nil {
+		return nil, fmt.Errorf("create replay snapshot schema: %w", err)
+	}
+
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM replay_snapshot_meta WHERE snapshot_ms=?", key).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		if err := s.buildReplaySnapshot(ctx, key); err != nil {
+			return nil, err
+		}
+	} else if _, err := s.db.ExecContext(ctx,
+		"UPDATE replay_snapshot_meta SET last_used=? WHERE snapshot_ms=?", time.Now().UnixMilli(), key); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+fixColumns+" FROM replay_snapshot WHERE snapshot_ms=?", key)
+	if err != nil {
+		return nil, err
+	}
+	return readFixes(rows, 1024)
+}
+
+// buildReplaySnapshot derives one bucket from the nearest earlier bucket when
+// possible: copy the previous per-MMSI state, then overlay the last fix in the
+// interval. Only a cold seek needs the full per-MMSI window query.
+func (s *Store) buildReplaySnapshot(ctx context.Context, key int64) error {
+	var previous sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT MAX(snapshot_ms) FROM replay_snapshot_meta WHERE snapshot_ms < ?", key).Scan(&previous); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM replay_snapshot WHERE snapshot_ms=?", key); err != nil {
+		return err
+	}
+	insert := `INSERT INTO replay_snapshot (snapshot_ms, ` + fixColumns + `)`
+	if previous.Valid {
+		if _, err := tx.ExecContext(ctx, insert+`
+SELECT ?, `+fixColumns+`
+FROM replay_snapshot WHERE snapshot_ms=?`, key, previous.Int64); err != nil {
+			return fmt.Errorf("copy replay snapshot: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, insert+`
+SELECT ?, `+fixColumns+`
+FROM position p
+WHERE p.event_ts > ? AND p.event_ts <= ?
+  AND p.event_ts = (
+    SELECT MAX(p2.event_ts) FROM position p2
+    WHERE p2.mmsi = p.mmsi AND p2.event_ts > ? AND p2.event_ts <= ?
+  )
+ON CONFLICT(snapshot_ms, mmsi) DO UPDATE SET
+  event_ts=excluded.event_ts, received_at=excluded.received_at,
+  lat=excluded.lat, lon=excluded.lon, sog=excluded.sog, cog=excluded.cog,
+  heading=excluded.heading, rot=excluded.rot, nav_status=excluded.nav_status,
+  pos_accuracy=excluded.pos_accuracy, raim=excluded.raim, msg_type=excluded.msg_type,
+  source=excluded.source, flag_code=excluded.flag_code`,
+			key, previous.Int64, key, previous.Int64, key); err != nil {
+			return fmt.Errorf("update replay snapshot: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, insert+`
+SELECT ?, `+fixColumns+`
+FROM (
+  SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
+  FROM position p WHERE event_ts <= ?
+) ranked
+WHERE rn = 1`, key, key); err != nil {
+			return fmt.Errorf("build replay snapshot: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO replay_snapshot_meta (snapshot_ms, last_used) VALUES (?, ?)",
+		key, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	if err := pruneReplaySnapshots(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func pruneReplaySnapshots(ctx context.Context, tx *sql.Tx) error {
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM replay_snapshot_meta").Scan(&count); err != nil {
+		return err
+	}
+	if count <= maxReplaySnapshots {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM replay_snapshot_meta
+WHERE snapshot_ms IN (
+  SELECT snapshot_ms FROM replay_snapshot_meta
+  ORDER BY last_used DESC, snapshot_ms DESC LIMIT -1 OFFSET ?
+)`, maxReplaySnapshots); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM replay_snapshot
+WHERE snapshot_ms NOT IN (SELECT snapshot_ms FROM replay_snapshot_meta)`)
+	return err
 }
 
 // Vessel returns the latest metadata and the newest fix for one MMSI.
@@ -797,8 +1013,39 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 // supplied to Open.
 func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err error) {
 	defer func() {
+		// Even a failed prune may have committed position deletes before the
+		// error, so never leave snapshots that can describe removed fixes.
+		// Invalidation has to finish even if the caller's context was cancelled
+		// while pruning; otherwise a half-cleared snapshot would look like a
+		// cache hit with no fixes.
+		s.replayMu.Lock()
+		defer s.replayMu.Unlock()
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if removed > 0 || err != nil {
+			tx, beginErr := s.db.BeginTx(cleanupCtx, nil)
+			if beginErr != nil {
+				if err == nil {
+					err = beginErr
+				}
+				return
+			}
+			defer tx.Rollback()
+			if clearErr := clearReplaySnapshots(cleanupCtx, tx); clearErr != nil {
+				if err == nil {
+					err = clearErr
+				}
+				return
+			}
+			// Both DELETEs must commit together: a meta row without its
+			// snapshot would be treated as a warm, empty bucket.
+			if commitErr := tx.Commit(); commitErr != nil && err == nil {
+				err = commitErr
+				return
+			}
+		}
 		if err == nil {
-			err = s.cleanupLatest(ctx)
+			err = s.cleanupLatest(cleanupCtx)
 		}
 	}()
 

@@ -1,7 +1,7 @@
 GO ?= go
 BIN := bin/ais-scope
 
-.PHONY: all fmt test test-frontend vet build smoke clean
+.PHONY: all fmt test test-frontend bench vet build smoke clean
 
 all: fmt test vet build
 
@@ -13,6 +13,10 @@ test:
 
 test-frontend:
 	bash scripts/test-frontend-alignment.sh
+
+# Replay/query budgets are documented in docs/TESTING.md.
+bench:
+	$(GO) test ./internal/store -run '^$$' -bench 'BenchmarkLatestHistorical' -benchmem
 
 vet:
 	$(GO) vet ./...

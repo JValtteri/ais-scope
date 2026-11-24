@@ -610,6 +610,22 @@ type PlaybackState = {
 - Brushing sets `range`; dragging the playhead only moves `playhead`.
 - "Step to next event" queries the next anomaly/gap after the playhead.
 
+### 6.5 Current replay implementation
+
+The runnable app implements a simpler version of the design above:
+
+- `web/replay-clock.js` maps the 40-second full-range playback to the slider and
+  quantises the playhead into at most 200 replay buckets (1-second floor). The
+  UI clock advances with `requestAnimationFrame`; the tab pauses on hide.
+- `web/vessel-loader.js` allows one vessel request at a time. Superseded requests
+  are aborted, queued seeks replace one another, and a caller's promise settles
+  only after its own snapshot is applied. This keeps playback inside the API
+  rate limit and prevents stale frames.
+- `internal/store/store.go` materialises the newest fix per MMSI for a requested
+  bucket in bounded, lazily created SQLite tables. Later buckets overlay new
+  fixes onto the nearest earlier bucket; writes invalidate all buckets. Sixteen
+  buckets are kept LRU. Current-time lookups still use `latest_position`.
+
 ## 7. Frontend architecture
 
 ### 7.1 Current implementation
@@ -625,8 +641,10 @@ state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canva
   └──────── pointer/clientToView ◀┘ pick() ──▶ spatial grids + screen segments
 ```
 
-- **Basemap canvas** is redrawn when the view or static geometry changes. The
-  shoreline and inland-water GeoJSON become reusable `Path2D` objects once.
+- **Basemap canvas** is a cached bitmap: it is redrawn only when the view,
+  canvas size/DPR, or static geometry changes, never on a vessel-only playback
+  refresh. The shoreline and inland-water GeoJSON become reusable `Path2D`
+  objects once.
   Lakes and navigable waterways are painted after land but beneath all features;
   harbour and water labels appear by zoom level. Those paths are in projected map
   coordinates, so the static-layer transform must subtract `view.x`/`view.y`
@@ -644,9 +662,13 @@ state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canva
 - **Camera** is a single `{x, y, w, h}` projected rectangle. Wheel, pinch, drag
   and keyboard gestures only change it. Clicking a feature centres the current
   view on that feature; fitting the whole track is a separate explicit action.
+- **Playback scene sync** caches projected track/flagged geometry by raw fix
+  array and incident signature, and derives hover text only for the picked
+  feature. The sidebar reconciles `<li>` rows by MMSI instead of rebuilding up
+  to 1,000 rows per tick.
 - **Backend contract** stays small: the existing read endpoints and gzip/caching
-  are sufficient. Rendering work is local to the browser, so the low-power ARM
-  server is not asked for tiles or extra queries.
+  are sufficient. Historical `t` lookups use the bounded as-of snapshot tables
+  described in §6.5; rendering work stays in the browser.
 
 The React/TanStack/deck.gl structure below is the **longer-term production
 target** if the product outgrows the current single-page app. It is not the code
@@ -696,11 +718,16 @@ playback store (clock, speed) ───────────┘  (Zustand sel
 | Track payload | ≤ 2 MB / viewport | max points, Arrow for large |
 | Anomaly list query | p95 < 300 ms | composite indexes, cursor |
 | Vessel detail query | p95 < 200 ms | mmsi/time index, limit |
+| Replay bucket lookup (local SQLite) | < 20 ms average, bucket must not rebuild | `TestReplaySnapshotLookupBudget`; `make bench` reports cached vs cold |
+| 5,000-fix geometry reuse (browser) | one build + < 50 ms for 50 cached reads | `web/geometry-cache.test.html` in `make test-frontend` |
 | Detector batch (24 h) | < 10 min | per-vessel parallelism, Go worker, H3 candidate buckets |
 | Backfill (1 day DMA) | < 30 min | Parquet, COPY, parallel files |
 | DB size at 90 days | 150–500 GB; budget 1 TB NVMe | compression, aggregates, 20–30% free headroom |
 
-Budgets are enforced by k6/benchmarks in CI (smoke) and nightly (full).
+The two replay/geometry guards above run in `make test` and `make test-frontend`;
+`make bench` reports cached and cold numbers locally. The wider p95 targets in
+this table remain design targets: this repository does not yet run k6 benchmarks
+in CI.
 
 ## 9. Deployment
 

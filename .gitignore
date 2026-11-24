@@ -9,5 +9,8 @@
 .DS_Store
 *.tmp
 
-# Scripts
+# Scripts. The browser/ smoke harnesses are part of the test gate, so keep
+# them tracked despite the general shell-script rule.
 *.sh
+!scripts/smoke.sh
+!scripts/test-frontend-alignment.sh

@@ -80,8 +80,37 @@ fixture. The measured baseline had 254,790 stored positions, roughly 950 vessels
 in the default viewport, 96 flagged MMSIs, 231 anomalies and 25,099 flagged
 track points after the per-vessel cap.
 
+### 1.2 Playback performance regressions
+
+`make test-frontend` also runs three focused headless pages:
+
+- `web/timeline.test.html` pins playback arithmetic, replay-bucket quantisation
+  and short-range behaviour.
+- `web/vessel-loader.test.html` covers identical-key deduplication, abort on
+  supersede, A→B→A races, waiter/apply ordering, `reset()` and error recovery.
+- `web/geometry-cache.test.html` checks that a 5,000-fix track is projected
+  exactly once, that 50 subsequent cache reads return the same object, and that
+  those reads take under 50 ms. It is a cache guard, not a full-frame benchmark.
+
+The renderer alignment page additionally checks that a vessel-only scene update
+does not clear the basemap, while a pan or replaced static geometry does. This
+guards the bitmap cache without depending on wall-clock timing.
+
+On the backend, `internal/store/store_test.go` covers incremental snapshot
+builds, LRU eviction, out-of-order keys, boundary fixes, write invalidation and
+concurrent readers/writers. `TestReplaySnapshotLookupBudget` keeps the cached
+average under 20 ms (the old full-window query was ~27 ms on this fixture) and
+asserts that the warm bucket is never rebuilt. Race-enabled builds relax only
+the timing threshold to 200 ms; the rebuild assertion still runs. `make bench` runs
+`BenchmarkLatestHistoricalSnapshot` and `BenchmarkLatestHistoricalCold`; the
+local baseline is roughly 2 ms cached versus 30 ms cold on 5,000 fixes. The
+cold benchmark times only the rebuild read; its invalidation write is excluded.
+The cached path is deliberately kept simple: vessel metadata is still looked up
+per request, so the benchmark measures the whole query rather than only the
+snapshot table.
+
 The Playwright/Vitest stack below remains the longer-term automated target; the
-checks above are the manual/CDP gate used for the current no-build frontend.
+checks above are the automated headless/Go gate used for the no-build frontend.
 
 ## 2. Backend unit tests
 

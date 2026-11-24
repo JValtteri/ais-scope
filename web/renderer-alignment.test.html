@@ -158,6 +158,84 @@
       });
     }
 
+    check("hover labels are produced lazily from the scene callback", () => {
+      let calls = 0;
+      const lazyScene = {
+        ...scene,
+        labelFor: (pick) => {
+          calls++;
+          return `Lazy ${pick.kind}`;
+        },
+        vessels: [{
+          x: target.x, y: target.y, kind: "vessel", mmsi: "test",
+          type: "cargo", heading: 0, stale: false,
+        }],
+      };
+      renderer.setView({ x: 0, y: 0, w: 800, h: 600 });
+      renderer.setScene(lazyScene);
+      renderer.refreshGeometry();
+      const screen = renderer.toScreen(target);
+      const picked = renderer.pick(renderer.rect.left + screen.x, renderer.rect.top + screen.y);
+      assert(picked && picked.kind === "vessel", "lazy scene did not pick the vessel");
+      assert(calls === 0, "label was built before hover");
+      renderer.setHover(picked, renderer.rect.left + screen.x, renderer.rect.top + screen.y);
+      const tooltip = document.getElementById("map-tooltip");
+      assert(calls === 1 && tooltip.textContent === "Lazy vessel" && !tooltip.hidden,
+        `lazy label was not shown: calls=${calls}, text=${tooltip.textContent}`);
+      renderer.setHover(picked, renderer.rect.left + screen.x, renderer.rect.top + screen.y);
+      assert(calls === 1, "label was rebuilt for the same pick");
+      renderer.hideTooltip();
+    });
+
+    check("vessel-only scene updates reuse the cached basemap", () => {
+      renderer.setView({ x: 0, y: 0, w: 800, h: 600 });
+      renderer.setScene(scene);
+      renderer.draw();
+      const originalClear = renderer.baseCtx.clearRect;
+      let baseClears = 0;
+      renderer.baseCtx.clearRect = (...args) => {
+        baseClears++;
+        return originalClear.apply(renderer.baseCtx, args);
+      };
+      const vesselOnly = {
+        ...scene,
+        vessels: [{ ...scene.vessels[0], heading: 45 }],
+      };
+      renderer.setScene(vesselOnly);
+      renderer.draw();
+      renderer.baseCtx.clearRect = originalClear;
+      assert(baseClears === 0, `basemap was cleared ${baseClears} time(s) for a vessel update`);
+    });
+
+    check("a pure pan redraws the cached basemap", () => {
+      const originalClear = renderer.baseCtx.clearRect;
+      let baseClears = 0;
+      renderer.baseCtx.clearRect = (...args) => {
+        baseClears++;
+        return originalClear.apply(renderer.baseCtx, args);
+      };
+      // Same zoom and canvas size: only the view origin changes.
+      renderer.setView({ x: 100, y: 0, w: 800, h: 600 });
+      renderer.draw();
+      renderer.baseCtx.clearRect = originalClear;
+      assert(baseClears === 1, `pan cleared the basemap ${baseClears} time(s), expected once`);
+    });
+
+    check("replaced static geometry redraws the cached basemap", () => {
+      const originalClear = renderer.baseCtx.clearRect;
+      let baseClears = 0;
+      renderer.baseCtx.clearRect = (...args) => {
+        baseClears++;
+        return originalClear.apply(renderer.baseCtx, args);
+      };
+      const replacement = new Path2D();
+      replacement.rect(300, 200, 100, 100);
+      renderer.setScene({ ...scene, land: [replacement] });
+      renderer.draw();
+      renderer.baseCtx.clearRect = originalClear;
+      assert(baseClears === 1, `new land cleared the basemap ${baseClears} time(s), expected once`);
+    });
+
     const base = Date.parse("2026-01-01T12:00:00Z");
     const iso = (ms) => new Date(ms).toISOString();
     const HOUR = 60 * 60 * 1000;
