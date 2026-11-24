@@ -71,11 +71,17 @@
     });
 
     const target = { x: 350, y: 250 };
+    const waterTarget = { x: 325, y: 230 };
     const land = new Path2D();
     land.rect(300, 200, 100, 100);
+    const lake = new Path2D();
+    lake.rect(315, 215, 20, 20);
     const scene = {
       grid: { W: 800, H: 600, project: (x, y) => ({ x, y }) },
       land: [land],
+      water: [lake],
+      waterways: [],
+      waterLabels: [],
       cities: [],
       vessels: [{
         x: target.x, y: target.y, kind: "vessel", mmsi: "test",
@@ -132,6 +138,10 @@
         const feature = pixel(featureCanvas, screen.x, screen.y);
         assert(near(base, [0x17, 0x30, 0x3a, 255], 2),
           `land pixel at projected point was ${base}, expected [23,48,58,255]`);
+        const waterScreen = renderer.toScreen(waterTarget, transform);
+        const waterPixel = pixel(baseCanvas, waterScreen.x, waterScreen.y);
+        assert(near(waterPixel, [0x12, 0x36, 0x4a, 255], 2),
+          `water pixel at projected point was ${waterPixel}, expected [18,54,74,255]`);
         assert(near(feature, [0xff, 0x33, 0x66, 255], 8),
           `vessel pixel at projected point was ${feature}, expected [255,51,102,255]`);
 

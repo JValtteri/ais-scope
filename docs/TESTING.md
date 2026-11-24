@@ -38,11 +38,13 @@ The shipped UI has no build step. In addition to `node --check web/app.js` and
 `node --check web/renderer.js`, `make test-frontend` runs
 `web/renderer-alignment.test.html` in headless Chromium. That test builds small
 deterministic scenes and checks, at four view states covering zoom and pan, that
-the shoreline pixel, vessel sprite pixel, `pick()` result and pointer-to-view
-round trip all agree on the same projected point. It also checks that both
-canvases are measured from `#map`'s content box rather than its border box; this
-is the regression test for land/feature drift and for pointer coordinates that
-are off by the map border.
+the shoreline pixel, inland-water pixel, vessel sprite pixel, `pick()` result and
+pointer-to-view round trip all agree on the same projected point. It also checks
+that both canvases are measured from `#map`'s content box rather than its border
+box; this is the regression test for land/feature drift and for pointer
+coordinates that are off by the map border. The runner also executes
+`web/timeline.test.html`, which pins hour-aligned tick selection at desktop and
+phone widths and verifies screen-space clustering of incident markers.
 
 The same page tests track-section classification and painting. Overlapping
 incident windows must resolve to one kind (pending evidence outranks reviewed,

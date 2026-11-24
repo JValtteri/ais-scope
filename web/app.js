@@ -3,18 +3,53 @@ import {
   DARK_GAP_CODES, INCIDENT_WINDOW_MS, classifiedTrackRuns,
   incidentTrackWindows, sectionKindAt,
 } from "./track-sections.js";
+import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
 
 (() => {
   "use strict";
 
-  const BBOX = { minLon: 8.5, minLat: 52.5, maxLon: 31.0, maxLat: 66.5 };
+  // The east edge now includes Karelian AIS traffic and the whole of Lake Onega.
+  const BBOX = { minLon: 8.5, minLat: 52.5, maxLon: 36.5, maxLat: 66.5 };
   // Small offline place-name set for orientation; no external map dependency.
+  // Level 0 always shows; level 1/2 appear as the user zooms into a harbour.
   const CITIES = [
     ["Stockholm", 59.33, 18.07], ["Gothenburg", 57.71, 11.97], ["Helsinki", 60.17, 24.94],
     ["Turku", 60.45, 22.27], ["Tallinn", 59.44, 24.75], ["Riga", 56.95, 24.11],
     ["Vilnius", 54.69, 25.28], ["Gdańsk", 54.35, 18.65], ["Szczecin", 53.43, 14.55],
     ["Copenhagen", 55.68, 12.57], ["Klaipėda", 55.71, 21.14], ["Kaliningrad", 54.71, 20.51],
     ["Oulu", 65.01, 25.47], ["Luleå", 65.58, 22.15], ["Visby", 57.64, 18.30],
+    ["St Petersburg", 59.93, 30.34], ["Vyborg", 60.71, 28.75], ["Petrozavodsk", 61.79, 34.35],
+    ["Mariehamn", 60.10, 19.95],
+    ["Hanko", 59.82, 22.95, 1], ["Kotka", 60.47, 26.95, 1], ["Hamina", 60.57, 27.19, 1],
+    ["Loviisa", 60.37, 26.35, 1], ["Porvoo", 60.40, 25.67, 1], ["Rauma", 61.14, 21.50, 1],
+    ["Pori", 61.49, 21.80, 1], ["Vaasa", 63.09, 21.61, 1], ["Kokkola", 63.84, 23.13, 1],
+    ["Kemi", 65.73, 24.56, 1], ["Tornio", 65.85, 24.15, 1], ["Pärnu", 58.39, 24.50, 1],
+    ["Ventspils", 57.39, 21.87, 1], ["Liepāja", 56.53, 21.02, 1], ["Gdynia", 54.52, 18.53, 1],
+    ["Rostock", 54.09, 12.14, 1], ["Kiel", 54.32, 10.14, 1], ["Lübeck", 53.87, 10.69, 1],
+    ["Aarhus", 56.16, 10.20, 1], ["Kalmar", 56.66, 16.36, 1], ["Karlskrona", 56.16, 15.59, 1],
+    ["Norrköping", 58.59, 16.19, 1], ["Gävle", 60.67, 17.14, 1], ["Sundsvall", 62.39, 17.31, 1],
+    ["Umeå", 63.83, 20.26, 1], ["Primorsk", 60.36, 28.62, 1], ["Kronstadt", 59.99, 29.77, 1],
+    ["Sortavala", 61.71, 30.30, 1], ["Joensuu", 62.60, 29.76, 1], ["Savonlinna", 61.86, 28.85, 1],
+    ["Kuopio", 62.89, 27.68, 1], ["Lahti", 60.98, 25.66, 1], ["Tampere", 61.50, 23.76, 1],
+    ["Jyväskylä", 62.24, 25.73, 1],
+    ["Paldiski", 59.35, 24.05, 2], ["Haapsalu", 58.95, 23.54, 2], ["Narva-Jõesuu", 59.47, 28.05, 2],
+    ["Sillamäe", 59.40, 27.78, 2], ["Salacgrīva", 57.75, 24.35, 2], ["Świnoujście", 53.91, 14.27, 2],
+    ["Kołobrzeg", 54.18, 15.58, 2], ["Elbląg", 54.15, 19.44, 2], ["Sassnitz", 54.51, 13.72, 2],
+    ["Stralsund", 54.31, 13.08, 2], ["Helsingborg", 56.04, 12.62, 2], ["Malmö", 55.60, 13.00, 2],
+    ["Halmstad", 56.67, 12.86, 2], ["Ystad", 55.43, 13.82, 2], ["Trelleborg", 55.37, 13.15, 2],
+    ["Oxelösund", 58.67, 17.05, 2], ["Nyköping", 58.75, 17.01, 2], ["Piteå", 65.32, 21.49, 2],
+    ["Skellefteå", 64.75, 20.95, 2], ["Kajaani", 64.23, 27.73, 2], ["Iisalmi", 63.56, 27.18, 2],
+    ["Mikkeli", 61.69, 27.27, 2], ["Lappeenranta", 61.06, 28.19, 2], ["Imatra", 61.17, 28.77, 2],
+    ["Kondopoga", 62.20, 34.28, 2], ["Medvezhyegorsk", 62.97, 34.46, 2],
+    ["Belomorsk", 64.52, 34.77, 2], ["Kem", 64.96, 34.59, 2],
+  ];
+  // Inland water labels; the geometry itself is loaded from local GeoJSON.
+  const WATER_LABELS = [
+    ["Lake Ladoga", 31.5, 60.9], ["Lake Onega", 34.8, 61.9], ["Lake Saimaa", 28.5, 62.1],
+    ["Päijänne", 25.7, 61.6], ["Oulujärvi", 27.5, 64.3], ["Pielinen", 29.6, 63.1],
+    ["Lake Peipus", 27.4, 58.6], ["Vänern", 13.2, 58.9], ["Mälaren", 17.0, 59.5],
+    ["Vuoksi", 29.5, 60.8, 1], ["Saimaa Canal", 28.4, 60.8, 1], ["Neva", 30.4, 59.9, 1],
+    ["Svir", 32.8, 60.6, 1],
   ];
   const W = 800;
   const H = 600;
@@ -63,7 +98,6 @@ import {
   const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
     hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   });
-
   const el = {
     health: document.getElementById("health"),
     mapStage: document.getElementById("map-stage"),
@@ -163,9 +197,14 @@ import {
     tooltip: el.mapTooltip,
   });
   // Basemap data is loaded asynchronously, so keep the static pieces here until
-  // the shoreline GeoJSON arrives.
+  // the shoreline and inland-water GeoJSON arrive.
   let landPaths = [];
-  const cityPoints = CITIES.map(([label, lat, lon]) => ({ ...project(lon, lat), label }));
+  let waterPaths = [];
+  let waterwayPaths = [];
+  const cityPoints = CITIES.map(([label, lat, lon, level = 0]) => (
+    { ...project(lon, lat), label, level }));
+  const waterLabels = WATER_LABELS.map(([label, lat, lon, level = 0]) => (
+    { ...project(lon, lat), label, level }));
 
   // Review decisions live only in this browser. Each key identifies one
   // incident, so a new incident starts pending again without any server write.
@@ -555,20 +594,43 @@ import {
     return path;
   }
 
-  async function loadLand(path) {
-    const geojson = await api(path);
-    const paths = [];
+  function linePath(line) {
+    if (!line || line.length < 2) return null;
+    const path = new Path2D();
+    line.forEach((point, i) => {
+      const p = project(Number(point[0]), Number(point[1]));
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+      if (i === 0) path.moveTo(p.x, p.y);
+      else path.lineTo(p.x, p.y);
+    });
+    return path;
+  }
+
+  function geometryPaths(geojson) {
+    const polygons = [];
+    const lines = [];
     for (const feature of geojson.features || []) {
       const geom = feature.geometry || {};
-      let rings = [];
-      if (geom.type === "Polygon") rings = geom.coordinates;
-      else if (geom.type === "MultiPolygon") rings = geom.coordinates.flat();
-      for (const ring of rings) {
-        const shape = ringPath(ring);
-        if (shape) paths.push(shape);
-      }
+      if (geom.type === "Polygon") polygons.push(...geom.coordinates);
+      else if (geom.type === "MultiPolygon") polygons.push(...geom.coordinates.flat());
+      else if (geom.type === "LineString") lines.push(geom.coordinates);
+      else if (geom.type === "MultiLineString") lines.push(...geom.coordinates);
     }
-    landPaths = paths;
+    return {
+      polygons: polygons.map(ringPath).filter(Boolean),
+      lines: lines.map(linePath).filter(Boolean),
+    };
+  }
+
+  async function loadLand(path) {
+    landPaths = geometryPaths(await api(path)).polygons;
+    syncScene();
+  }
+
+  async function loadWater(path) {
+    const paths = geometryPaths(await api(path));
+    waterPaths = paths.polygons;
+    waterwayPaths = paths.lines;
     syncScene();
   }
 
@@ -626,7 +688,11 @@ import {
   }
 
   function updateTimeLabel() {
+    const historical = Number(el.slider.value) < 1000;
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
+    el.timeLabel.classList.toggle("past", historical);
+    el.timeLabel.title = historical
+      ? "Replay position is earlier than the latest stored data" : "Latest stored data";
   }
 
   function fmtClock(value) {
@@ -634,34 +700,50 @@ import {
     return p ? `${p.hour}:${p.minute}` : "—";
   }
 
+  function fmtTick(value, spanMs) {
+    const clock = fmtClock(value);
+    if (spanMs < 24 * 60 * 60 * 1000) return clock;
+    const p = localParts(LOCAL_DATETIME, value);
+    return p ? `${Number(p.month)}/${Number(p.day)} ${clock}` : clock;
+  }
+
   function renderTimeTicks() {
     el.timeTicks.replaceChildren();
     const { first, last } = state.range;
     if (!first || !last || last <= first) return;
-    for (let i = 0; i <= 4; i++) {
-      const frac = i / 4;
+    const span = last - first;
+    const width = el.timeTicks.clientWidth || el.slider.clientWidth || 300;
+    const step = niceTickStep(span, width);
+    for (const ts of hourTickTimes(first, last, step)) {
+      const pct = ((ts - first) / span) * 100;
       const tick = document.createElement("span");
       tick.className = "time-tick";
-      tick.style.left = `${frac * 100}%`;
-      tick.textContent = fmtClock(first + (last - first) * frac);
+      if (pct < 4) tick.classList.add("edge-start");
+      else if (pct > 96) tick.classList.add("edge-end");
+      tick.style.left = `${pct}%`;
+      tick.textContent = fmtTick(ts, span);
+      tick.title = fmtTime(ts, false);
       el.timeTicks.append(tick);
     }
-    // Red ticks mark the start of each incident, making the useful parts of
-    // the timeline easy to seek to.
-    const seen = new Set();
+    // Keep one red marker per screen-space slot. The pure clustering rules live
+    // in timeline.js so the headless test can pin the spacing behaviour.
+    const events = [];
     for (const item of state.flagged) {
       for (const flag of incidentsOf(item)) {
-        const ts = Date.parse(flag.started_at);
-        if (!Number.isFinite(ts) || ts < first || ts > last) continue;
-        const pct = Math.round(((ts - first) / (last - first)) * 100);
-        if (seen.has(pct)) continue;
-        seen.add(pct);
-        const tick = document.createElement("span");
-        tick.className = "time-event";
-        tick.style.left = `${pct}%`;
-        tick.title = `${fmtTime(ts, false)} · MMSI ${item.mmsi}`;
-        el.timeTicks.append(tick);
+        events.push({
+          ts: Date.parse(flag.started_at),
+          item,
+          severity: Number(flag.severity ?? item.max_severity ?? 0),
+        });
       }
+    }
+    for (const { ts, item, count } of clusterEvents(events, first, last, width)) {
+      const tick = document.createElement("span");
+      tick.className = "time-event";
+      tick.style.left = `${((ts - first) / span) * 100}%`;
+      tick.title = `${fmtTime(ts, false)} · MMSI ${item.mmsi}` +
+        (count > 1 ? ` · +${count - 1} nearby` : "");
+      el.timeTicks.append(tick);
     }
   }
 
@@ -956,7 +1038,10 @@ import {
       ...renderer.scene,
       grid: { W, H, project },
       land: landPaths,
+      water: waterPaths,
+      waterways: waterwayPaths,
       cities: cityPoints,
+      waterLabels,
       vessels,
       flaggedTracks,
       incidents,
@@ -1767,6 +1852,7 @@ import {
     renderer.refreshGeometry();
     refreshOverlays();
     fitDetailColumns();
+    renderTimeTicks();
   });
   // The mobile layout scrolls the page; pointer coordinates are viewport
   // coordinates, so the cached map rectangle must follow the scroll position.
@@ -1985,11 +2071,13 @@ import {
 
   // --- boot -----------------------------------------------------------------
   restoreState();
+  updateTimeLabel();
   applyView();
   renderCities();
   Promise.all([
     loadHealth(),
     loadLand("/data/baltic_land.geojson").catch((err) => console.warn("shoreline load failed", err)),
+    loadWater("/data/inland_water.geojson").catch((err) => console.warn("inland water load failed", err)),
     loadFlags().catch((err) => console.warn("flag load failed", err)),
     loadDetectorCatalog().catch((err) => {
       el.detectorCatalog.textContent = `Threshold load failed: ${err.message}`;

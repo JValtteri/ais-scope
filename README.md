@@ -46,12 +46,12 @@ one data source keep the development dataset within the 1 GB cap. See
 ## Quickstart
 
 Requires Go 1.26+ (the module pins the toolchain), `jq` for the smoke check, and
-Chromium for the frontend alignment check. No Docker, database server, or API
+Chromium for the frontend alignment and timeline checks. No Docker, database server, or API
 key is needed.
 
 ```bash
 make test                 # unit, store, adapter, API, and detector tests
-make test-frontend        # Canvas2D alignment across zoom/pan in headless Chromium
+make test-frontend        # Canvas2D alignment across zoom/pan + replay timeline checks in headless Chromium
 make smoke                # offline fixture ingest + API/UI + 1 GB budget check
 
 go run ./cmd/ais-scope ingest --fixture-locations testdata/digitraffic_locations.json \
@@ -152,9 +152,17 @@ The UI has no build step, CDN, or external tiles:
   map panel on wide and narrow windows; the excess is cropped instead of
   leaving empty letterbox bars. The view, selected vessel, and playhead position
   are saved in browser `localStorage`.
-- An offline Natural Earth shoreline layer gives the map a recognisable Baltic
-  outline without network access. Shoreline paths are projected once and reused
-  by every frame.
+- An offline Natural Earth shoreline and inland-water layer gives the map a
+  recognisable Baltic and Karelian outline without network access. Major lakes
+  and connecting waterways are drawn beneath the vessel layer, and harbour and
+  inland-port labels appear as the user zooms in. Paths are projected once and
+  reused by every frame. To refresh them from upstream Natural Earth data, run
+  `python3 scripts/generate-map-data.py --source-dir <dir-with-ne_10m-geojson>`.
+- The replay time turns warning-orange when the playhead is earlier than the
+  latest stored data. Timeline ticks sit on hour boundaries with a spacing that
+  adapts to the available width, and incident ticks are clustered so dense
+  ranges stay readable. Lower-priority findings use a slate-blue palette instead
+  of the high-priority red.
 - The UI checks `/health` every five seconds and whenever the browser tab becomes
   visible again, and only re-fetches the map endpoints when the reported
   `data_version` changes (or a review decision forces a refresh). Identical

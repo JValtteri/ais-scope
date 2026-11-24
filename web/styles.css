@@ -10,6 +10,13 @@
   --accent-bright: #9ceaff;
   --warning: #f2b366;
   --danger: #ef7d7d;
+  --low-priority: #7fa8c9;
+  /* Basemap fills are shared with the Canvas2D renderer. */
+  --land-fill: #17303a;
+  --land-stroke: #457785;
+  --water-fill: #12364a;
+  --water-stroke: #3f7892;
+  --water-label: #6ea3bd;
   /* Evidence-line colours: unobserved/deviated gaps and teleports. */
   --gap-line: #4b4bef;
   --teleport-line: #7d7def;
@@ -87,6 +94,8 @@ h3 { margin: 1rem 0 .4rem; font-size: .9rem; color: var(--muted); }
   content: ""; display: block; width: 1px; height: .3rem;
   background: var(--line); margin: 0 auto .1rem;
 }
+.time-tick.edge-start { transform: none; }
+.time-tick.edge-end { transform: translateX(-100%); }
 .time-event::before { height: .4rem; background: var(--danger); }
 .usage-meter {
   display: inline-flex; align-items: center; gap: .25rem;
@@ -114,6 +123,7 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .time-label { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 11rem; }
+.time-label.past { color: var(--warning); font-weight: 700; }
 .muted { color: var(--muted); font-size: .8rem; }
 .menu {
   position: absolute; z-index: 10; top: 3rem; left: .75rem;
@@ -226,6 +236,15 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
   font-size: .75rem; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums;
 }
 .badge.empty { background: var(--panel-2); color: var(--muted); }
+/* Lower-priority findings use a cool slate blue instead of the high tab's red. */
+#tab-flagged-low[aria-selected="true"], #tab-flagged-low[aria-selected="true"]:hover {
+  color: #b8d1e4; border-bottom-color: var(--low-priority);
+}
+#tab-flagged-low .badge { background: rgba(127, 168, 201, .18); color: var(--low-priority); }
+#tab-flagged-low .badge.empty { background: var(--panel-2); color: var(--muted); }
+#panel-flagged-low .vessel-list li.pending { border-left-color: var(--low-priority); }
+#panel-flagged-low .vessel-list .severity,
+#panel-flagged-low .vessel-list .incident-type { color: var(--low-priority); }
 .list-filter { display: block; padding: .1rem .5rem .45rem; color: var(--muted); font-size: .72rem; }
 .list-filter input, .list-filter select {
   display: block; width: 100%; margin-top: .15rem; padding: .22rem .35rem;

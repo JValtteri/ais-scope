@@ -41,8 +41,12 @@ function readPalette() {
     teleport: value("--teleport-line", "#7d7def"),
     reviewed: "#799a91",
     ship,
-    landFill: "#17303a",
-    landStroke: "#457785",
+    landFill: value("--land-fill", "#17303a"),
+    landStroke: value("--land-stroke", "#457785"),
+    waterFill: value("--water-fill", "#12364a"),
+    waterStroke: value("--water-stroke", "#3f7892"),
+    waterLabel: value("--water-label", "#6ea3bd"),
+    lowPriority: value("--low-priority", "#7fa8c9"),
     grid: "#213648",
     gridLabel: "#6d879b",
     outline: "#06131b",
@@ -56,7 +60,8 @@ function clamp(value, min, max) {
 
 function emptyScene() {
   return {
-    land: [], cities: [], vessels: [], flaggedTracks: [], incidents: [],
+    land: [], water: [], waterways: [], cities: [], waterLabels: [],
+    vessels: [], flaggedTracks: [], incidents: [],
     track: [], current: null, trackStale: false, selected: null,
     selectedPoint: null, highlight: null,
     grid: null,
@@ -490,6 +495,9 @@ export class MapRenderer {
     base.fillRect(0, 0, this.width, this.height);
     this.drawGrid(base, t);
     this.drawLand(base, t);
+    this.drawWater(base, t);
+    this.drawWaterways(base, t);
+    this.drawWaterLabels(base, t);
     this.drawCities(base, t);
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -509,7 +517,7 @@ export class MapRenderer {
     ctx.save();
     ctx.strokeStyle = this.palette.grid;
     ctx.lineWidth = 1;
-    for (let lon = 10; lon <= 30; lon += 5) {
+    for (let lon = 10; lon <= 35; lon += 5) {
       const p = this.toScreen(project(lon, 52.5), t);
       ctx.beginPath();
       ctx.moveTo(Math.round(p.x) + 0.5, 0);
@@ -527,7 +535,7 @@ export class MapRenderer {
     ctx.lineWidth = 3;
     ctx.strokeStyle = this.palette.bg;
     ctx.fillStyle = this.palette.gridLabel;
-    for (let lon = 10; lon <= 30; lon += 5) {
+    for (let lon = 10; lon <= 35; lon += 5) {
       const p = this.toScreen(project(lon, 52.5), t);
       if (p.x < -20 || p.x > this.width + 20) continue;
       ctx.strokeText(`${lon}°E`, p.x + 4, 14);
@@ -542,22 +550,77 @@ export class MapRenderer {
     ctx.restore();
   }
 
-  drawLand(ctx, t) {
-    if (!this.scene.land.length) return;
-    ctx.save();
-    // Path2D geometry is in projected map coordinates. Apply the same
-    // view-origin subtraction as toScreen(); a bare offX/offY translation only
-    // aligned the land at view.x === 0 and drifted during pan and zoom.
+  // Path2D geometry is in projected map coordinates. Apply the same
+  // view-origin subtraction as toScreen(); a bare offX/offY translation only
+  // aligned the land at view.x === 0 and drifted during pan and zoom.
+  applyMapTransform(ctx, t) {
     ctx.translate(t.offX - this.view.x * t.scale, t.offY - this.view.y * t.scale);
     ctx.scale(t.scale, t.scale);
-    ctx.fillStyle = this.palette.landFill;
-    ctx.strokeStyle = this.palette.landStroke;
-    ctx.lineWidth = 1 / t.scale;
-    for (const path of this.scene.land) {
-      ctx.fill(path);
-      ctx.stroke(path);
+  }
+
+  drawStaticPaths(ctx, t, paths, { fill, stroke, width = 1 }) {
+    if (!paths || !paths.length) return;
+    ctx.save();
+    this.applyMapTransform(ctx, t);
+    if (fill) ctx.fillStyle = fill;
+    if (stroke) ctx.strokeStyle = stroke;
+    ctx.lineWidth = width / t.scale;
+    ctx.lineJoin = "round";
+    for (const path of paths) {
+      if (fill) ctx.fill(path);
+      if (stroke) ctx.stroke(path);
     }
     ctx.restore();
+  }
+
+  drawLand(ctx, t) {
+    this.drawStaticPaths(ctx, t, this.scene.land, {
+      fill: this.palette.landFill, stroke: this.palette.landStroke,
+    });
+  }
+
+  drawWater(ctx, t) {
+    // Lakes are painted after land, so holes in the land polygons do not have
+    // to match the lake dataset exactly.
+    this.drawStaticPaths(ctx, t, this.scene.water, {
+      fill: this.palette.waterFill, stroke: this.palette.waterStroke, width: 0.8,
+    });
+  }
+
+  drawWaterways(ctx, t) {
+    this.drawStaticPaths(ctx, t, this.scene.waterways, {
+      stroke: this.palette.waterStroke, width: 1.2,
+    });
+  }
+
+  labelLevel(level, threshold1, threshold2) {
+    const zoom = (this.scene.grid?.W || 800) / this.view.w;
+    if (level >= 2) return zoom >= threshold2;
+    if (level >= 1) return zoom >= threshold1;
+    return true;
+  }
+
+  drawLabels(ctx, t, labels, { color, font, italic = false, threshold1 = 1.2, threshold2 = 1.8 }) {
+    ctx.save();
+    ctx.font = `${italic ? "italic " : ""}${font} system-ui, sans-serif`;
+    ctx.textBaseline = "alphabetic";
+    for (const label of labels) {
+      if (!this.labelLevel(label.level || 0, threshold1, threshold2)) continue;
+      const p = this.toScreen(label, t);
+      if (p.x < -60 || p.y < -20 || p.x > this.width + 60 || p.y > this.height + 20) continue;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = this.palette.bg;
+      ctx.strokeText(label.label, p.x + 4, p.y - 3);
+      ctx.fillStyle = color;
+      ctx.fillText(label.label, p.x + 4, p.y - 3);
+    }
+    ctx.restore();
+  }
+
+  drawWaterLabels(ctx, t) {
+    this.drawLabels(ctx, t, this.scene.waterLabels || [], {
+      color: this.palette.waterLabel, font: "10px", italic: true,
+    });
   }
 
   drawCities(ctx, t) {
@@ -565,6 +628,7 @@ export class MapRenderer {
     ctx.font = "11px system-ui, sans-serif";
     ctx.textBaseline = "alphabetic";
     for (const city of this.scene.cities) {
+      if (!this.labelLevel(city.level || 0, 1.2, 1.8)) continue;
       const p = this.toScreen(city, t);
       if (p.x < -60 || p.y < -20 || p.x > this.width + 60 || p.y > this.height + 20) continue;
       ctx.fillStyle = this.palette.gridLabel;

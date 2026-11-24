@@ -620,16 +620,18 @@ owns application state, data loading, filters, replay and the sidebar;
 
 ```
 state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canvas2D layers
-  ▲                              │                       ├─ basemap: grid, land, cities
+  ▲                              │                       ├─ basemap: grid, land, water, labels
   │                              │                       └─ features: sprites, tracks, flags
   └──────── pointer/clientToView ◀┘ pick() ──▶ spatial grids + screen segments
 ```
 
 - **Basemap canvas** is redrawn when the view or static geometry changes. The
-  shoreline GeoJSON becomes reusable `Path2D` objects once. Those paths are in
-  projected map coordinates, so the land transform must subtract `view.x`/`view.y`
-  exactly like `toScreen()`; `make test-frontend` verifies this at several zoom
-  and pan states.
+  shoreline and inland-water GeoJSON become reusable `Path2D` objects once.
+  Lakes and navigable waterways are painted after land but beneath all features;
+  harbour and water labels appear by zoom level. Those paths are in projected map
+  coordinates, so the static-layer transform must subtract `view.x`/`view.y`
+  exactly like `toScreen()`; `make test-frontend` verifies this for land, water
+  and vessels at several zoom and pan states.
 - **Feature canvas** draws pre-rasterised heading/type vessel sprites, classified
   track sections, incident markers, the selected track and its points.
   `web/track-sections.js` resolves overlapping incident windows to one section

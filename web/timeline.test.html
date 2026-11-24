@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope replay timeline regression test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import { clusterEvents, hourTickTimes, niceTickStep } from "./timeline.js";
+
+    const lines = [];
+    let failures = 0;
+    const HOUR = 60 * 60 * 1000;
+
+    function check(name, fn) {
+      try {
+        fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+    }
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    const first = Date.parse("2026-11-21T13:37:05Z");
+    const last = first + 3 * 24 * HOUR;
+
+    check("desktop timeline uses hour-aligned labels with room to read", () => {
+      const step = niceTickStep(last - first, 600);
+      assert(step === 12 * HOUR, `expected a 12 h step, got ${step / HOUR} h`);
+      const times = hourTickTimes(first, last, step);
+      const slots = Math.floor(600 / 74) + 1;
+      assert(times.length <= slots, `${times.length} labels do not fit ${slots} slots`);
+      assert(times.every((ts) => new Date(ts).getMinutes() === 0), "labels drifted off the hour");
+    });
+
+    check("phone timeline widens the step instead of crowding labels", () => {
+      const step = niceTickStep(last - first, 300);
+      assert(step === 24 * HOUR, `expected a 24 h step, got ${step / HOUR} h`);
+      const times = hourTickTimes(first, last, step);
+      assert(times.length <= Math.floor(300 / 74) + 1, "phone labels are too dense");
+      assert(times.every((ts) => new Date(ts).getMinutes() === 0), "labels drifted off the hour");
+    });
+
+    check("short replay ranges keep hourly ticks", () => {
+      assert(niceTickStep(90 * 60 * 1000, 300) === HOUR, "short range lost its hourly tick");
+      const times = hourTickTimes(first, first + 90 * 60 * 1000, HOUR);
+      assert(times.length === 2, `expected two hourly ticks, got ${times.length}`);
+    });
+
+    check("hour ticks start after the range begins and never pass its end", () => {
+      const times = hourTickTimes(first, last, 6 * HOUR);
+      assert(times[0] > first && times[0] === Date.parse("2026-11-21T14:00:00Z"),
+        `first tick was ${new Date(times[0]).toISOString()}`);
+      assert(times.at(-1) <= last, "tick passed the final stored fix");
+      for (let i = 1; i < times.length; i++) {
+        assert(times[i] - times[i - 1] === 6 * HOUR, "tick spacing changed unexpectedly");
+      }
+    });
+
+    check("incident ticks cluster by screen width and keep the most severe finding", () => {
+      const events = [
+        { ts: first + 1000, severity: 0.2, id: "low" },
+        { ts: first + 2000, severity: 0.9, id: "high" },
+        { ts: first + 3000, severity: 0.5, id: "mid" },
+        { ts: last, severity: 0.1, id: "end" },
+        { ts: first - 1000, severity: 0.9, id: "before" },
+        { ts: last + 1000, severity: 0.9, id: "after" },
+      ];
+      const chosen = clusterEvents(events, first, last, 120);
+      assert(chosen.length === 2, `expected two visible slots, got ${chosen.length}`);
+      assert(chosen[0].id === "high" && chosen[0].count === 3,
+        `first slot was ${JSON.stringify(chosen[0])}`);
+      assert(chosen[1].id === "end" && chosen[1].count === 1,
+        `last slot was ${JSON.stringify(chosen[1])}`);
+    });
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

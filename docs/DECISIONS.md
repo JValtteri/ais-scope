@@ -963,8 +963,9 @@ server endpoints or heavyweight queries. Mobile touch input must work at the sam
 data volume as desktop.
 
 **Decision.** One `MapRenderer` owns all map pixels using two Canvas2D layers:
-a basemap canvas for the grid, shoreline and city labels, and a feature canvas
-for vessels, flag tracks, incidents, the selected track and track points. Vessel
+a basemap canvas for the grid, shoreline, inland water and place labels, and a
+feature canvas for vessels, flag tracks, incidents, the selected track and track
+points. Vessel
 glyphs are pre-rasterised into a heading/type sprite atlas; each frame is mostly
 `drawImage` calls rather than per-ship paths or DOM nodes. The renderer rebuilds
 a scene from application state and uses projected-coordinate spatial grids plus
@@ -992,8 +993,10 @@ changes zoom. No gesture-only stand-in or SVG map layer remains.
 - Keyboard, mouse, wheel and pointer-event paths are tested against real Baltic
   data at desktop and phone viewport sizes; visual regression checks use canvas
   pixels rather than SVG selectors. `make test-frontend` is a fast deterministic
-  check that shoreline, vessel sprites, picking and pointer coordinates agree
-  across zoom and pan states. Track sections are classified once into reviewed,
+  check that shoreline, inland water, vessel sprites, picking and pointer
+  coordinates agree across zoom and pan states; it also checks hour-aligned,
+  width-aware replay ticks and screen-space incident clustering. Track sections
+  are classified once into reviewed,
   flag, gap or teleport runs, so overlapping incident windows cannot stack two
   dashed colours on the same fixes or leave a selected section blank.
 - If the dataset grows by an order of magnitude, revisit WebGL or server tiles

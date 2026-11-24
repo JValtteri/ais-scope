@@ -75,7 +75,12 @@ for path in /api/v1/admin/settings /api/v1/admin/db/prune /api/v1/admin/db/clear
 done
 jq -e '.store.max_db_bytes == 52428800 and .store.retention_hours == 72 and .store.flagged_retention_hours == 8760' "$TMP/health.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/data/baltic_land.geojson" >"$TMP/land.json"
-jq -e '(.features | length) > 0' "$TMP/land.json" >/dev/null
+jq -e '(.features | length) > 0 and .bbox[2] >= 36' "$TMP/land.json" >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/data/inland_water.geojson" >"$TMP/water.json"
+jq -e '(.features | length) > 20 and
+       ([.features[].properties.name] | index("Lake Ladoga")) != null and
+       ([.features[].properties.name] | index("Lake Onega")) != null and
+       ([.features[].properties.name] | index("Lake Saimaa")) != null' "$TMP/water.json" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/" >"$TMP/index.html"
 grep -q "AIS Scope" "$TMP/index.html"
 grep -q "zoom-in" "$TMP/index.html"
@@ -106,6 +111,13 @@ fi
 grep -q "point-latest" "$TMP/index.html"
 grep -q "past-position-warning" "$TMP/index.html"
 grep -q "time-ticks" "$TMP/index.html"
+grep -q "time-label.past" web/styles.css
+grep -q "tab-flagged-low .badge" web/styles.css
+grep -q "niceTickStep" web/timeline.js
+grep -q "hourTickTimes" web/timeline.js
+grep -q "clusterEvents" web/timeline.js
+grep -q "loadWater" web/app.js
+grep -q "drawWater" web/renderer.js
 grep -q "filter-menu" "$TMP/index.html"
 grep -q "about-toggle" "$TMP/index.html"
 grep -q "about-menu" "$TMP/index.html"
