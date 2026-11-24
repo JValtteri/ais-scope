@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>AIS Scope renderer alignment test</title>
+  <title>AIS Scope renderer regression test</title>
   <style>
     :root {
       color-scheme: dark;
@@ -37,6 +37,9 @@
 
   <script type="module">
     import { MapRenderer } from "./renderer.js";
+    import {
+      classifiedTrackRuns, incidentTrackWindows, sectionKindAt, sectionedTrackRuns,
+    } from "./track-sections.js";
 
     const lines = [];
     let failures = 0;
@@ -144,6 +147,136 @@
           `pick returned ${JSON.stringify(picked)}, expected the vessel`);
       });
     }
+
+    const base = Date.parse("2026-01-01T12:00:00Z");
+    const iso = (ms) => new Date(ms).toISOString();
+    const HOUR = 60 * 60 * 1000;
+    const sectionWindows = incidentTrackWindows([
+      { code: "MOTION_SPEED_MISMATCH", started_at: iso(base), ended_at: iso(base + 5 * HOUR) },
+      { code: "GAP_UNCOVERED", started_at: iso(base + HOUR / 2), ended_at: iso(base + HOUR / 2) },
+      { code: "TELEPORT", started_at: iso(base + HOUR), ended_at: iso(base + HOUR) },
+    ], false, HOUR);
+
+    check("overlapping incident windows resolve to one section kind", () => {
+      assert(sectionKindAt(base, sectionWindows) === "teleport",
+        `expected teleport at incident time, got ${sectionKindAt(base, sectionWindows)}`);
+      assert(sectionKindAt(base + 3 * HOUR, sectionWindows) === "flag",
+        `expected flag after the teleport window, got ${sectionKindAt(base + 3 * HOUR, sectionWindows)}`);
+      assert(sectionKindAt(base - 2 * HOUR, sectionWindows) === null,
+        "expected no section outside every incident window");
+    });
+
+    check("pending evidence outranks a reviewed finding", () => {
+      const mixed = incidentTrackWindows([
+        { code: "TELEPORT", reviewed: true, started_at: iso(base), ended_at: iso(base) },
+        { code: "MOTION_SPEED_MISMATCH", started_at: iso(base), ended_at: iso(base) },
+      ], false, HOUR);
+      assert(sectionKindAt(base, mixed) === "flag",
+        `expected pending flag, got ${sectionKindAt(base, mixed)}`);
+      const reviewedOnly = incidentTrackWindows([
+        { code: "TELEPORT", reviewed: true, started_at: iso(base), ended_at: iso(base) },
+      ], false, HOUR);
+      assert(sectionKindAt(base, reviewedOnly) === "reviewed",
+        `expected reviewed section, got ${sectionKindAt(base, reviewedOnly)}`);
+    });
+
+    check("classified runs share the fix where the section kind changes", () => {
+      const points = [
+        [100, 220, base - 2 * HOUR],
+        [140, 220, base],
+        [180, 220, base + HOUR / 2],
+        [220, 220, base + 3 * HOUR],
+        [260, 220, base + 4 * HOUR],
+      ];
+      const windows = incidentTrackWindows([
+        { code: "MOTION_SPEED_MISMATCH", started_at: iso(base), ended_at: iso(base + HOUR) },
+        { code: "TELEPORT", started_at: iso(base + 3 * HOUR), ended_at: iso(base + 3 * HOUR) },
+      ], false, HOUR);
+      const runs = classifiedTrackRuns(points, windows);
+      assert(runs.length === 2, `expected two runs, got ${runs.length}`);
+      assert(runs[0].kind === "flag" && runs[1].kind === "teleport",
+        `unexpected run kinds: ${runs.map((run) => run.kind).join(",")}`);
+      assert(runs[0].points[0] === points[0] && runs[1].points[0] === points[2],
+        "kind changes must reuse the boundary fix so no segment is left blank");
+    });
+
+    check("sectioned runs paint every selected-track segment exactly once", () => {
+      const points = ["normal", "normal", "gap", "gap", "normal"]
+        .map((section, i) => ({ id: i, section }));
+      const runs = sectionedTrackRuns(points);
+      assert(runs.map((run) => run.section).join(",") === "normal,gap,normal",
+        `unexpected sections: ${runs.map((run) => run.section).join(",")}`);
+      const edges = new Set();
+      for (const run of runs) {
+        for (let i = 1; i < run.points.length; i++) {
+          const edge = `${run.points[i - 1].id}-${run.points[i].id}`;
+          assert(!edges.has(edge), `segment ${edge} was assigned to two sections`);
+          edges.add(edge);
+        }
+      }
+      assert(edges.size === points.length - 1,
+        `expected ${points.length - 1} painted segments, got ${edges.size}`);
+    });
+
+    function scanTrack(ax, ay, bx, by) {
+      const t = renderer.transform();
+      const a = renderer.toScreen({ x: ax, y: ay }, t);
+      const b = renderer.toScreen({ x: bx, y: by }, t);
+      const colors = {
+        cyan: [0, 255, 204], gap: [119, 85, 255],
+        danger: [255, 85, 85], warning: [255, 187, 0],
+      };
+      const found = { cyan: 0, gap: 0, danger: 0, warning: 0 };
+      for (let step = 2; step <= 18; step++) {
+        const fraction = step / 20;
+        const p = pixel(featureCanvas,
+          a.x + (b.x - a.x) * fraction, a.y + (b.y - a.y) * fraction);
+        for (const [name, expected] of Object.entries(colors)) {
+          if (near(p, [...expected, 255], 12)) found[name]++;
+        }
+      }
+      return found;
+    }
+
+    check("selected track paints each section once with no blank boundary", () => {
+      const sectionScene = {
+        grid: { W: 800, H: 600, project: (x, y) => ({ x, y }) },
+        land: [], cities: [], vessels: [], incidents: [{
+          x: 220, y: 220, from: { x: 140, y: 220 }, to: { x: 220, y: 220 },
+          mmsi: "test", selected: true, label: "Test incident",
+        }],
+        // This overlapping flagged section must be ignored for the selected vessel.
+        flaggedTracks: [{
+          kind: "flagged", mmsi: "test", selected: true, section: "flag",
+          points: [{ x: 140, y: 220 }, { x: 220, y: 220 }], label: "Test flag",
+        }],
+        track: [
+          { x: 100, y: 220, section: null }, { x: 140, y: 220, section: null },
+          { x: 180, y: 220, section: "gap" }, { x: 220, y: 220, section: "gap" },
+          { x: 260, y: 220, section: null },
+        ],
+        current: null, selected: "test", selectedPoint: null,
+        trackStale: false, highlight: null,
+      };
+      renderer.setView({ x: 0, y: 0, w: 800, h: 600 });
+      renderer.setScene(sectionScene);
+      renderer.refreshGeometry();
+      renderer.draw();
+
+      const beforeGap = scanTrack(100, 220, 140, 220);
+      // Skip x=180, where the track-point sprite itself is cyan.
+      const gapA = scanTrack(150, 220, 170, 220);
+      const gapB = scanTrack(190, 220, 210, 220);
+      const afterGap = scanTrack(220, 220, 260, 220);
+      assert(beforeGap.cyan > 3 && beforeGap.gap === 0,
+        `first normal section was ${JSON.stringify(beforeGap)}`);
+      assert(gapA.gap + gapB.gap > 3 && gapA.cyan === 0 && gapB.cyan === 0 &&
+        gapA.danger === 0 && gapB.danger === 0 &&
+        gapA.warning === 0 && gapB.warning === 0,
+        `anomalous section was ${JSON.stringify({ gapA, gapB })}`);
+      assert(afterGap.cyan > 3 && afterGap.gap === 0,
+        `last normal section was ${JSON.stringify(afterGap)}`);
+    });
 
     const result = failures ? "fail" : "pass";
     document.body.dataset.test = result;

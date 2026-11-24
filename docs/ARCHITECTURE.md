@@ -630,8 +630,11 @@ state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canva
   projected map coordinates, so the land transform must subtract `view.x`/`view.y`
   exactly like `toScreen()`; `make test-frontend` verifies this at several zoom
   and pan states.
-- **Feature canvas** draws pre-rasterised heading/type vessel sprites, flagged
-  track segments, incident markers, the selected track and its points. Screen-space
+- **Feature canvas** draws pre-rasterised heading/type vessel sprites, classified
+  track sections, incident markers, the selected track and its points.
+  `web/track-sections.js` resolves overlapping incident windows to one section
+  kind (reviewed, flag, gap or teleport) so a stretch of track is painted once:
+  dashed for anomalous sections, solid for ordinary selected fixes. Screen-space
   clipping and point decimation bound the work even with the full Baltic dataset.
 - **Picking** is done in projected coordinates using per-feature spatial grids;
   a screen-space segment pass handles long track lines. The canvases have no DOM

@@ -11,6 +11,8 @@
 // a projected-coordinate spatial grid; the canvases themselves never receive
 // pointer events.
 
+import { sectionedTrackRuns } from "./track-sections.js";
+
 const SHIP_TYPES = [
   "cargo", "tanker", "passenger", "fishing", "tug",
   "military", "leisure", "other", "unknown",
@@ -615,14 +617,6 @@ export class MapRenderer {
     ctx.restore();
   }
 
-  incidentColor(incident) {
-    if (incident.selected) return this.palette.accentBright;
-    if (incident.reviewed) return this.palette.reviewed;
-    if (incident.code === "TELEPORT") return this.palette.teleport;
-    if (String(incident.code || "").startsWith("GAP_")) return this.palette.gap;
-    return this.palette.warning;
-  }
-
   incidentSpriteKind(incident) {
     if (incident.selected) return "selected";
     if (incident.reviewed) return "reviewed";
@@ -631,49 +625,55 @@ export class MapRenderer {
     return "pending";
   }
 
+  // Every section gets exactly one style. A selected vessel keeps the incident
+  // colour on anomalous runs and uses the solid accent line everywhere else.
+  trackStyle(section, selected, stale = false) {
+    if (!section) {
+      return {
+        color: this.palette.accentBright, dash: [], width: 2.6,
+        alpha: stale ? 0.45 : 1,
+      };
+    }
+    const color = section === "teleport" ? this.palette.teleport
+      : section === "gap" ? this.palette.gap
+        : section === "reviewed" ? this.palette.reviewed : this.palette.danger;
+    return {
+      color,
+      dash: section === "reviewed" ? [6, 4] : [9, 5],
+      width: selected ? 2.9 : 2.2,
+      alpha: section === "reviewed" ? (selected ? 0.9 : 0.7) : (selected ? 1 : 0.95),
+    };
+  }
+
+  strokeSection(ctx, points, t, section, selected, stale = false) {
+    if (points.length < 2) return;
+    const style = this.trackStyle(section, selected, stale);
+    this.strokeScreenPolyline(ctx, points, t, {
+      halo: this.palette.halo,
+      color: style.color,
+      width: style.width,
+      dash: style.dash,
+      alpha: style.alpha,
+      tolerance: 1.1,
+    });
+  }
+
   drawFlaggedTracks(ctx, t) {
     for (const track of this.scene.flaggedTracks) {
-      // A selected vessel's evidence is drawn once by drawIncidents() and its
-      // ordinary fixes by drawSelectedTrack(). Keeping its flagged-track path
-      // as well painted two dashed lines over the same pixels and made the
-      // selected evidence look blurred.
+      // The selected track owns its classified runs; painting its flagged
+      // sections here as well would put a second dash under the selected one.
       if (track.selected) continue;
-      const color = track.reviewed ? this.palette.reviewed : this.palette.danger;
-      this.strokeScreenPolyline(ctx, track.points, t, {
-        halo: this.palette.halo,
-        color,
-        width: 2.2,
-        dash: track.reviewed ? [5, 5] : [8, 5],
-        alpha: track.reviewed ? 0.7 : 0.95,
-      });
+      this.strokeSection(ctx, track.points, t, track.section, false);
     }
   }
 
   drawSelectedTrack(ctx, t) {
     const scene = this.scene;
     if (scene.track.length < 2) return;
-    // Split the solid stroke wherever an incident window begins. The dashed
-    // flagged windows are painted first, so leaving those runs out keeps the
-    // evidence pattern legible instead of burying it under a solid line.
-    const runs = [];
-    let run = null;
-    for (const point of scene.track) {
-      const anomalous = Boolean(point.anomalous);
-      if (!run || run.anomalous !== anomalous) {
-        run = { anomalous, points: [] };
-        runs.push(run);
-      }
-      run.points.push(point);
-    }
+    // Each inter-fix segment belongs to the section of its destination fix.
+    const runs = sectionedTrackRuns(scene.track);
     for (const entry of runs) {
-      if (entry.anomalous || entry.points.length < 2) continue;
-      this.strokeScreenPolyline(ctx, entry.points, t, {
-        halo: this.palette.halo,
-        color: this.palette.accentBright,
-        width: 2.6,
-        alpha: scene.trackStale ? 0.45 : 1,
-        tolerance: 1.1,
-      });
+      this.strokeSection(ctx, entry.points, t, entry.section, true, scene.trackStale);
     }
     this.drawTrackArrows(ctx, t, scene.track);
   }
@@ -735,15 +735,9 @@ export class MapRenderer {
 
   drawIncidents(ctx, t) {
     for (const incident of this.scene.incidents) {
-      const color = this.incidentColor(incident);
-      if (incident.from) {
-        this.strokeScreenPolyline(ctx, [incident.from, incident.to], t, {
-          color,
-          width: incident.selected ? 2.6 : 2,
-          dash: [6, 4],
-          alpha: incident.reviewed ? 0.6 : 0.9,
-        });
-      }
+      // Incident evidence lines are part of the classified track sections now.
+      // This layer only draws the event marker, so no second dashed line is
+      // painted over the selected or unselected track.
       const p = this.toScreen(incident.to, t);
       if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) continue;
       const kind = this.incidentSpriteKind(incident);
@@ -786,8 +780,8 @@ export class MapRenderer {
     const p = this.toScreen(highlight.to, t);
     if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) return;
     // Ring only. The dashed evidence segment is already drawn by
-    // drawIncidents(); drawing a second dashed path over it made the selected
-    // finding harder to read instead of highlighting it.
+    // drawSelectedTrack(); drawing a second dashed path over it made the
+    // selected finding harder to read instead of highlighting it.
     ctx.beginPath();
     ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
     ctx.strokeStyle = this.palette.accentBright;

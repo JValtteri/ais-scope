@@ -36,13 +36,20 @@ real Postgres integration tests, and the replay/triage flows get Playwright E2E.
 
 The shipped UI has no build step. In addition to `node --check web/app.js` and
 `node --check web/renderer.js`, `make test-frontend` runs
-`web/renderer-alignment.test.html` in headless Chromium. That test builds a small
-deterministic scene and checks, at four view states covering zoom and pan, that
+`web/renderer-alignment.test.html` in headless Chromium. That test builds small
+deterministic scenes and checks, at four view states covering zoom and pan, that
 the shoreline pixel, vessel sprite pixel, `pick()` result and pointer-to-view
 round trip all agree on the same projected point. It also checks that both
 canvases are measured from `#map`'s content box rather than its border box; this
 is the regression test for land/feature drift and for pointer coordinates that
 are off by the map border.
+
+The same page tests track-section classification and painting. Overlapping
+incident windows must resolve to one kind (pending evidence outranks reviewed,
+teleport outranks gap and generic flags), section runs must reuse the boundary
+fix, and a selected track must paint dashed anomalous sections exactly once with
+solid normal sections on both sides. The pixel check also verifies that the old
+underlying orange/violet dashes are not painted beneath the selected section.
 
 The current release gate checks:
 

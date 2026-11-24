@@ -993,7 +993,9 @@ changes zoom. No gesture-only stand-in or SVG map layer remains.
   data at desktop and phone viewport sizes; visual regression checks use canvas
   pixels rather than SVG selectors. `make test-frontend` is a fast deterministic
   check that shoreline, vessel sprites, picking and pointer coordinates agree
-  across zoom and pan states.
+  across zoom and pan states. Track sections are classified once into reviewed,
+  flag, gap or teleport runs, so overlapping incident windows cannot stack two
+  dashed colours on the same fixes or leave a selected section blank.
 - If the dataset grows by an order of magnitude, revisit WebGL or server tiles
   with measurements from this renderer first.
 

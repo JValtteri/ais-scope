@@ -147,6 +147,13 @@ grep -q "incidentsOf" web/app.js
 grep -q "maxAgeMin" web/app.js
 grep -q "scrollIntoView" web/app.js
 grep -q "related_name" web/app.js
+grep -q "track-sections.js" web/app.js
+grep -q "classifiedTrackRuns" web/track-sections.js
+grep -q "sectionKindAt" web/track-sections.js
+grep -q "sectionedTrackRuns" web/track-sections.js
+grep -q "sectionedTrackRuns" web/renderer.js
+grep -q "strokeSection" web/renderer.js
+grep -q "make test-frontend" README.md
 for stale in \
   'track-canvas' 'view-clip' 'gesturing' 'marker-scale' 'renderTrackHits' \
   'shiftTrackCanvas' 'buildGestureMarkers' 'svg#map' 'vessel-marker' \

@@ -1,4 +1,8 @@
 import { MapRenderer } from "./renderer.js";
+import {
+  DARK_GAP_CODES, INCIDENT_WINDOW_MS, classifiedTrackRuns,
+  incidentTrackWindows, sectionKindAt,
+} from "./track-sections.js";
 
 (() => {
   "use strict";
@@ -25,10 +29,6 @@ import { MapRenderer } from "./renderer.js";
   // A vessel marker is stale once its last fix is older than twenty minutes.
   const STALE_SECONDS = 20 * 60;
   const LIVE_REFRESH_MS = 5000;
-  // Only the stretches of track within an hour of an incident are drawn. Both
-  // ends of an incident get the full hour, so a long-running finding keeps its
-  // approach and aftermath on the map.
-  const INCIDENT_TRACK_WINDOW_MS = 60 * 60 * 1000;
   const SHIP_TYPES = [
     ["cargo", "Cargo"], ["tanker", "Tanker"], ["passenger", "Passenger"],
     ["fishing", "Fishing"], ["tug", "Tug"], ["military", "Military"],
@@ -51,10 +51,6 @@ import { MapRenderer } from "./renderer.js";
     "DIMENSIONS_CHANGED", "TYPE_CHANGED", "IDENTITY_CHANGED", "IMO_CONFLICT",
     // Suspected collision
     "SUSPECTED_COLLISION",
-  ]);
-  const DARK_GAP_CODES = new Set([
-    "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED",
-    "GAP_UNCOVERED", "GAP_AT_BERTH",
   ]);
   // Storage and API timestamps stay UTC; displayed times are converted to the
   // browser's local zone. Today's date is redundant, and the compact playhead
@@ -759,55 +755,13 @@ import { MapRenderer } from "./renderer.js";
       .sort((a, b) => incidentTime(b) - incidentTime(a));
   }
 
-  // Merge the +/- 1h windows around a vessel's incidents. Overlapping windows
-  // are joined so a continuous run of fixes stays a single segment instead of
-  // being cut at each incident boundary.
-  function incidentTrackWindows(item) {
-    const windows = [];
-    for (const a of incidentsOf(item)) {
-      const started = Date.parse(a?.started_at);
-      if (!Number.isFinite(started)) continue;
-      const ended = Date.parse(a?.ended_at);
-      const to = (Number.isFinite(ended) ? ended : started) + INCIDENT_TRACK_WINDOW_MS;
-      windows.push([started - INCIDENT_TRACK_WINDOW_MS, to]);
-    }
-    windows.sort((a, b) => a[0] - b[0]);
-    const merged = [];
-    for (const w of windows) {
-      const last = merged[merged.length - 1];
-      if (last && w[0] <= last[1]) last[1] = Math.max(last[1], w[1]);
-      else merged.push([...w]);
-    }
-    return merged;
-  }
-
-  // Keep only the parts of a flagged vessel's track that fall inside an
-  // incident window. Each segment stays as raw [lon, lat, unix_ms] points so
-  // the timestamp survives until every consumer has seen the clip. Separate
-  // segments must never be joined by the renderer: there can be hours of
-  // unshown movement between two incidents.
+  // Keep only the parts of a flagged vessel's track that fall inside incident
+  // windows, split by the one section style that wins at each fix. Points stay
+  // raw [lon, lat, unix_ms] until the scene builder projects them.
   function incidentTrackSegments(item) {
-    const points = item?.points || [];
-    if (points.length < 2) return [];
-    const windows = incidentTrackWindows(item);
-    if (!windows.length) return [];
-    const segments = [];
-    let current = null;
-    for (const p of points) {
-      const ts = Number(p?.[2]);
-      const inside = Number.isFinite(ts) &&
-        windows.some(([from, to]) => ts >= from && ts <= to);
-      if (!inside) {
-        current = null;
-        continue;
-      }
-      if (!current) {
-        current = [];
-        segments.push(current);
-      }
-      current.push(p);
-    }
-    return segments.filter((seg) => seg.length >= 2);
+    const windows = incidentTrackWindows(
+      incidentsOf(item), Boolean(item?.reviewed), INCIDENT_WINDOW_MS);
+    return classifiedTrackRuns(item?.points || [], windows);
   }
 
   // Great-circle initial bearing, matching core.BearingDeg on the API side.
@@ -936,9 +890,10 @@ import { MapRenderer } from "./renderer.js";
   function syncScene() {
     const flaggedItems = filteredFlagged();
     const selectedFlagged = flaggedItems.find((item) => item.mmsi === state.selected);
-    const windows = selectedFlagged ? incidentTrackWindows(selectedFlagged) : [];
-    const insideWindow = (ts) => Number.isFinite(ts) &&
-      windows.some(([from, to]) => ts >= from && ts <= to);
+    const windows = selectedFlagged
+      ? incidentTrackWindows(
+        incidentsOf(selectedFlagged), Boolean(selectedFlagged.reviewed), INCIDENT_WINDOW_MS)
+      : [];
 
     const track = [];
     for (let index = 0; index < state.track.length; index++) {
@@ -947,7 +902,7 @@ import { MapRenderer } from "./renderer.js";
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
       track.push({
         ...p, index,
-        anomalous: insideWindow(Number(raw[2])),
+        section: sectionKindAt(Number(raw[2]), windows),
         label: `${fmtTime(Number(raw[2]), false)} · ${fmtNum(raw[3])} kn · click for details`,
       });
     }
@@ -969,13 +924,13 @@ import { MapRenderer } from "./renderer.js";
     const incidents = [];
     for (const item of flaggedItems) {
       const label = `${item.flag_emoji || "🏳"} ${item.name || item.mmsi} · flagged track`;
-      for (const segment of incidentTrackSegments(item)) {
-        const points = segment.map((raw) => project(Number(raw[0]), Number(raw[1])))
+      for (const run of incidentTrackSegments(item)) {
+        const points = run.points.map((raw) => project(Number(raw[0]), Number(raw[1])))
           .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
         if (points.length < 2) continue;
         flaggedTracks.push({
-          kind: "flagged", mmsi: item.mmsi, points, label,
-          reviewed: Boolean(item.reviewed), selected: item.mmsi === state.selected,
+          kind: "flagged", mmsi: item.mmsi, points, label, section: run.kind,
+          selected: item.mmsi === state.selected,
         });
       }
       for (const anomaly of item.anomalies || []) {
