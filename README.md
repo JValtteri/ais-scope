@@ -1,10 +1,19 @@
+<img src="web/favicon.svg" alt="logo" width=60>
+
 # AIS Scope
 
 A Baltic Sea AIS tracking and analysis app: live vessel map, time rewind/replay,
 vessel inspection with photos where available, and a triage view of physically
 suspicious tracks with explicit, human-readable evidence.
 
-**Status: no longer a POC — actively moving toward a feature-complete product.**
+> **App in active development, working towards a v0.1 release. Documentation isn't yet human friendly, and there's still a lot to do. If you want, you can build the binary and run it yourself. See [quick start](#quickstart) for details.**
+>
+> An automatic Docker release build is planned, but that's once I have time from more pressing issues.
+>
+> The basic functionality exists, but usability and performance require tweaking
+
+![](img/screenshot.png)
+
 The repository contains a runnable single-source app: a bounded in-memory traffic
 buffer with SQLite persistence, Digitraffic REST ingestion, a read API, versioned
 detectors with human-readable evidence, and an interactive Canvas2D web UI.
