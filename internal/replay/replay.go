@@ -6,6 +6,7 @@ package replay
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ type Reporter func(Progress)
 type Options struct {
 	MaxFixes int
 	DryRun   bool
+	// Report asks Run to build a per-code and per-pattern Report comparing
+	// the stored anomaly table with the re-evaluated findings.
+	Report bool
 }
 
 type Result struct {
@@ -44,6 +48,7 @@ type Result struct {
 	Replaced  int
 	FlagCodes int
 	DryRun    bool
+	Report    *Report
 }
 
 // Run re-evaluates every stored vessel track with the current detector set and
@@ -92,21 +97,7 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	result.Vessels = len(ids)
 	result.Fixes = totalFixes
-	total := len(ids)
 
-	start := time.Now()
-	set := detector.NewDefaultSet()
-	findings := []core.Anomaly{}
-	for i, mmsi := range ids {
-		findings = append(findings, set.Evaluate(tracks[mmsi])...)
-		if report != nil {
-			report(Progress{Done: i + 1, Total: total, Fixes: totalFixes, Elapsed: time.Since(start)})
-		}
-	}
-
-	// Cross-vessel findings need the whole fleet at once. They are deduplicated
-	// against the per-vessel findings below, since the batch stage also runs
-	// teleport detectors for its correlated-jump rule.
 	anyIDs := make([]any, 0, len(ids))
 	for _, id := range ids {
 		anyIDs = append(anyIDs, id)
@@ -115,13 +106,19 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	if err != nil {
 		return result, fmt.Errorf("load vessel metadata: %w", err)
 	}
-	findings = append(findings, detector.NewDefaultBatch().Evaluate(tracks, vessels)...)
-	findings = alignAndDeduplicate(tracks, findings)
-	findings = applyCooldown(findings, 60*time.Minute)
+	findings := evaluate(tracks, ids, vessels, report, totalFixes)
 	findings, flagCodes := assignIncidents(tracks, findings, nextID)
 
 	result.Findings = len(findings)
 	result.FlagCodes = len(flagCodes)
+	if opts.Report {
+		stored, err := st.Anomalies(ctx, time.Time{}, time.Time{}, math.MaxInt32)
+		if err != nil {
+			return result, fmt.Errorf("load stored anomalies: %w", err)
+		}
+		rep := NewReport(result, stored, findings, vessels)
+		result.Report = &rep
+	}
 	if opts.DryRun {
 		return result, nil
 	}
@@ -131,6 +128,50 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	}
 	result.Findings = n
 	return result, nil
+}
+
+// Evaluate runs the same in-memory pipeline as Run over complete tracks:
+// the per-vessel detector set, the fleet batch stage, alignment with the
+// carrying fix, de-duplication and the live cooldown. Incident ids are not
+// assigned. Tracks are sorted in place. It is the entry point for scenario
+// tests, which have no store.
+func Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
+	ids := make([]int64, 0, len(tracks))
+	for mmsi, fixes := range tracks {
+		if mmsi == 0 || len(fixes) == 0 {
+			continue
+		}
+		sort.Slice(fixes, func(i, j int) bool { return fixes[i].EventTS.Before(fixes[j].EventTS) })
+		ids = append(ids, mmsi)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return evaluate(tracks, ids, vessels, nil, 0)
+}
+
+func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.Vessel,
+	report Reporter, totalFixes int) []core.Anomaly {
+	start := time.Now()
+	set := detector.NewDefaultSet()
+	findings := []core.Anomaly{}
+	for i, mmsi := range ids {
+		findings = append(findings, set.Evaluate(tracks[mmsi])...)
+		if report != nil {
+			report(Progress{Done: i + 1, Total: len(ids), Fixes: totalFixes, Elapsed: time.Since(start)})
+		}
+	}
+	// Cross-vessel findings need the whole fleet at once. They are deduplicated
+	// against the per-vessel findings below, since the batch stage also runs
+	// teleport detectors for its correlated-jump rule.
+	findings = append(findings, detector.NewDefaultBatch().Evaluate(tracks, vessels)...)
+	return Finalise(tracks, findings)
+}
+
+// Finalise applies the post-detector rules shared by re-evaluation and the
+// live buffer: every finding is placed on the fix that carried it, repeats are
+// dropped, and the 60-minute teleport/simultaneous-position cooldown applies.
+func Finalise(tracks map[int64][]core.Fix, findings []core.Anomaly) []core.Anomaly {
+	findings = alignAndDeduplicate(tracks, findings)
+	return applyCooldown(findings, 60*time.Minute)
 }
 
 type anomalyKey struct {

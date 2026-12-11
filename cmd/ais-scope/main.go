@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -247,8 +248,12 @@ func reevaluate(args []string) error {
 	retention := fs.Duration("retention", defaultRetention, "position retention used for the opened store")
 	maxFixes := fs.Int("max-fixes", replay.DefaultMaxFixes, "maximum positions to load for re-evaluation")
 	dryRun := fs.Bool("dry-run", false, "report what would change without writing")
+	reportFormat := fs.String("report", "", `print a per-code and per-pattern report to stdout; "json" is the only format`)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *reportFormat != "" && *reportFormat != "json" {
+		return fmt.Errorf("unknown -report format %q (want json)", *reportFormat)
 	}
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
@@ -260,7 +265,8 @@ func reevaluate(args []string) error {
 	defer stop()
 
 	log.Printf("re-evaluating incidents in %s with current detector rules", *dbPath)
-	result, err := replay.Run(ctx, st, replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun}, func(p replay.Progress) {
+	opts := replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun, Report: *reportFormat != ""}
+	result, err := replay.Run(ctx, st, opts, func(p replay.Progress) {
 		fmt.Fprintf(os.Stderr, "\r%s", formatProgress(p))
 	})
 	fmt.Fprintln(os.Stderr)
@@ -273,6 +279,13 @@ func reevaluate(args []string) error {
 	}
 	log.Printf("reevaluation complete: %d vessels, %d positions, %d findings %s %d stored anomalies, %d flag codes updated",
 		result.Vessels, result.Fixes, result.Findings, action, result.Replaced, result.FlagCodes)
+	if result.Report != nil {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(result.Report); err != nil {
+			return fmt.Errorf("write report: %w", err)
+		}
+	}
 	return nil
 }
 
