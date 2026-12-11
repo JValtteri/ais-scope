@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope batched replay frames regression test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import {
+      FRAME_BATCH, FrameStore, MIN_INTERPOLATION_GAP_MS, angleDelta, batchCount, batchIndexFor,
+      batchRequest, decodeFrames, frameGrid, interpolateFrames, interpolationGapMs, lerpAngle,
+    } from "./replay-frames.js";
+    import { SNAPSHOT_STEPS, createPlaybackClock, replaySnapshotMs } from "./replay-clock.js";
+    import { createBatchPrefetcher } from "./vessel-loader.js";
+
+    window.addEventListener("unhandledrejection", (event) => {
+      document.body.dataset.test = "fail";
+      document.getElementById("results").textContent = `UNHANDLED ${event.reason?.message || event.reason}`;
+    });
+
+    const lines = [];
+    let failures = 0;
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+    const near = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
+    async function check(name, fn) {
+      try {
+        await fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+      document.getElementById("results").textContent = lines.join("\n");
+    }
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const MIN = 60_000;
+    // Builds a server-shaped frame: rows are [mmsi, lon, lat, cog, sog, heading, fixMs].
+    function frame(t, rows) {
+      const sorted = [...rows].sort((a, b) => a[0] - b[0]);
+      return {
+        t,
+        mmsi: sorted.map((r) => r[0]), lon: sorted.map((r) => r[1]), lat: sorted.map((r) => r[2]),
+        cog: sorted.map((r) => r[3]), sog: sorted.map((r) => r[4]), heading: sorted.map((r) => r[5]),
+        age: sorted.map((r) => Math.round((t - r[6]) / 1000)),
+      };
+    }
+    const decode = (...frames) => decodeFrames({ frames });
+    const byMMSI = (list) => new Map(list.map((v) => [v.mmsi, v]));
+
+    await check("the frame grid matches the snapshot buckets and batches cover it", () => {
+      const first = Date.UTC(2026, 10, 21, 13, 37, 5, 137);
+      const last = first + 252_153_703;
+      const grid = frameGrid(first, last);
+      assert(grid.count === SNAPSHOT_STEPS + 1, `count ${grid.count}`);
+      for (const k of [0, 1, 57, 199]) {
+        const t = first + k * grid.step;
+        assert(replaySnapshotMs(t + 500, first, last) === t, `frame ${k} is not a snapshot bucket`);
+      }
+      const n = batchCount(grid);
+      assert(n === SNAPSHOT_STEPS / FRAME_BATCH, `expected ${SNAPSHOT_STEPS / FRAME_BATCH} batches, got ${n}`);
+      let expected = first;
+      for (let b = 0; b < n; b++) {
+        const req = batchRequest(grid, b);
+        assert(req.from === expected, `batch ${b} starts at ${req.from}, want ${expected}`);
+        const frames = b === n - 1 ? Math.floor((req.to - req.from) / grid.step) + 2
+          : (req.to - req.from) / grid.step + 1;
+        assert(frames <= 32, `batch ${b} asks for ${frames} frames`);
+        expected = req.to + grid.step;
+      }
+      assert(batchRequest(grid, n - 1).to === last, "the last batch does not end at the newest fix");
+      assert(batchRequest(grid, n) === null, "a batch past the end was produced");
+      assert(batchIndexFor(grid, first - 1) === 0 && batchIndexFor(grid, last) === n - 1, "batch lookup not clamped");
+      assert(batchIndexFor(grid, first + 20 * grid.step) === 1, "batch boundary off by one");
+      assert(frameGrid(5, 5) === null, "empty range produced a grid");
+    });
+
+    await check("course and heading interpolate the short way across north", () => {
+      assert(lerpAngle(350, 10, 0.5) === 0, `350->10 midpoint ${lerpAngle(350, 10, 0.5)}`);
+      assert(near(lerpAngle(10, 350, 0.25), 5), `10->350 quarter ${lerpAngle(10, 350, 0.25)}`);
+      assert(near(lerpAngle(170, 190, 0.5), 180), "plain interpolation broken");
+      assert(near(lerpAngle(359, 1, 0.75), 0.5), `359->1 ${lerpAngle(359, 1, 0.75)}`);
+      assert(angleDelta(10, 350) === -20 && angleDelta(350, 10) === 20, "angleDelta sign");
+      assert(lerpAngle(null, 90, 0.2) === 90 && lerpAngle(45, null, 0.2) === 45, "unknown course not handled");
+      assert(lerpAngle(45, null, 0.8) === 45, "a known course was dropped for an unknown one");
+    });
+
+    await check("a moving vessel glides between fixes by fix time", () => {
+      const t0 = 1_000_000_000_000;
+      const [a, b] = decode(
+        frame(t0, [[1, 20, 60, 350, 10, 340, t0 - 2 * MIN]]),
+        frame(t0 + 20 * MIN, [[1, 21, 61, 10, 12, 20, t0 + 18 * MIN]]),
+      );
+      const at = (t) => byMMSI(interpolateFrames(a, b, t, 30 * MIN)).get(1);
+      const start = at(t0);
+      assert(near(start.lon, 20.1) && near(start.lat, 60.1), `at the frame time: ${start.lon},${start.lat}`);
+      const mid = at(t0 + 8 * MIN); // halfway between the fixes
+      assert(near(mid.lon, 20.5) && near(mid.lat, 60.5), `midpoint ${mid.lon},${mid.lat}`);
+      assert(mid.cog_deg === 0 && mid.heading_deg === 0 && near(mid.sog_kn, 11), `motion ${mid.cog_deg}/${mid.heading_deg}/${mid.sog_kn}`);
+      assert(mid.stale_s === 10 * 60, `stale_s ${mid.stale_s}`);
+      const after = at(t0 + 19 * MIN);
+      assert(after.lon === 21 && after.lat === 61 && after.stale_s === 60, "past the newer fix it must sit on it");
+    });
+
+    await check("a gap longer than the threshold jumps instead of gliding", () => {
+      const t0 = 1_000_000_000_000;
+      const [a, b] = decode(
+        frame(t0, [[2, 20, 60, 90, 5, 90, t0 - 5 * MIN]]),
+        frame(t0 + 60 * MIN, [[2, 22, 60, 90, 5, 90, t0 + 50 * MIN]]),
+      );
+      const before = byMMSI(interpolateFrames(a, b, t0 + 40 * MIN, 30 * MIN)).get(2);
+      assert(before.lon === 20 && before.stale_s === 45 * 60, `held at the old fix? ${before.lon} ${before.stale_s}`);
+      const after = byMMSI(interpolateFrames(a, b, t0 + 51 * MIN, 30 * MIN)).get(2);
+      assert(after.lon === 22, "did not jump to the new fix at its time");
+      const glide = byMMSI(interpolateFrames(a, b, t0 + 40 * MIN, 60 * MIN)).get(2);
+      assert(glide.lon > 20 && glide.lon < 22, "a larger threshold should glide");
+    });
+
+    await check("unchanged fixes stay put and keep ageing", () => {
+      const t0 = 1_000_000_000_000;
+      const fix = t0 - 3 * MIN;
+      const [a, b] = decode(frame(t0, [[3, 24.5, 60.1, null, 0, null, fix]]),
+        frame(t0 + 20 * MIN, [[3, 24.5, 60.1, null, 0, null, fix]]));
+      const v = byMMSI(interpolateFrames(a, b, t0 + 10 * MIN)).get(3);
+      assert(v.lon === 24.5 && v.cog_deg === null && v.stale_s === 13 * 60, "moored vessel changed");
+    });
+
+    await check("vessels appear at their first fix and disappear after the frame", () => {
+      const t0 = 1_000_000_000_000;
+      const [a, b] = decode(
+        frame(t0, [[4, 20, 60, 0, 1, 0, t0 - MIN]]),
+        frame(t0 + 20 * MIN, [[5, 25, 61, 0, 1, 0, t0 + 12 * MIN]]),
+      );
+      let vs = byMMSI(interpolateFrames(a, b, t0 + 5 * MIN));
+      assert(vs.has(4) && !vs.has(5), "the new vessel showed before its first fix");
+      assert(vs.get(4).lon === 20, "the leaving vessel moved");
+      vs = byMMSI(interpolateFrames(a, b, t0 + 13 * MIN));
+      assert(vs.has(4) && vs.has(5) && vs.get(5).stale_s === 60, "the new vessel did not appear at its fix time");
+      vs = byMMSI(interpolateFrames(b, null, t0 + 20 * MIN));
+      assert(!vs.has(4) && vs.has(5), "the leaving vessel outlived the next frame");
+    });
+
+    await check("results are newest fix first, like /api/v1/vessels", () => {
+      const t0 = 1_000_000_000_000;
+      const [a] = decode(frame(t0, [[7, 1, 1, 0, 0, 0, t0 - 9 * MIN], [8, 1, 1, 0, 0, 0, t0 - MIN], [6, 1, 1, 0, 0, 0, t0 - 5 * MIN]]));
+      const order = interpolateFrames(a, null, t0).map((v) => v.mmsi).join(",");
+      assert(order === "8,6,7", `order ${order}`);
+    });
+
+    await check("the frame store brackets only adjacent loaded frames", () => {
+      const grid = { first: 0, last: 100 * MIN + 30_000, step: MIN, count: 102 };
+      const store = new FrameStore();
+      assert(store.bracket(0, grid) === null, "empty store bracketed");
+      store.add(decode(frame(0, []), frame(MIN, []), frame(2 * MIN, [])));
+      store.add(decode(frame(5 * MIN, []), frame(6 * MIN, [])));
+      let pair = store.bracket(MIN + 1, grid);
+      assert(pair.a.t === MIN && pair.b.t === 2 * MIN, "wrong bracket");
+      assert(store.bracket(2 * MIN + 1, grid) === null, "bracketed across a missing batch");
+      pair = store.bracket(2 * MIN, grid);
+      assert(pair && pair.a.t === 2 * MIN && pair.b === null, "an exact frame time must show that frame");
+      store.add(decode(frame(100 * MIN, []), frame(grid.last, [])));
+      pair = store.bracket(100 * MIN + 10, grid);
+      assert(pair.b.t === grid.last, "off-grid final frame not bracketed");
+      pair = store.bracket(grid.last + 1000, grid);
+      assert(pair.a.t === grid.last && pair.b === null, "end of range");
+      assert(interpolationGapMs(grid) === MIN_INTERPOLATION_GAP_MS, "threshold floor");
+      assert(interpolationGapMs({ step: 21 * MIN }) === 42 * MIN, "threshold scales with the step");
+    });
+
+    await check("the playback clock keeps position across speed changes and buffering", () => {
+      const clock = createPlaybackClock({ durationMs: 40_000 });
+      clock.play(0, 1000);
+      assert(clock.value(21_000) === 500, `1x half way ${clock.value(21_000)}`);
+      assert(clock.setSpeed(2, 21_000) === 2 && clock.value(21_000) === 500, "setSpeed moved the playhead");
+      assert(clock.value(26_000) === 750, `2x ${clock.value(26_000)}`);
+      clock.pause(26_000);
+      assert(!clock.playing && clock.value(90_000) === 750, "paused clock advanced");
+      clock.resume(100_000);
+      assert(clock.value(105_000) === 1000 && clock.done(105_000), `resume kept rate? ${clock.value(105_000)}`);
+      clock.setSpeed(1, 0);
+      clock.play(400, 0);
+      assert(clock.value(20_000) === 700, "a restart from a seek must keep playbackSlider pacing");
+      assert(clock.setSpeed(0.5, 20_000) === 0.5 && clock.value(40_000) === 850, "half speed");
+      assert(clock.setSpeed(100, 0) === 8 && clock.setSpeed(-1, 0) === 1, "speed not clamped");
+    });
+
+    await check("the prefetcher loads one batch at a time in priority order and retries", async () => {
+      let clock = 0;
+      const calls = [];
+      const pending = new Map();
+      const loaded = [];
+      const p = createBatchPrefetcher((index) => {
+        calls.push(index);
+        return new Promise((resolve, reject) => pending.set(index, { resolve, reject }));
+      }, (index) => loaded.push(index), { retryMs: 1000, timeoutMs: 0, now: () => clock });
+      p.ensure([3, 4, 5]);
+      p.ensure([3, 4, 5]);
+      await flush();
+      assert(calls.join() === "3" && p.inFlight === 3, `calls ${calls}`);
+      pending.get(3).resolve({});
+      await flush(); await flush();
+      assert(loaded.join() === "3" && calls.join() === "3,4", `after 3: ${calls} / ${loaded}`);
+      pending.get(4).reject(new Error("429"));
+      await flush(); await flush();
+      assert(calls.join() === "3,4,5", `a failure must not block the next batch: ${calls}`);
+      pending.get(5).resolve({});
+      await flush(); await flush();
+      p.ensure([4, 5]);
+      await flush();
+      assert(calls.length === 3, "retried before the backoff");
+      clock = 2000;
+      p.ensure([4, 5]);
+      await flush();
+      assert(calls.join() === "3,4,5,4", `no retry: ${calls}`);
+      p.reset();
+      pending.get(4).resolve({});
+      await flush(); await flush();
+      assert(!loaded.includes(4) && !p.isLoaded(3), "reset did not drop state");
+    });
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

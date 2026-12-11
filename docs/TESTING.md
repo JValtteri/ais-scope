@@ -82,12 +82,17 @@ track points after the per-vessel cap.
 
 ### 1.2 Playback performance regressions
 
-`make test-frontend` also runs three focused headless pages:
+`make test-frontend` also runs these focused headless pages:
 
 - `web/timeline.test.html` pins playback arithmetic, replay-bucket quantisation
   and short-range behaviour.
 - `web/vessel-loader.test.html` covers identical-key deduplication, abort on
   supersede, A→B→A races, waiter/apply ordering, `reset()` and error recovery.
+- `web/replay-frames.test.html` covers batched playback: the frame grid and
+  batch requests, interpolation between frames (course wraparound across
+  north, no glide across gaps longer than the threshold, vessels appearing
+  and disappearing, newest-first order), frame bracketing, the playback clock
+  (`setSpeed`, pause/resume) and the one-at-a-time batch prefetcher.
 - `web/geometry-cache.test.html` checks that a 5,000-fix track is projected
   exactly once, that 50 subsequent cache reads return the same object, and that
   those reads take under 50 ms. It is a cache guard, not a full-frame benchmark.

@@ -97,3 +97,65 @@ export function createSnapshotLoader(fetchSnapshot, applySnapshot, timeoutMs = 1
     },
   };
 }
+
+// Prefetches replay frame batches ahead of the playhead, one request at a
+// time. ensure(wanted) takes batch indexes in priority order (the batch
+// under the playhead first, then the ones ahead); it starts the first one
+// that is neither loaded nor in flight. A failed batch is retried after
+// retryMs, so a transient 429/503 does not stall playback for good. reset()
+// aborts the request in flight and forgets everything.
+export function createBatchPrefetcher(fetchBatch, onBatch, { retryMs = 1000, timeoutMs = 15000, now = () => Date.now() } = {}) {
+  const loaded = new Set();
+  const failedUntil = new Map();
+  let active = null;
+  let generation = 0;
+  let wanted = [];
+
+  function pump() {
+    if (active) return;
+    const t = now();
+    const index = wanted.find((b) => !loaded.has(b) && !((failedUntil.get(b) ?? -Infinity) > t));
+    if (index === undefined) return;
+    const controller = new AbortController();
+    const gen = generation;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => controller.abort(abortError("Replay frames timed out")), timeoutMs)
+      : null;
+    active = { index, controller };
+    Promise.resolve()
+      .then(() => fetchBatch(index, controller.signal))
+      .then((data) => {
+        if (gen !== generation || controller.signal.aborted) return;
+        loaded.add(index);
+        failedUntil.delete(index);
+        onBatch(index, data);
+      }, (err) => {
+        if (gen !== generation) return;
+        failedUntil.set(index, now() + retryMs);
+        if (!isAbortError(err)) console.warn("replay frames failed", err);
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        if (gen !== generation) return;
+        active = null;
+        pump();
+      });
+  }
+
+  return {
+    ensure(indexes) {
+      wanted = indexes;
+      pump();
+    },
+    isLoaded(index) { return loaded.has(index); },
+    get inFlight() { return active ? active.index : null; },
+    reset() {
+      generation++;
+      if (active) active.controller.abort();
+      active = null;
+      loaded.clear();
+      failedUntil.clear();
+      wanted = [];
+    },
+  };
+}
