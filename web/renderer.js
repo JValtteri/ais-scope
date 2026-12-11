@@ -35,6 +35,9 @@ const JUMP_HEAD_PX = 6;
 // so markers that share one position still become individually clickable.
 const CLUSTER_PX = 22;
 const CLUSTER_MAX_ZOOM = 12;
+// Stale vessels and tracks are dimmed, but every type colour stays at >= 3:1
+// against water and land (WCAG non-text contrast).
+const STALE_VESSEL_ALPHA = 0.65;
 
 function readPalette() {
   const style = getComputedStyle(document.documentElement);
@@ -845,7 +848,7 @@ export class MapRenderer {
     if (!section) {
       return {
         color: this.palette.accentBright, dash: [], width: 2.6,
-        alpha: stale ? 0.45 : 1,
+        alpha: stale ? STALE_VESSEL_ALPHA : 1,
       };
     }
     const color = section === "teleport" ? this.palette.teleport
@@ -1046,7 +1049,7 @@ export class MapRenderer {
         ctx.lineWidth = 2;
         ctx.stroke();
       }
-      ctx.globalAlpha = vessel.stale ? 0.38 : 1;
+      ctx.globalAlpha = vessel.stale ? STALE_VESSEL_ALPHA : 1;
       ctx.drawImage(
         atlas.canvas, sx, sy, atlas.cell, atlas.cell,
         p.x - SHIP_SPRITE_CSS / 2, p.y - SHIP_SPRITE_CSS / 2,

@@ -146,8 +146,12 @@ button {
   border-radius: 6px; padding: .35rem .7rem; cursor: pointer;
 }
 button:hover { border-color: var(--accent); }
-button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible {
+button:focus-visible, input:focus-visible, select:focus-visible, li:focus-visible, #map:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
+}
+/* Inside scroll containers an outer outline is clipped; draw it inside. */
+.track-tabs .tab:focus-visible, .sheet-toggle:focus-visible, .vessel-list li:focus-visible {
+  outline-offset: -2px;
 }
 .time-label { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 11rem; }
 .time-label.past { color: var(--warning); font-weight: 700; }
@@ -231,7 +235,7 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
   clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%);
 }
 .key-stale {
-  background: var(--type-cargo); opacity: .4;
+  background: var(--type-cargo); opacity: .65;
   clip-path: polygon(50% 0, 100% 100%, 50% 72%, 0 100%);
 }
 .key-point {
@@ -324,7 +328,8 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
 .vessel-list .severity { color: var(--danger); font-weight: 600; }
 .vessel-list .flags { color: var(--muted); font-size: .78rem; }
 .vessel-list .incident-type { color: var(--warning); font-weight: 600; }
-.vessel-list li.reviewed { opacity: .65; }
+/* .85 keeps muted and lower-priority text at >= 4.5:1 on the panel. */
+.vessel-list li.reviewed { opacity: .85; }
 /* Secondary detector codes that belong to the same incident as the title. */
 .code-chip {
   display: inline-block; padding: 0 .3rem; margin-left: .1rem;

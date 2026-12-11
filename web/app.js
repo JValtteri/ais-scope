@@ -2424,6 +2424,13 @@ import {
     if (el.sheetToggle.contains(event.target)) return;
     setSheetOpen(true);
   });
+  // Keyboard users tabbing past the toggle land in content the closed sheet
+  // clips; open it so the focused control is visible.
+  el.sidebar.addEventListener("focusin", (event) => {
+    if (!isPhoneLayout() || el.sidebar.classList.contains("sheet-open")) return;
+    if (el.sheetToggle.contains(event.target)) return;
+    setSheetOpen(true);
+  });
 
   // --- about popover --------------------------------------------------------
   function toggleAboutMenu(open, returnFocus = false) {
@@ -2448,7 +2455,10 @@ import {
     if (event.key !== "Escape") return;
     if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
     else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
-    else deselect();
+    else if (isPhoneLayout() && el.sidebar.classList.contains("sheet-open")) {
+      setSheetOpen(false);
+      el.sheetToggle.focus();
+    } else deselect();
   });
 
   // --- live refresh ---------------------------------------------------------
