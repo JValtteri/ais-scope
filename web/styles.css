@@ -348,6 +348,40 @@ dd { margin: 0; overflow-wrap: anywhere; }
   background: rgba(6, 19, 27, .92); border: 1px solid var(--line);
   color: var(--text); font-size: .78rem; pointer-events: none; white-space: nowrap;
 }
+
+/* Data waits are announced in the header and repeated where the user is
+   looking: empty lists, the detail panel and the threshold tab. */
+.status-pill {
+  display: inline-flex; align-items: center; gap: .35rem;
+  max-width: 22rem; padding: .2rem .55rem; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  color: var(--muted); font-size: .72rem; line-height: 1.2; white-space: nowrap;
+}
+.load-status.ready { color: var(--accent-bright); border-color: rgba(99, 199, 214, .5); }
+.load-status.ready .spinner { display: none; }
+.load-status.ready::before { content: "✓"; font-weight: 700; }
+.throttle-status {
+  color: var(--warning); border-color: rgba(242, 179, 102, .55);
+  background: rgba(242, 179, 102, .1);
+}
+.status-icon { font-size: .8rem; line-height: 1; }
+.spinner {
+  display: inline-block; width: .7rem; height: .7rem; flex: 0 0 auto;
+  border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation-duration: 2s; }
+}
+.health.loading { display: inline-flex; align-items: center; gap: .35rem; }
+.health .spinner { width: .6rem; height: .6rem; }
+.catalog-loading { display: flex; align-items: center; gap: .4rem; color: var(--muted); }
+.list-loading, .detail-loading {
+  display: flex; align-items: center; gap: .5rem; padding: .6rem .5rem;
+  color: var(--muted); font-size: .8rem;
+}
+.anomaly-list .list-loading { border-top: 1px solid var(--line); }
 .type-icon.cargo { background: var(--type-cargo); }
 .type-icon.tanker { background: var(--type-tanker); }
 .type-icon.passenger { background: var(--type-passenger); }
@@ -365,4 +399,5 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .sidebar { height: auto; max-height: none; overflow: visible; }
   .header-meta { flex-wrap: wrap; justify-content: flex-start; }
   .health { text-align: left; }
+  .status-pill { max-width: 100%; white-space: normal; }
 }

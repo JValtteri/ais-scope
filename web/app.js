@@ -10,6 +10,9 @@ import { isHighPriorityIncident } from "./incident-priority.js";
 import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
 import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
 import { cachedProjection } from "./geometry-cache.js";
+import {
+  createLoadTracker, describeThrottle, formatLoadingText,
+} from "./loading-status.js";
 
 (() => {
   "use strict";
@@ -93,6 +96,10 @@ import { cachedProjection } from "./geometry-cache.js";
   });
   const el = {
     health: document.getElementById("health"),
+    loadStatus: document.getElementById("load-status"),
+    loadStatusText: document.getElementById("load-status-text"),
+    throttleStatus: document.getElementById("throttle-status"),
+    throttleStatusText: document.getElementById("throttle-status-text"),
     mapStage: document.getElementById("map-stage"),
     map: document.getElementById("map"),
     basemapCanvas: document.getElementById("basemap-canvas"),
@@ -179,6 +186,18 @@ import { cachedProjection } from "./geometry-cache.js";
   };
   // Invalidates in-flight detail requests when the selection changes or clears.
   let selectionToken = 0;
+
+  // One status line covers every asynchronous data path: boot, live refresh,
+  // replay seeks and selection. Instant rendering hints stay local to the map.
+  const loadStatus = createLoadTracker({
+    onChange: (snapshot) => {
+      renderLoadStatus(snapshot);
+      // Empty lists would otherwise claim there is no data while the first
+      // response is still on its way.
+      if (!state.vessels.length) renderVesselList();
+      if (!state.flagged.length) renderFlaggedList();
+    },
+  });
 
   // One renderer owns every visible map pixel. Pointer handlers only translate
   // or zoom the view; all scene geometry is rebuilt from state in syncScene().
@@ -299,6 +318,24 @@ import { cachedProjection } from "./geometry-cache.js";
     if (!el.mapStatus) return;
     el.mapStatus.hidden = true;
   }
+
+  function renderLoadStatus(snapshot) {
+    if (!el.loadStatus || !el.throttleStatus) return;
+    el.loadStatus.hidden = !snapshot.shown;
+    el.loadStatus.classList.toggle("ready", snapshot.mode === "ready");
+    if (snapshot.shown) {
+      el.loadStatusText.textContent = snapshot.mode === "ready"
+        ? "Initial view ready"
+        : formatLoadingText(snapshot.labels);
+    }
+    el.throttleStatus.hidden = !snapshot.throttle;
+    if (snapshot.throttle) {
+      el.throttleStatusText.textContent = describeThrottle(snapshot.throttle);
+      el.throttleStatus.title =
+        `HTTP ${snapshot.throttle.status} · Retry-After ${snapshot.throttle.retryAfter}s`;
+    }
+  }
+
   function afterPaint() {
     return new Promise((resolve) => {
       // A background tab never fires rAF; fall back to a timer so loads still
@@ -509,12 +546,33 @@ import { cachedProjection } from "./geometry-cache.js";
     return value === null || value === undefined ? "—" : Number(value).toFixed(digits);
   }
 
+  // Track a named wait around one logical operation. Ref counting means
+  // playback can replace a snapshot without clearing another caller's badge.
+  async function withLoad(key, label, work) {
+    loadStatus.start(key, label);
+    try {
+      return await (typeof work === "function" ? work() : work);
+    } finally {
+      loadStatus.finish(key);
+    }
+  }
+
   async function api(path, options = {}) {
     const { attempt = 0, signal } = options;
     // Let the browser use ETag revalidation instead of forcing a full download.
     const resp = await fetch(path, { headers: { Accept: "application/json" }, signal });
-    if ((resp.status === 429 || resp.status === 503) && attempt < 2) {
-      const delay = Math.min(2000, Number(resp.headers.get("Retry-After")) * 1000 || 500);
+    const throttled = resp.status === 429 || resp.status === 503;
+    const retryAfterHeader = Number(resp.headers.get("Retry-After"));
+    const hasRetryAfter = Number.isFinite(retryAfterHeader) && retryAfterHeader > 0;
+    const retryAfter = hasRetryAfter ? retryAfterHeader : 1;
+    if (throttled && attempt < 2) {
+      // Retries are invisible in the network tab of a busy user; say why the
+      // view is taking longer than usual while the backoff runs.
+      loadStatus.noteThrottle({
+        status: resp.status, attempt: attempt + 1, totalAttempts: 3,
+        retrying: true, retryAfter,
+      });
+      const delay = Math.min(2000, hasRetryAfter ? retryAfter * 1000 : 500);
       await new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, delay);
         if (signal) {
@@ -525,6 +583,12 @@ import { cachedProjection } from "./geometry-cache.js";
         }
       });
       return api(path, { ...options, attempt: attempt + 1 });
+    }
+    if (throttled) {
+      loadStatus.noteThrottle({
+        status: resp.status, attempt: 3, totalAttempts: 3,
+        retrying: false, retryAfter,
+      });
     }
     if (!resp.ok) {
       let detail = "";
@@ -569,9 +633,12 @@ import { cachedProjection } from "./geometry-cache.js";
   }
 
   async function loadDetectorCatalog() {
-    const data = await api("/api/v1/detectors");
-    state.catalog = data;
-    renderCatalog(data);
+    return withLoad("thresholds", "thresholds", async () => {
+      const data = await api("/api/v1/detectors");
+      state.catalog = data;
+      el.detectorCatalog.classList.remove("catalog-loading");
+      renderCatalog(data);
+    });
   }
 
   // Threshold cards stay folded until the reviewer opens the event type they
@@ -630,15 +697,19 @@ import { cachedProjection } from "./geometry-cache.js";
   }
 
   async function loadLand(path) {
-    landPaths = geometryPaths(await api(path)).polygons;
-    syncScene();
+    return withLoad("basemap", "basemap", async () => {
+      landPaths = geometryPaths(await api(path)).polygons;
+      syncScene();
+    });
   }
 
   async function loadWater(path) {
-    const paths = geometryPaths(await api(path));
-    waterPaths = paths.polygons;
-    waterwayPaths = paths.lines;
-    syncScene();
+    return withLoad("basemap", "basemap", async () => {
+      const paths = geometryPaths(await api(path));
+      waterPaths = paths.polygons;
+      waterwayPaths = paths.lines;
+      syncScene();
+    });
   }
 
   function renderCities() {
@@ -648,6 +719,7 @@ import { cachedProjection } from "./geometry-cache.js";
   // --- data loading ---------------------------------------------------------
   async function loadHealth() {
     const health = await api("/api/v1/health");
+    el.health.classList.remove("loading");
     state.dataVersion = health.data_version ?? health.ingest?.snapshots ?? 0;
     const s = health.store;
     const r = health.ram || {};
@@ -786,17 +858,19 @@ import { cachedProjection } from "./geometry-cache.js";
       renderVessels();
       return Promise.resolve();
     }
-    return vesselLoader.request(key);
+    return withLoad("ships", "ships", () => vesselLoader.request(key));
   }
 
   async function loadFlags() {
-    const data = await apiOnce("/api/v1/map/flags?limit=100");
-    state.flagged = applyReviewStateToFlags(data).items || [];
-    await withMapStatus("Rendering flagged tracks…", () => {
-      renderFlagged();
-      renderFlaggedList();
-      renderTimeTicks();
-      refreshFilterOptions();
+    return withLoad("incidents", "incidents", async () => {
+      const data = await apiOnce("/api/v1/map/flags?limit=100");
+      state.flagged = applyReviewStateToFlags(data).items || [];
+      await withMapStatus("Rendering flagged tracks…", () => {
+        renderFlagged();
+        renderFlaggedList();
+        renderTimeTicks();
+        refreshFilterOptions();
+      });
     });
   }
 
@@ -1233,16 +1307,25 @@ import { cachedProjection } from "./geometry-cache.js";
     const shown = query
       ? vessels.filter((v) => `${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query))
       : vessels;
-    el.vesselCount.textContent = String(shown.length);
-    el.vesselCount.title = query
-      ? `${shown.length} of ${vessels.length} vessels in the list`
-      : `${vessels.length} of ${state.vessels.length} vessels shown`;
+    const loading = loadStatus.isPending("ships") && !state.vessels.length;
+    el.vesselCount.textContent = loading ? "…" : String(shown.length);
+    el.vesselCount.title = loading
+      ? "Loading ships…"
+      : query
+        ? `${shown.length} of ${vessels.length} vessels in the list`
+        : `${vessels.length} of ${state.vessels.length} vessels shown`;
+    el.vesselList.setAttribute("aria-busy", String(loading));
 
     if (!shown.length) {
       const empty = document.createElement("li");
-      empty.innerHTML = query
-        ? "No vessels match the vessel search."
-        : "No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.";
+      if (loading) {
+        empty.className = "list-loading";
+        empty.innerHTML = `<span class="spinner" aria-hidden="true"></span> Loading ships…`;
+      } else {
+        empty.innerHTML = query
+          ? "No vessels match the vessel search."
+          : "No vessels match the current filters. Run <code>go run ./cmd/ais-scope ingest</code> or reset filters.";
+      }
       el.vesselList.replaceChildren(empty);
       vesselRows.clear();
       return;
@@ -1350,11 +1433,14 @@ import { cachedProjection } from "./geometry-cache.js";
       flagged: groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)),
       "flagged-low": groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)),
     };
+    const loading = loadStatus.isPending("incidents") && !state.flagged.length;
     for (const [tab, countEl] of [["flagged", el.flaggedCount], ["flagged-low", el.flaggedCountLow]]) {
       const pending = shown[tab].filter((item) => !item.reviewed).length;
-      countEl.textContent = String(pending);
-      countEl.parentElement.classList.toggle("empty", pending === 0);
+      countEl.textContent = loading ? "…" : String(pending);
+      countEl.parentElement.classList.toggle("empty", !loading && pending === 0);
     }
+    el.flaggedList.setAttribute("aria-busy", String(loading));
+    el.flaggedListLow.setAttribute("aria-busy", String(loading));
     renderFlaggedPanel(el.flaggedList, shown.flagged, "high");
     renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower");
   }
@@ -1363,9 +1449,14 @@ import { cachedProjection } from "./geometry-cache.js";
     list.replaceChildren();
     if (!items.length) {
       const empty = document.createElement("li");
-      empty.textContent = state.flagged.length
-        ? `No ${priority}-priority flagged tracks match the current filters.`
-        : "No flagged tracks in the stored window.";
+      if (loadStatus.isPending("incidents") && !state.flagged.length) {
+        empty.className = "list-loading";
+        empty.innerHTML = `<span class="spinner" aria-hidden="true"></span> Loading incidents…`;
+      } else {
+        empty.textContent = state.flagged.length
+          ? `No ${priority}-priority flagged tracks match the current filters.`
+          : "No flagged tracks in the stored window.";
+      }
       list.append(empty);
       return;
     }
@@ -1453,17 +1544,19 @@ import { cachedProjection } from "./geometry-cache.js";
   // Reload the selected vessel's detail without changing the view or clearing a
   // highlighted incident; used by periodic live refreshes.
   async function loadSelection(mmsi, token = selectionToken) {
-    const [detail, track, anomalies] = await Promise.all([
-      apiOnce(`/api/v1/vessels/${mmsi}`),
-      apiOnce(`/api/v1/vessels/${mmsi}/track?limit=5000`),
-      apiOnce("/api/v1/anomalies?limit=500"),
-    ]);
-    if (token !== selectionToken || state.selected !== mmsi) return null;
-    const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
-    await withMapStatus("Rendering track…", () => {
-      renderDetail(detail.vessel, detail.fix, track, relevant);
+    return withLoad("detail", "vessel detail", async () => {
+      const [detail, track, anomalies] = await Promise.all([
+        apiOnce(`/api/v1/vessels/${mmsi}`),
+        apiOnce(`/api/v1/vessels/${mmsi}/track?limit=5000`),
+        apiOnce("/api/v1/anomalies?limit=500"),
+      ]);
+      if (token !== selectionToken || state.selected !== mmsi) return null;
+      const relevant = (anomalies.items || []).filter((a) => a.mmsi === mmsi).map(applyReviewState);
+      await withMapStatus("Rendering track…", () => {
+        renderDetail(detail.vessel, detail.fix, track, relevant);
+      });
+      return detail;
     });
-    return detail;
   }
 
   // The explicit "Fit track" action changes zoom; ordinary selections do not.
@@ -1475,6 +1568,22 @@ import { cachedProjection } from "./geometry-cache.js";
     }
   }
 
+  // Show the panel immediately on a click; on a slow server the old behaviour
+  // left no visible response until every detail request had finished.
+  function showDetailLoading(mmsi) {
+    el.detail.hidden = false;
+    el.detailFields.innerHTML =
+      `<div class="detail-loading"><span class="spinner" aria-hidden="true"></span>` +
+      `Loading detail, track and incidents for MMSI ${h(mmsi)}…</div>`;
+    el.anomalyList.innerHTML =
+      `<li class="list-loading"><span class="spinner" aria-hidden="true"></span>` +
+      `Loading incidents…</li>`;
+    el.dismissIncidents.hidden = true;
+    el.expandIncidents.hidden = true;
+    el.pointControls.hidden = true;
+    el.pastWarning.hidden = true;
+  }
+
   async function selectVessel(mmsi, focus = true, anchor = null) {
     const token = ++selectionToken;
     state.selected = mmsi;
@@ -1484,6 +1593,7 @@ import { cachedProjection } from "./geometry-cache.js";
     renderVessels();
     updateFlaggedSelection();
     renderFlaggedList();
+    showDetailLoading(mmsi);
     try {
       const detail = await loadSelection(mmsi, token);
       if (!detail || token !== selectionToken || state.selected !== mmsi) return null;
@@ -1504,6 +1614,8 @@ import { cachedProjection } from "./geometry-cache.js";
       el.pointControls.hidden = true;
       el.pastWarning.hidden = true;
       el.detailFields.innerHTML = `<dl><dt>Error</dt><dd>${h(err.message)}</dd></dl>`;
+      el.anomalyList.replaceChildren();
+      el.expandIncidents.hidden = true;
       return null;
     }
   }
@@ -2234,21 +2346,24 @@ import { cachedProjection } from "./geometry-cache.js";
   applyView();
   renderCities();
   Promise.all([
-    loadHealth(),
+    withLoad("health", "health", () => loadHealth()),
     loadLand("/data/baltic_land.geojson").catch((err) => console.warn("shoreline load failed", err)),
     loadWater("/data/inland_water.geojson").catch((err) => console.warn("inland water load failed", err)),
     loadFlags().catch((err) => console.warn("flag load failed", err)),
     loadDetectorCatalog().catch((err) => {
+      el.detectorCatalog.classList.remove("catalog-loading");
       el.detectorCatalog.textContent = `Threshold load failed: ${err.message}`;
       console.warn("threshold load failed", err);
     }),
   ])
-    .then(loadVessels)
-    .then(() => {
+    .then(() => loadVessels())
+    .then(async () => {
       loadedVersion = state.dataVersion;
       if (state.selected !== null) {
-        selectVessel(state.selected, false).catch((err) => console.warn("restore selection failed", err));
+        await selectVessel(state.selected, false)
+          .catch((err) => console.warn("restore selection failed", err));
       }
+      loadStatus.ready();
     })
     .catch((err) => {
       el.health.textContent = `Health error: ${err.message}`;

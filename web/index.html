@@ -14,7 +14,15 @@
       <span class="subtitle">Baltic AIS tracking and explainable anomaly triage — single source: Digitraffic, CC BY 4.0</span>
     </div>
     <div class="header-meta">
-      <div id="health" class="health">Loading health…</div>
+      <div id="throttle-status" class="status-pill throttle-status" role="status" aria-live="polite" hidden>
+        <span class="status-icon" aria-hidden="true">⏳</span>
+        <span id="throttle-status-text"></span>
+      </div>
+      <div id="load-status" class="status-pill load-status" role="status" aria-live="polite" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="load-status-text"></span>
+      </div>
+      <div id="health" class="health loading"><span class="spinner" aria-hidden="true"></span> Loading health…</div>
       <button id="about-toggle" class="icon-button" type="button" title="About this data"
               aria-label="About this data" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
       <div id="about-menu" class="menu about-menu" hidden>
@@ -167,7 +175,9 @@
             <ul id="flagged-list-low" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-thresholds" role="tabpanel" aria-labelledby="tab-thresholds" hidden>
-            <div id="detector-catalog" class="catalog" aria-live="polite">Loading thresholds…</div>
+            <div id="detector-catalog" class="catalog catalog-loading" aria-live="polite">
+              <span class="spinner" aria-hidden="true"></span> Loading thresholds…
+            </div>
           </div>
         </section>
       </aside>

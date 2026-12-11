@@ -92,6 +92,8 @@ grep -q 'id="map-stage"' "$TMP/index.html"
 grep -q 'id="basemap-canvas"' "$TMP/index.html"
 grep -q 'id="feature-canvas"' "$TMP/index.html"
 grep -q 'id="map-tooltip"' "$TMP/index.html"
+grep -q 'id="load-status"' "$TMP/index.html"
+grep -q 'id="throttle-status"' "$TMP/index.html"
 grep -q 'type="module" src="/app.js"' "$TMP/index.html"
 grep -q "vesselQuery" web/app.js
 grep -q "eventTypeLow" web/app.js
@@ -133,6 +135,9 @@ grep -q "dismiss-incidents" "$TMP/index.html"
 grep -q "dismissIncidents" web/app.js
 grep -q "loadDetectorCatalog" web/app.js
 grep -q "LIVE_REFRESH_MS" web/app.js
+grep -q "createLoadTracker" web/app.js
+grep -q "noteThrottle" web/app.js
+grep -q "\.status-pill" web/styles.css
 grep -q "filter-type-list" "$TMP/index.html"
 grep -q "meter-value" web/styles.css
 grep -q "height: calc(100vh - 3rem)" web/styles.css
