@@ -1,79 +1,180 @@
 # Plan: Event and incident detection tuning
 
-Branch: `detect/rule-tuning`. Investigated 2026-12-11 against the local
-database: 231 findings on 96 vessels, of which 103 are
-GAP_PROJECTION_DEVIATION, 89 TELEPORT, 15 POSITION_OUTLIER and
-15 GAP_COURSE_CHANGE.
+Branch: `detect/rule-tuning`. Investigated 2026-12-11/12 against the
+reference database (`data/ais-scope.db`, 255k positions, 70 h, 231 findings
+on 96 vessels). Reproduce every number here with
+`python3 -I scripts/analysis/anomaly-audit.py <copy of the db>`.
+
+## What the user wants detected (priority order)
+
+The user stated these on 2026-12-12. They decide what the detectors are
+tuned for.
+
+1. **Collisions, rendezvous and interdictions.** Two vessels come close at
+   sea, or one stops another away from port.
+2. **Sudden speed changes consistent with dropping an anchor while
+   underway.**
+3. **Significant sideslip while underway**: a sign of something abnormal,
+   such as dragging an anchor (the Eagle S / Balticconnector pattern).
+4. **AIS blackout used as cover.** Contact is lost and the ship reappears
+   much later, or somewhere quite different from where it could plausibly
+   be, which suggests it deviated from its course.
+5. **Teleports and GNSS interference** should be noted, but **only once per
+   transit through the interference area**, not per jump.
+
+**Significance rule:** the severity shown to the user must correlate with how
+**rare** the event is and how **unlikely it is to be a false positive**.
+Common, well-explained patterns (spoofing in the eastern Gulf of Finland,
+ferries leaving coverage) must rank low.
 
 ## Findings
 
+### A. The priority detectors cannot fire (most important)
+
 | # | Finding | Evidence |
 |---|---|---|
-| D1 | **One GNSS-spoofing phenomenon appears as 59 separate jumps.** All 59 jumps over 100 km go to or from the same point, **57.67°N 32.53°E** (±0.02°). That point is inland Russia, about 350 km from the eastern Gulf of Finland, where the jumps start. | About 35 vessels over 3 days, 1–2 events per hour. CORRELATED_JUMPS never fires because it needs ≥ 3 vessels within **30 min** and a 100 m target radius; these events are spread over hours. |
-| D2 | **Spoofed fixes poison the other detectors.** The spoofed position and its SOG are fed into gap, speed and motion detection. | 36 GAP findings start at the sink and 36 end there. 40 GAP findings have SOG-before > 30 kn. SPEED_SPIKE 43→75 kn and SPEED_DROP 55→33 kn on cargo ships come from the same cause. |
-| D3 | **The dark-gap detector has no coverage or port context.** `coverage == nil` means every gap counts as covered (`coverage_ok: true` on all of them). Port is `nil`/`NoPort`, so berth suppression never runs. | Ferries that sail out of Finnish coverage get flagged on every crossing: VIKING GRACE (×4), VIKING GLORY, SILJA SYMPHONY, BIRKA GOTLAND, FINNLADY (a 2,180 km "deviation"). Tugs (TRUVOR ×8, VYATICH) too. |
-| D4 | **Dead reckoning runs over the whole gap, and severity grows with gap length.** The projection uses the pre-gap SOG for up to 52 h, and `gapScore` raises severity for longer gaps. It should do the opposite, because a longer gap says less. | One vessel moved **3 km in 17 h** (implied 0.11 kn) but was projected **1,952 km** away because its pre-gap SOG was 62 kn. Overall, **105 of 119 GAP findings fail at least one basic check**: gap > 2 h (69), SOG > 30 kn (40), moved < 5 km (61), or touches the spoof sink (36 + 36). |
-| D5 | **The land detector never runs in production.** `Set.WithLandMask` is never called, although `web/data/baltic_land.geojson` is in the repo. | The spoof sink is more than 300 km inland, which should be a trivial LAND_CROSSING. |
-| D6 | **Small repeated jumps re-open every hour.** About 8 km jumps around 60.43–60.52°N, 27.85–28.2°E (Vyborg Bay / Vysotsk) toggle between two clusters. The 60-minute cooldown re-opens each time. | RATNIK ×11, YORUNGE ×5, ASTERIY, SVYATOGOR, DERIN, CAPTAIN LEANDROS, VIKING. The ~7.6 km offset is the same across unrelated vessels, so this also looks like regional interference. |
-| D7 | **Duplicate and flat signals.** GAP_COURSE_CHANGE and GAP_PROJECTION_DEVIATION are the same measurement with the same summary text. POSITION_OUTLIER has a constant severity of 0.35. | |
-| D8 | **`Batch.seen` grows forever.** In a long-running server, the batch dedupe map is never pruned. This is a memory leak on the Pi. | `detector/batch.go` |
-| D9 | **Nothing guards against server or ingest outages.** A restart or upstream outage creates a gap on every underway vessel. This database has no fleet-wide outage longer than 15 min, so it is latent, but every restart will hit it. | |
-| D10 | **There is no evaluation set.** Thresholds have been tuned by eye; there are no per-pattern expected counts. | |
+| A1 | **The rendezvous/interdiction detector (ENCOUNTER) can never fire, live or in `reevaluate`.** It needs ≥ 15 min within 100 m plus ≥ 45 min of separation afterwards, with fixes ≤ 5 min apart. **Live**, the batch stage only sees each vessel's `recent` window: 32 fixes ≈ 30 min at Digitraffic's ~1 fix/min. **Reevaluate** reads stored tracks, which are mostly 10 min apart, more than `MaxFixGap`. | `traffic.go` `recentWindow = 32` and `runBatch`; `encounter.go` `DefaultEncounterConfig`. Zero ENCOUNTER findings in the DB. |
+| A2 | **Collision, speed change and sideslip only work live, and only on that short window.** They need fixes 1–2 min apart (collision interpolates over ≤ 60 s; speed change uses 5 min windows with ≥ 3 samples; sideslip uses 10 min with ≥ 5 fixes). Stored history is 10 min apart. | Stored fix spacing: 70,315 intervals of 9–11 min vs 2,885 under 2 min. Zero SIDESLIP and zero SUSPECTED_COLLISION findings in the DB. The single SPEED_DROP/SPEED_SPIKE are spoofing artefacts (55→33 kn, 43→75 kn). |
+| A3 | **`reevaluate` deletes findings it cannot reproduce.** `replay.Run` → `ReplaceIncidents` replaces the whole anomaly table using findings from the sparse stored tracks. Any live collision, sideslip or speed finding is lost for good. | `internal/replay/replay.go`, `store.ReplaceIncidents`. |
+| A4 | **Sideslip's sensor-bias suppression never works live.** It needs 6 h of history (`ConstantBiasDuration`) to recognise a constant heading offset (a misaligned compass), but the live window is about 30 min. Once A2 is fixed, vessels with a constant offset will produce false sideslips unless this is fixed too. | `sideslip.go:143` |
+| A5 | **Speed-change thresholds miss anchor drops.** It needs a 12 kn change within 5 min (`MaxDeltaKn`). A vessel at 10 kn dropping anchor never reaches that. Nothing uses vessel size/class, nav-status changes (to "at anchor", 1) or the slow-down profile that follows. | `speedchange.go` `DefaultSpeedChangeConfig` |
+
+### B. Noise from interference and missing context
+
+| # | Finding | Evidence |
+|---|---|---|
+| B1 | **One spoofing point appears as many separate jumps.** 54 of 59 jumps over 100 km start or end within 2 km of **57.68°N 32.53°E**: 36 vessels, inland Russia, about 350 km from where they start in the eastern Gulf of Finland. CORRELATED_JUMPS never fires because it needs ≥ 3 vessels within 30 min; these events are spread at 1–2 per hour. | Audit script, "sink" section |
+| B2 | **The same vessel is flagged on every jump.** RATNIK has 11 TELEPORTs; YORUNGE, ASTERIY, SVYATOGOR, DERIN and CAPTAIN LEANDROS have several each. They are ~8 km jumps around Vyborg Bay (60.43–60.52°N, 27.85–28.2°E), and the 60-minute cooldown re-opens each time. This contradicts "once per transit". | |
+| B3 | **Spoofed fixes poison the other detectors.** Spoofed positions and SOG feed gap, speed and motion detection. | 39 GAP findings touch a sink. 40 have pre-gap SOG > 30 kn. The speed spike/drop above have the same cause. |
+| B4 | **The gap detector has no coverage or port context.** Coverage is nil (every gap counts as covered) and port is nil/`NoPort`. | Ferries leaving Finnish coverage get flagged on every crossing: VIKING GRACE ×4, VIKING GLORY, SILJA SYMPHONY, BIRKA GOTLAND, FINNLADY (a 2,180 km "deviation"). |
+| B5 | **Gap projection math is wrong.** It dead-reckons the pre-gap SOG over the entire gap (up to 52 h), and severity *rises* with gap length. | One vessel moved 3 km in 17 h but was projected 1,952 km away (SOG 62 kn). **105 of 119 GAP findings fail at least one sanity check.** |
+| B6 | **The land detector never runs in production.** `Set.WithLandMask` is never called, although `web/data/baltic_land.geojson` exists. | The sink is more than 300 km inland. |
+| B7 | **Severity is a hand-set constant per code, not based on rarity or false-positive likelihood.** POSITION_OUTLIER is fixed at 0.35. GAP_COURSE_CHANGE and GAP_PROJECTION_DEVIATION duplicate each other. | |
+| B8 | **Nothing guards against ingest outages.** A server restart or upstream outage creates a gap on every vessel. No outage exists in this DB, but every restart will hit it. | |
+| B9 | **`Batch.seen` grows forever**, a memory leak on a 1 GB Pi. | `detector/batch.go` |
+| B10 | **There is no evaluation set.** | |
 
 ## Plan (in order)
 
-1. **Evaluation harness first.** Add `reevaluate --dry-run --report=json`
-   that prints per-code counts and a per-pattern breakdown. Turn the patterns
-   above into small synthetic fixtures under `internal/detector/testdata`:
-   spoof sink, ferry leaving coverage, bad-SOG gap, stationary-vessel gap,
-   and Vyborg toggling. Add golden tests that assert the expected outcome for
-   each. Record the baseline: today's counts on the local DB.
-2. **Wire in the missing context (D3, D5).** Load the land mask from the
-   bundled GeoJSON (with an `-land-mask` flag). Pass `HarbourDistanceM`/port
-   to DarkGap, SpeedChange, Motion and Sideslip. Add a Digitraffic
-   coverage mask, derived empirically from grid cells with observed fixes and
-   stored as a small committed GeoJSON with a generator script.
-3. **Spoof-sink detector (D1, D6).** Over a sliding 24 h window, cluster jump
-   destinations within ~2 km. When ≥ 3 distinct MMSIs land in a cluster, mark
-   it as a *sink*. Emit one regional `GNSS_SPOOFING` incident per sink with
-   member vessels, time span and source area. A per-vessel jump into a known
-   sink becomes evidence on that incident instead of a separate TELEPORT.
-   Generalise CORRELATED_JUMPS the same way (window 6–24 h, target radius
-   1–2 km).
-4. **Spoof-aware per-vessel detectors (D2).** Fixes inside a sink radius, or
-   marked as outliers, are excluded from the gap, speed, motion and sideslip
-   windows, and so is the SOG reported while spoofed.
-5. **Dark-gap rework (D4, D7).** Replace whole-gap dead reckoning with a
-   **reachability check**: flag only when the reappearance falls outside the
-   area reachable at the class v_max, or when the gap is short enough
-   (≤ ~60–90 min) for a projection to mean something. Reject pre-gap SOG
-   above the class v_max. Require real displacement. Make severity *fall*
-   with gap length. Fold course change into the evidence of one GAP code.
-6. **Recurrence (D6).** Merge repeated same-code findings for a vessel within
-   24 h into one incident with a count. Escalate the cooldown instead of
-   resetting it after 60 min.
-7. **Severity calibration (D7).** Write one table per code in
-   `ANOMALY_DETECTION.md`, and scale POSITION_OUTLIER by implied speed and
-   confirmation.
-8. **Outage guard (D9).** Record poll success and failure timestamps. Ignore
-   gaps that overlap ingest downtime.
-9. **Bound `Batch.seen` (D8)** by evicting entries older than the longest
-   detector window.
-10. Bump detector versions, run `reevaluate` on a DB copy, compare with the
-    baseline, and update `docs/ANOMALY_DETECTION.md`.
+1. **Evaluation harness.** Add `reevaluate --dry-run --report=json` (per-code
+   and per-pattern counts) and use `scripts/analysis/anomaly-audit.py` as the
+   baseline. Add synthetic scenario fixtures under
+   `internal/detector/testdata` for each priority event:
+   - rendezvous: two vessels at sea within 100 m for 20 min, then separating;
+   - interdiction: one vessel approaching at speed, the other slowing to a
+     stop, side by side away from harbour;
+   - anchor drop: 10 kn → < 2 kn in 3–6 min away from port, nav status → 1;
+   - anchor drag: 6–8 kn with sustained 20–40° COG–heading divergence over
+     several km, plus SOG sawtooth;
+   - blackout cover: a 3 h gap in coverage, reappearing 40 km off the
+     reachable corridor.
 
-## Target on the current dataset
+   Add one for each noise pattern as well: spoof sink, Vyborg toggling, a
+   ferry leaving coverage, a gap with bad SOG, a stationary vessel's gap.
+   Golden tests assert the expected outcome for every fixture.
+2. **Give the detectors the data they need (A1, A2, A4).** Keep a separate,
+   compact **high-resolution ring buffer per vessel**: every raw fix for the
+   last ~3 h (≈ 180 fixes; about 20 MB for 5,000 tracks at ~24 B per compact
+   fix, which fits the Pi). Feed it to the batch stage (collision, encounter)
+   and to sideslip and speed change instead of `recent`. Keep a long,
+   *downsampled* heading-offset statistic per vessel (running mean/std over
+   6–24 h) for sideslip bias suppression. Coordinate the compact fix type
+   with `perf/pi-playback` step 2; one shared type is ideal.
+3. **Persist evidence windows, and make `reevaluate` additive (A3).** When a
+   priority finding fires live, persist the raw fixes for ±30 min around it
+   at full resolution, for both vessels in pair findings. `reevaluate` must
+   never delete findings whose detector cannot run on stored data. Either
+   keep those codes untouched, or re-run them only on stored evidence
+   windows.
+4. **Rework the priority detectors (A5, A4).**
+   - *Anchor drop:* deceleration relative to what the vessel class/length
+     can do; final SOG < 2 kn; away from harbour and anchorage; corroborated
+     by a nav-status change to 1, or by the heading swinging to the wind or
+     current within 30 min.
+   - *Anchor drag / sideslip:* sustained COG–heading divergence above the
+     vessel's own baseline bias while SOG > 2 kn, lateral displacement
+     ≥ 500 m, no ROT. Severity rises with duration and distance dragged,
+     and with proximity to seabed infrastructure (cable/pipeline corridors,
+     if a dataset can be added later).
+   - *Rendezvous/interdiction:* the encounter detector running on the ring
+     buffer. It distinguishes *rendezvous* (both slow and alongside) from
+     *interdiction* (one vessel approaches fast and the other stops), and
+     excludes pilot, tug, SAR and law-enforcement types (50–55) when the
+     other vessel is in a harbour approach.
+   - *Collision:* keep the current logic, now fed by the ring buffer.
+5. **Blackout-as-cover rework (B4, B5, B8).** Wire in a Digitraffic
+   coverage mask, derived from grid cells with observed fixes and committed
+   as a small GeoJSON with a generator script, and pass the harbour/port
+   mask to DarkGap. Replace whole-gap dead reckoning with a **reachability
+   corridor**: where could the vessel be, given class v_max and route
+   continuity? Flag when it reappears outside the corridor, or much later
+   than a plausible transit time, and only where coverage was available
+   along the expected path. Reject pre-gap SOG above v_max, require real
+   displacement, and ignore gaps that overlap ingest outages. Merge the
+   course-change code into one GAP code, keeping course change as evidence.
+6. **Interference: once per transit (B1, B2, B3, B6).** Wire the land mask
+   in. Add a sink/interference-zone detector: over a sliding 24 h window,
+   cluster jump endpoints within ~2 km. ≥ 3 distinct MMSIs means a known
+   sink; points on land also qualify. A vessel's **interference episode**
+   opens at its first jump into or within a zone, and closes when it has
+   reported plausible positions outside the zone for ≥ 1 h, or has left the
+   area. One finding per episode carries the jump count, the duration and
+   the zone. Fixes inside an episode are excluded from the gap, speed,
+   motion and sideslip windows, and so is their SOG.
+7. **Rarity-based significance (B7).** Replace fixed severities with
+   `significance = rarity × (1 − P(false positive))`.
+   - *Rarity:* each code's base rate per vessel-hour, computed from the
+     stored history and refreshed daily, mapped through −log so the
+     significance range stays steady. Spoof-zone jumps in the Gulf of
+     Finland become common, so they rank low on their own.
+   - *P(false positive):* from the evidence. Coverage, sample density,
+     position accuracy, vessel type, nearness to harbour, an interference
+     episode in progress, and whether the other vessel in a pair is a
+     service craft.
 
-- The 59 sink jumps collapse into 1–3 regional GNSS_SPOOFING incidents.
-- GAP_* findings drop by ≥ 80 %, and the ferry routes above produce none.
-- Spoofing-derived findings no longer show up as SPEED_* or MOTION_*.
-- Every remaining finding passes the sanity checks in D4.
+   Document the formula and the per-code inputs in `ANOMALY_DETECTION.md`.
+   Make the UI's priority tabs follow significance (coordinate with the UI
+   branch).
+8. **Bound `Batch.seen` (B9)** by time, like `Encounter.prune`.
+9. Bump detector versions, run `reevaluate --dry-run` on a DB copy, compare
+   with the baseline, and update `docs/ANOMALY_DETECTION.md`.
+
+## Targets
+
+- Every scenario fixture for the priority events is detected with the right
+  code. No noise fixture produces a priority-event finding.
+- On the reference DB: the sink jumps become ≤ 1 episode per vessel transit
+  plus 1–3 zone findings; GAP findings drop by ≥ 80 %; none of the ferries
+  above are flagged.
+- Live on the Pi: a 24 h soak run produces ENCOUNTER/SIDESLIP/collision
+  candidates where they exist. Run with `-max-tracks` defaults, and check
+  that RSS stays within budget with the ring buffer.
+
+## Handoff: how to start (for a fresh session)
+
+- Detector code: `internal/detector/` (`set.go` and `batch.go` wire them).
+  Live evaluation: `internal/traffic/traffic.go` (`applyFix`, `runBatch`,
+  `recentWindow`). Re-evaluation: `internal/replay/replay.go`. Design notes:
+  `docs/ANOMALY_DETECTION.md`.
+- Reference data: `data/ais-scope.db` is gitignored and lives only on the
+  developer machine. **Never run `reevaluate` on it**, because it replaces
+  the anomaly table, which is the baseline. Copy it first:
+  `mkdir -p /tmp/x && cp data/ais-scope.db* /tmp/x/`.
+- Baseline: `python3 -I scripts/analysis/anomaly-audit.py /tmp/x/ais-scope.db`.
+- The detectors are pure functions of fix slices, so build each step
+  test-first with the synthetic fixtures. Step 1 comes first, then steps 2–3,
+  because the priority detectors depend on them.
+- Do the work in this order: 1 → 2 → 3 → 4 (priority events) → 6 → 5 → 7 →
+  8 → 9. Commit each step separately with its tests.
 
 ## Coordination with the other branches
 
-- This branch owns `internal/detector`, `internal/replay`, and the detector
-  wiring in `traffic.New` and `cmd/ais-scope`.
-- A new regional incident means a new item shape in `/map/flags` (no single
-  MMSI). Add it as a separate top-level array (`regional`) so the existing
-  `items` contract and the UI branch keep working. Rendering it is a
-  follow-up for the UI once both branches merge.
+- This branch owns `internal/detector`, `internal/replay`, the detector
+  wiring and the high-res ring buffer in `internal/traffic`, and
+  `cmd/ais-scope` flags.
+- `perf/pi-playback` also changes `internal/traffic` (the replay index and
+  compact history). Agree on one compact fix type. Whichever branch lands
+  first defines it, and the other rebases.
+- A zone or episode finding without a single MMSI goes into a new top-level
+  `regional` array in `/map/flags`, which keeps the `items` contract for the
+  UI branch.
