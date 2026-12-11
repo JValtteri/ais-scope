@@ -126,7 +126,10 @@ budget counts the database and its WAL/shared-memory files. The one-shot
 To bring an older database up to the current detector rules, stop the server and
 run `ais-scope reevaluate --db data/ais-scope.db`. It replays every stored
 position with the present per-vessel and cross-vessel detectors, replaces the
-anomaly table in one transaction, and updates position flag codes. The command
+anomaly table in one transaction, and updates position flag codes. Live
+findings whose detectors need denser fixes than are stored (collisions,
+encounters, speed changes, sideslip, motion mismatches; see
+`replay.KeptCodes`) are kept rather than deleted. The command
 prints a progress indicator with object count, percent complete, and ETA. Use
 `--dry-run` to preview the result without writing.
 

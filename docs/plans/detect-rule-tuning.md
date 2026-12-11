@@ -142,7 +142,8 @@ ferries leaving coverage) must rank low.
    Document the formula and the per-code inputs in `ANOMALY_DETECTION.md`.
    Make the UI's priority tabs follow significance (coordinate with the UI
    branch).
-8. **Bound `Batch.seen` (B9)** by time, like `Encounter.prune`.
+8. **Bound `Batch.seen` (B9)** by time, like `Encounter.prune`. *Done:*
+   entries expire 24 h after the last snapshot that produced them.
 9. Bump detector versions, run `reevaluate --dry-run` on a DB copy, compare
    with the baseline, and update `docs/ANOMALY_DETECTION.md`.
 
@@ -189,7 +190,7 @@ ferries leaving coverage) must rank low.
 | | no SUSPECTED_COLLISION | P | P |
 | priority-interdiction | one ENCOUNTER | S step 4 (+2) | S step 4 |
 | | kind = interdiction | S step 4 | S step 4 |
-| | no SUSPECTED_COLLISION | S step 4 | P (only because of A7) |
+| | no SUSPECTED_COLLISION | S step 4 | S step 4 (failed once step 3 fixed A7) |
 | priority-anchor-drop | one SPEED_DROP/ANCHOR_DROP | S step 4 | S step 4 |
 | | no SIDESLIP at anchor | P | P |
 | priority-anchor-drag | SIDESLIP fires | P | P |
@@ -253,6 +254,64 @@ agree.
 Sinks: 57.68N 32.53E (54 jump ends, 36 vessels), 60.05N 28.59E (3, 3),
 60.16N 28.07E (3, 3). Zero ENCOUNTER, SIDESLIP and SUSPECTED_COLLISION.
 Stored fix spacing: 2,885 intervals under 2 min, 70,315 of 9–11 min.
+
+## Step 3 status: additive `reevaluate` and whole-history pair detectors (partly done 2026-12-12)
+
+Done: A3 (additive reevaluate) and A7 (pair detectors over the whole
+history). Not done: persisting live evidence windows. That needs the
+`internal/traffic` ring buffer from step 2, which is being rewritten on
+another branch. Step 8 (bound `Batch.seen`, B9) is also done.
+
+- **Kept codes.** `replay.KeptCodes` lists the codes whose detectors need
+  denser fixes than are stored, so `reevaluate` cannot reproduce them:
+  SUSPECTED_COLLISION (≤ 60 s gaps), ENCOUNTER (≤ 5 min gaps), SPEED_DROP,
+  SPEED_SPIKE, SPEED_INCONSISTENT_WITH_TRACK (3 fixes in 5 min), SIDESLIP,
+  HEADING_OFFSET_PERSISTENT (5 fixes in 10 min), MOTION_SPEED_MISMATCH,
+  MOTION_DIRECTION_MISMATCH (5 fixes in 10 min, gaps ≤ 2 min) and
+  MMSI_SIMULTANEOUS_POSITIONS (2 × 2 fixes in 10 min). For these codes
+  `reevaluate` is additive. It keeps every stored row that live detection
+  wrote, unchanged except for its renumbered incident id. It still runs their
+  detectors and adds what they find, with `"reevaluated": true` in the
+  evidence, so the next run replaces its own earlier output. A reproduction
+  of a kept live row is dropped and the live original kept. Every other code
+  is rebuilt from the positions as before. Rows written before this change
+  carry no mark and so count as live: in the reference DB all 8 kept-code
+  rows were really written by an earlier `reevaluate`, and they stay until
+  someone deletes them by hand.
+- **Whole-history pair detectors.** `Batch.History` (set by `replay`) makes
+  collision evaluate the window that a live run ending at each fix time
+  would see. It does this only where the two tracks can be within 100 m at
+  a common time, and keeps one finding per close approach. Encounter samples
+  each pair's whole overlap, returns every encounter, and ends each finding
+  with its separation. Live behaviour is unchanged.
+- **Report.** `reevaluate -report=json` adds `kept_codes`, `kept` (stored
+  live rows kept) and `written` (the table a real run writes, that is
+  `reevaluated` plus the kept rows, minus their reproductions).
+  `reevaluated` stays the rule output.
+
+### Reference DB after step 3 (dry-run on a fresh copy, compared with the step-1 baseline)
+
+| | baseline | now |
+|---|---|---|
+| reevaluated findings | 228 | 241 (+13 SUSPECTED_COLLISION, 12 vessels) |
+| priority_event pattern | 121 / 60 | 134 / 66 |
+| kept stored rows | (all deleted) | 8: MOTION_SPEED_MISMATCH 5, MOTION_DIRECTION_MISMATCH 1, SPEED_DROP 1, SPEED_SPIKE 1 |
+| written | 228 | 244 (MOTION_SPEED_MISMATCH 5 instead of 2; 5 reproductions dropped for their kept originals) |
+
+Every other code, pattern and sink count is unchanged. The 13 new
+collisions are the A7 fix exposing what the sparse store does contain. **12
+of them are at the spoofing sink** (57.67 N 32.53 E: spoofed positions of
+different vessels coincide, 75–83 kn "before" the stop). They are B1/B3
+noise for step 6 to remove; fixes inside an interference episode must not
+feed the pair detectors either. The 13th is two pilot boats (type 50) 3 m
+apart at 59.81 N 22.91 E (23.7 → 0 kn), which step 4's service-craft
+exclusion should cover. Because SUSPECTED_COLLISION is a kept code, a real
+run writes these with the `reevaluated` mark, so a later run with step 6
+rules removes them again.
+
+A real run on a throwaway copy kept the 8 kept-code rows byte for byte. A
+second run was a no-op: 244 rows, 0 flag-code updates. Runtime on the
+reference DB is about 9 s.
 
 ## Targets
 
