@@ -80,6 +80,7 @@ import {
   ];
   const STATE_KEY = "ais-scope.view.v1";
   const REVIEW_KEY = "ais-scope.review.v1";
+  const LEGEND_KEY = "ais-scope.legend.v1";
   // Incident cards are collapsed by default so a vessel with a long review
   // history does not push the track lists off the bottom of the sidebar.
   const INCIDENT_PREVIEW = 3;
@@ -114,6 +115,8 @@ import {
     zoomIn: document.getElementById("zoom-in"),
     zoomOut: document.getElementById("zoom-out"),
     resetView: document.getElementById("reset-view"),
+    legendToggle: document.getElementById("legend-toggle"),
+    legendItems: document.getElementById("legend-items"),
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
     vesselSearch: document.getElementById("vessel-search"),
@@ -241,6 +244,36 @@ import {
   }
 
   // --- persistence ----------------------------------------------------------
+  // The legend covers a large part of a phone-sized map, so it starts collapsed
+  // under 700 px until the user opens it; after that their choice is kept.
+  function setLegendOpen(open) {
+    el.legendItems.hidden = !open;
+    el.legendToggle.setAttribute("aria-expanded", String(open));
+    el.legendToggle.title = open ? "Hide map legend" : "Show map legend";
+  }
+
+  function restoreLegend() {
+    let saved = null;
+    try {
+      saved = localStorage.getItem(LEGEND_KEY);
+    } catch (err) {
+      console.warn("could not restore legend state", err);
+    }
+    const open = saved === "open" || (saved !== "closed" &&
+      !window.matchMedia("(max-width: 699px)").matches);
+    setLegendOpen(open);
+  }
+
+  el.legendToggle.addEventListener("click", () => {
+    const open = el.legendItems.hidden;
+    setLegendOpen(open);
+    try {
+      localStorage.setItem(LEGEND_KEY, open ? "open" : "closed");
+    } catch (err) {
+      console.warn("could not save legend state", err);
+    }
+  });
+
   function restoreState() {
     try {
       const saved = JSON.parse(localStorage.getItem(STATE_KEY) || "{}");
@@ -2355,6 +2388,7 @@ import {
 
   // --- boot -----------------------------------------------------------------
   restoreState();
+  restoreLegend();
   updateTimeLabel();
   applyView();
   renderCities();

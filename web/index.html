@@ -96,16 +96,20 @@
             <button id="reset-view" type="button" title="Reset map view" aria-label="Reset map view">Reset</button>
           </div>
 
-          <div class="legend" aria-label="Map legend">
-            <div><span class="key key-vessel"></span> vessel (colour = type)</div>
-            <div><span class="key key-stale"></span> stale position (dimmed type colour)</div>
-            <div><span class="key key-selected"></span> AIS track (selected)</div>
-            <div><span class="key key-point"></span> track point (click for historic fix)</div>
-            <div><span class="key key-flag-track"></span> track with incident</div>
-            <div><span class="key key-reviewed"></span> reviewed track</div>
-            <div><span class="key key-teleport"></span> teleport</div>
-            <div><span class="key key-gap"></span> gap deviation / unobserved gap</div>
-            <div><span class="key key-flag-event"></span> anomalous fix</div>
+          <div class="legend" id="legend" role="group" aria-label="Map legend">
+            <button id="legend-toggle" class="legend-toggle" type="button"
+                    aria-expanded="true" aria-controls="legend-items">Legend</button>
+            <div id="legend-items" class="legend-items">
+              <div><span class="key key-vessel"></span> vessel (colour = type)</div>
+              <div><span class="key key-stale"></span> stale position (dimmed type colour)</div>
+              <div><span class="key key-selected"></span> AIS track (selected)</div>
+              <div><span class="key key-point"></span> track point (click for historic fix)</div>
+              <div><span class="key key-flag-track"></span> track with incident</div>
+              <div><span class="key key-reviewed"></span> reviewed track</div>
+              <div><span class="key key-teleport"></span> teleport</div>
+              <div><span class="key key-gap"></span> gap deviation / unobserved gap</div>
+              <div><span class="key key-flag-event"></span> anomalous fix</div>
+            </div>
           </div>
         </div>
 
