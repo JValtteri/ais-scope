@@ -1,0 +1,38 @@
+{
+  "name": "priority-rendezvous",
+  "kind": "priority",
+  "plan": "Priority 1: rendezvous. Findings A1, A2.",
+  "description": "Two cargo ships meet in open water west of Hanko, 95 km from the nearest harbour. Both slow to about 1 kn and stay 50 m apart for 20 min, then leave on different courses at 10 kn.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000101, "name": "RV ALPHA", "ship_type": 70, "length_m": 90,
+     "lat": 59.6, "lon": 23.05,
+     "legs": [
+       {"min": 30, "to": {"lat": 59.6, "lon": 23.2}, "nav": 0},
+       {"min": 6, "sog": 9, "sog_to": 1, "cog": 90},
+       {"min": 20, "sog": 1, "cog": 90},
+       {"min": 5, "sog": 1, "sog_to": 10, "cog": 90},
+       {"min": 55, "sog": 10, "cog": 90}
+     ]},
+    {"mmsi": 230000102, "name": "RV BRAVO", "ship_type": 70, "length_m": 85,
+     "lat": 59.66, "lon": 23.08,
+     "legs": [
+       {"min": 30, "to": {"lat": 59.60045, "lon": 23.2}, "nav": 0},
+       {"min": 6, "sog": 9, "sog_to": 1, "cog": 90},
+       {"min": 20, "sog": 1, "cog": 90},
+       {"min": 5, "sog": 1, "sog_to": 10, "cog": 90, "cog_to": 0},
+       {"min": 55, "sog": 10, "cog": 0}
+     ]}
+  ],
+  "expect": [
+    {"id": "encounter", "codes": ["ENCOUNTER"], "min": 1, "max": 1,
+     "why": "a rendezvous away from harbour must produce exactly one pair finding",
+     "pending": {"full": "step 4: the encounter rule requires both vessels below 5 kn until they are 500 m apart, so a meeting that ends with a normal departure at 10 kn is never reported",
+                 "live": "step 4: as in full mode; live also needs step 2, because the 32-fix window (about 30 min) cannot hold 15 min alongside plus 45 min of separation"}},
+    {"id": "kind-rendezvous", "codes": ["ENCOUNTER"], "evidence": {"kind": "rendezvous"}, "min": 1,
+     "why": "the finding must say rendezvous (both slow and alongside), not interdiction",
+     "pending": {"*": "step 4: ENCOUNTER evidence has no kind; step 4 adds rendezvous vs interdiction"}},
+    {"id": "not-collision", "codes": ["SUSPECTED_COLLISION"], "max": 0,
+     "why": "a controlled side-by-side meeting is not a collision"}
+  ]
+}

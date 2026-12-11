@@ -1,0 +1,40 @@
+{
+  "name": "priority-interdiction",
+  "kind": "priority",
+  "plan": "Priority 1: interdiction. Findings A1, A2.",
+  "description": "A law-enforcement vessel approaches a cargo ship at 22 kn in open water. The cargo ship slows from 10 kn to a stop; the two lie 55 m apart for 30 min, then the cargo ship resumes its course and the patrol leaves south.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000111, "name": "IN CARGO", "ship_type": 70, "length_m": 110,
+     "lat": 59.55, "lon": 22.95,
+     "legs": [
+       {"min": 30, "to": {"lat": 59.55, "lon": 23.12}, "nav": 0},
+       {"min": 8, "sog": 10, "sog_to": 0, "cog": 90},
+       {"min": 30, "sog": 0, "cog": 90, "hdg": 90},
+       {"min": 6, "sog": 0, "sog_to": 10, "cog": 90},
+       {"min": 60, "sog": 10, "cog": 90}
+     ]},
+    {"mmsi": 230000112, "name": "IN PATROL", "ship_type": 55, "length_m": 50,
+     "lat": 59.3, "lon": 23.142,
+     "legs": [
+       {"min": 34, "to": {"lat": 59.5373, "lon": 23.1419}, "nav": 0},
+       {"min": 4, "sog": 22, "sog_to": 0, "cog": 0},
+       {"min": 30, "sog": 0, "cog": 0, "hdg": 0},
+       {"min": 3, "sog": 0, "sog_to": 8, "cog": 0, "cog_to": 180},
+       {"min": 2, "sog": 8, "sog_to": 20, "cog": 180},
+       {"min": 60, "sog": 20, "cog": 180}
+     ]}
+  ],
+  "expect": [
+    {"id": "encounter", "codes": ["ENCOUNTER"], "min": 1, "max": 1,
+     "why": "one vessel stopping another away from harbour must produce exactly one pair finding",
+     "pending": {"full": "step 4: the encounter rule requires both vessels below 5 kn until they are 500 m apart, so a meeting that ends with a normal departure at 10 kn is never reported",
+                 "live": "step 4: as in full mode; live also needs step 2, because the 32-fix window (about 30 min) cannot hold 15 min alongside plus 45 min of separation"}},
+    {"id": "kind-interdiction", "codes": ["ENCOUNTER"], "evidence": {"kind": "interdiction"}, "min": 1,
+     "why": "the finding must say interdiction (fast approach, other vessel stops), not rendezvous",
+     "pending": {"*": "step 4: ENCOUNTER evidence has no kind; step 4 adds rendezvous vs interdiction"}},
+    {"id": "not-collision", "codes": ["SUSPECTED_COLLISION"], "max": 0,
+     "why": "a controlled stop alongside is not a collision",
+     "pending": {"live": "step 4: live, the patrol's 22 to 0 kn stop 48 m from the cargo ship fires SUSPECTED_COLLISION; the interdiction rule must claim a fast approach that ends alongside (full mode passes only because the collision rule looks at the last 10 min of each track)"}}
+  ]
+}

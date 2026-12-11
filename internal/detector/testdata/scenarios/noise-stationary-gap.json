@@ -1,0 +1,23 @@
+{
+  "name": "noise-stationary-gap",
+  "kind": "noise",
+  "plan": "Noise: overnight gap of a vessel that did not move. Finding B5.",
+  "description": "A small passenger ferry (TEKLA II pattern) arrives at its home pier at 7 kn, reports 0 kn for two minutes, switches AIS off for 13.5 h overnight, and reappears at the same pier before departing at 7 kn. The pier is not in the built-in harbour list.",
+  "start": "2026-03-01T15:00:00Z",
+  "vessels": [
+    {"mmsi": 230000241, "name": "PIER FERRY", "ship_type": 60, "length_m": 20,
+     "lat": 60.2035, "lon": 25.4215,
+     "legs": [
+       {"min": 22, "to": {"lat": 60.1605, "lon": 25.4338}, "nav": 0},
+       {"min": 2, "sog": 0, "cog": 230, "hdg": 231},
+       {"min": 810, "sog": 0, "cog": 230, "hdg": 231, "dark": true},
+       {"min": 2, "sog": 0, "cog": 230, "hdg": 231},
+       {"min": 30, "sog": 7, "cog": 340}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "a vessel that reappears where it stopped has not deviated; GAP_AT_BERTH is the most it may get",
+     "pending": {"full": "step 5: the median SOG of the 5 fixes before and after the gap is still 7 kn, so DarkGap projects 13.5 h at 7 kn and flags GAP_PROJECTION_DEVIATION although the vessel moved 0 m. Live passes only because of finding A6"}}
+  ]
+}

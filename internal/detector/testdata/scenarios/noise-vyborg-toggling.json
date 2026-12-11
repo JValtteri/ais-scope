@@ -1,0 +1,49 @@
+{
+  "name": "noise-vyborg-toggling",
+  "kind": "noise",
+  "plan": "Noise: circle spoofing around Vyborg Bay. Finding B2.",
+  "description": "Two vessels near Vysotsk. One is moored (nav 5) and its reported position runs round a 5.4 km circle centred on 60.475N 27.955E with a spoofed 102.2 kn SOG, reported every 5 min with an occasional 1-min pair (the RATNIK pattern). The other lies at anchor at 60.33N 28.00E and every 2.5 h its position toggles onto the same circle for 20 min (the YORUNGE pattern). Neither leaves the area.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 273000211, "name": "CIRCLE MOORED", "ship_type": 52, "length_m": 25,
+     "lat": 60.5266, "lon": 28.169, "step_s": 300,
+     "legs": [
+       {"min": 170, "sog": 0, "cog": 0, "no_hdg": true, "nav": 5,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 2, "sog": 0, "cog": 0, "no_hdg": true, "step_s": 60,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 170, "sog": 0, "cog": 0, "no_hdg": true,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 2, "sog": 0, "cog": 0, "no_hdg": true, "step_s": 60,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 170, "sog": 0, "cog": 0, "no_hdg": true,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 2, "sog": 0, "cog": 0, "no_hdg": true, "step_s": 60,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 60, "sog": 0, "cog": 0, "no_hdg": true,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}}
+     ]},
+    {"mmsi": 511000212, "name": "TOGGLE ANCHORED", "ship_type": 80, "length_m": 120,
+     "lat": 60.33, "lon": 28.0,
+     "legs": [
+       {"min": 130, "sog": 0.1, "cog": 0, "hdg": 200, "nav": 1},
+       {"min": 20, "sog": 0.1, "cog": 0, "hdg": 200,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 130, "sog": 0.1, "cog": 0, "hdg": 200},
+       {"min": 20, "sog": 0.1, "cog": 0, "hdg": 200,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 130, "sog": 0.1, "cog": 0, "hdg": 200},
+       {"min": 20, "sog": 0.1, "cog": 0, "hdg": 200,
+        "spoof": {"lat": 60.475, "lon": 27.955, "radius_m": 5400, "period_min": 4.2, "sog": 102.2}},
+       {"min": 130, "sog": 0.1, "cog": 0, "hdg": 200}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "circle spoofing must not produce gap, speed or other priority findings"},
+    {"id": "noted-once-per-vessel", "codes": ["TELEPORT", "POSITION_OUTLIER", "INTERFERENCE_EPISODE"],
+     "per_vessel": true, "min": 1, "max": 1,
+     "why": "a vessel that stays inside one interference area gets one episode finding, not one per jump",
+     "pending": {"*": "step 6: the 60 min teleport cooldown reopens after every quiet hour, so each spoofing spell 3 h apart is a new TELEPORT (3 per vessel here; RATNIK has 11 in the reference DB)"}}
+  ]
+}
