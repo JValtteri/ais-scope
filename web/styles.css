@@ -262,6 +262,12 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
 .vessel-list .flags { color: var(--muted); font-size: .78rem; }
 .vessel-list .incident-type { color: var(--warning); font-weight: 600; }
 .vessel-list li.reviewed { opacity: .65; }
+/* Secondary detector codes that belong to the same incident as the title. */
+.code-chip {
+  display: inline-block; padding: 0 .3rem; margin-left: .1rem;
+  border: 1px solid var(--line); border-radius: 3px;
+  color: var(--muted); font-size: .68rem; font-weight: normal; line-height: 1.35;
+}
 .vessel-list li.reviewed .severity { color: var(--muted); }
 .vessel-list li.pending { border-left: 3px solid var(--danger); padding-left: .4rem; }
 .vessel-list li.reviewed { border-left: 3px solid #4f7d6d; padding-left: .4rem; }

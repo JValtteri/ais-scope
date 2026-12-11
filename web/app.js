@@ -6,7 +6,7 @@ import {
 import {
   clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
 } from "./timeline.js";
-import { isHighPriorityIncident } from "./incident-priority.js";
+import { groupIncidents, isHighPriorityIncident } from "./incident-priority.js";
 import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
 import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
 import { cachedProjection } from "./geometry-cache.js";
@@ -864,6 +864,9 @@ import {
   async function loadFlags() {
     return withLoad("incidents", "incidents", async () => {
       const data = await apiOnce("/api/v1/map/flags?limit=100");
+      for (const item of data.items || []) {
+        if (item.anomalies && item.anomalies.length) item.incidents = groupIncidents(item.anomalies);
+      }
       state.flagged = applyReviewStateToFlags(data).items || [];
       await withMapStatus("Rendering flagged tracks…", () => {
         renderFlagged();
@@ -880,24 +883,35 @@ import {
   }
 
   // The API still sends every flag point for map highlighting, but the review
-  // list and timeline show only the first flag of each incident.
+  // list and timeline show one entry per incident, led by its most important
+  // code (loadFlags regroups item.incidents from item.anomalies).
   function incidentsOf(item) {
     if (item.incidents && item.incidents.length) return item.incidents;
-    return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
+    return groupIncidents(item.anomalies);
+  }
+
+  function incidentCodesOf(a) {
+    return [a?.code, ...(a?.related_codes || [])].filter(Boolean);
+  }
+
+  // Secondary codes of one incident, shown as small chips after its title.
+  function relatedCodeChips(a) {
+    return (a?.related_codes || [])
+      .map((code) => ` <span class="code-chip">${h(code)}</span>`).join("");
   }
 
   function incidentCodes(items) {
     const codes = new Set();
     for (const item of items) {
       for (const a of incidentsOf(item)) {
-        if (a?.code) codes.add(a.code);
+        for (const code of incidentCodesOf(a)) codes.add(code);
       }
     }
     return [...codes].sort();
   }
 
   function hasIncidentCode(item, code) {
-    return !code || incidentsOf(item).some((a) => a?.code === code);
+    return !code || incidentsOf(item).some((a) => incidentCodesOf(a).includes(code));
   }
 
   function fillEventTypeOptions(select, codes, current) {
@@ -926,8 +940,7 @@ import {
   // well as filtering keeps the three-card preview stable even if the API
   // ordering changes.
   function sortedIncidents(anomalies) {
-    return anomalies
-      .filter((a) => a.first_in_incident !== false)
+    return groupIncidents(anomalies)
       .sort((a, b) => incidentTime(b) - incidentTime(a));
   }
 
@@ -1476,7 +1489,7 @@ import {
         `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
         `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
         `<span class="flags">${flags.length} incident(s) · latest ` +
-        `<span class="incident-type">${h(latest?.code || "—")}</span> · ` +
+        `<span class="incident-type">${h(latest?.code || "—")}</span>${relatedCodeChips(latest)} · ` +
         `${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
       const choose = () => {
         if (item.mmsi === state.selected && state.track.length) {
@@ -1775,7 +1788,7 @@ import {
         ? (a.related_name ? `${a.related_name} (MMSI ${relatedMMSI})` : `MMSI ${relatedMMSI}`)
         : "";
       li.innerHTML =
-        `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
+        `<span class="code">${h(a.code)}</span>${relatedCodeChips(a)} · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
         (a.reviewed ? ` · <span class="reviewed-label">✓ reviewed</span>` : ` · <span class="severity">pending</span>`) + `<br>` +
         `${h(a.summary)}<br>` +
         (other
