@@ -352,11 +352,38 @@ func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) 
 	if len(fixes) == 0 {
 		return 0, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.PersistBatch(ctx, fixes, nil); err != nil {
 		return 0, err
 	}
+	return len(fixes), nil
+}
+
+// PersistBatch writes fixes and anomalies in one transaction, in order, so a
+// later fix for the same key wins. The live buffer uses it to write one
+// ingest snapshot's flagged traffic with a single commit (one fsync on the
+// SD card) instead of one transaction per fix.
+func (s *Store) PersistBatch(ctx context.Context, fixes []core.Fix, anomalies []core.Anomaly) error {
+	if len(fixes) == 0 && len(anomalies) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
 	defer tx.Rollback()
+	if err := upsertFixesTx(ctx, tx, fixes); err != nil {
+		return err
+	}
+	if err := upsertAnomaliesTx(ctx, tx, anomalies); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertFixesTx(ctx context.Context, tx *sql.Tx, fixes []core.Fix) error {
+	if len(fixes) == 0 {
+		return nil
+	}
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
@@ -369,7 +396,7 @@ ON CONFLICT(mmsi, event_ts) DO UPDATE SET
  raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
  flag_code=excluded.flag_code`)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer stmt.Close()
 	latestStmt, err := tx.PrepareContext(ctx, `
@@ -385,7 +412,7 @@ ON CONFLICT(mmsi) DO UPDATE SET
  flag_code=excluded.flag_code
 WHERE excluded.event_ts >= latest_position.event_ts`)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer latestStmt.Close()
 
@@ -393,7 +420,7 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 	newest := make(map[int64]core.Fix)
 	for _, f := range fixes {
 		if _, err := stmt.ExecContext(ctx, fixArgs(f)...); err != nil {
-			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+			return fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 		if old, ok := newest[f.MMSI]; !ok || !f.EventTS.Before(old.EventTS) {
 			newest[f.MMSI] = f
@@ -401,13 +428,10 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 	}
 	for _, f := range newest {
 		if _, err := latestStmt.ExecContext(ctx, fixArgs(f)...); err != nil {
-			return 0, fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
+			return fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return len(fixes), nil
+	return nil
 }
 
 func fixArgs(f core.Fix) []any {
@@ -487,25 +511,27 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 	if len(anomalies) == 0 {
 		return 0, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.PersistBatch(ctx, nil, anomalies); err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	return len(anomalies), nil
+}
+
+func upsertAnomaliesTx(ctx context.Context, tx *sql.Tx, anomalies []core.Anomaly) error {
+	if len(anomalies) == 0 {
+		return nil
+	}
 	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer stmt.Close()
 	for _, a := range anomalies {
 		if err := insertAnomaly(ctx, stmt, a); err != nil {
-			return 0, err
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return len(anomalies), nil
+	return nil
 }
 
 // FlagCodeUpdate refreshes the flag signature stored alongside a position.

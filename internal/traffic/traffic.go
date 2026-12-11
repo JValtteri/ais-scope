@@ -2,7 +2,7 @@
 //
 // Normal fixes stay in RAM at a 10-minute resolution and are written to disk
 // only on a graceful shutdown. The first flag of an incident is written to disk
-// immediately; repeated flags, and clean fixes on an incident track, use a
+// with its snapshot (one transaction per snapshot, see persist.go); repeated flags, and clean fixes on an incident track, use a
 // five-minute resolution. The newest fix for every track is always kept in RAM
 // so the API can show current positions even when the stored history is
 // deliberately sparse.
@@ -179,6 +179,8 @@ type Buffer struct {
 	replay *replayIndex
 	// vessels caches metadata for replay lookups; it has its own lock.
 	vessels *vesselCache
+	// persist holds flagged traffic waiting to be written; see persist.go.
+	persist persistState
 
 	lastRecorded map[int64]time.Time
 	// savedCode and savedAt describe the most recent fix actually written to
@@ -281,6 +283,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.anomalies = nil
 	b.incidentSeq = 0
 	b.ramBytes = 0
+	b.resetPersistLocked()
 
 	legacy := map[legacyKey]int64{}
 	for _, a := range anomalies {
@@ -401,6 +404,12 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		result.PendingAnomalies += one.PendingAnomalies
 	}
 	result.AffectedMMSI = len(affected)
+	// applyFix only queued the flagged traffic; write it in one transaction
+	// now that the lock is free, and before Prune so new findings protect
+	// their tracks.
+	if err := b.persistQueued(ctx); err != nil {
+		return result, err
+	}
 	// Enforce once per snapshot: sorting all tracks for every fix would make a
 	// large upstream snapshot quadratic. applyFix releases the lock per fix,
 	// so take it again for the shared maps.
@@ -523,11 +532,8 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	case signature != "":
 		if !b.flagged[mmsi] {
 			// The first flag promotes the whole RAM track to disk.
-			promoted := len(b.history[mmsi])
-			if err := b.flushHistoryLocked(ctx, mmsi); err != nil {
-				return result, err
-			}
-			result.PersistedFixes += promoted
+			result.PersistedFixes += len(b.history[mmsi])
+			b.flushHistoryLocked(mmsi)
 			b.flagged[mmsi] = true
 		}
 		// A different flag, a new incident after a clean fix, or five minutes
@@ -535,13 +541,9 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 		// inside the window stays temporary in RAM.
 		save := !hasSaved || signature != b.savedCode[mmsi] || !f.EventTS.Before(savedAt.Add(b.cfg.FlagInterval))
 		if save {
-			if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
-				return result, err
-			}
+			b.queueFixesLocked(f)
 			b.replay.add(f)
-			if err := b.writeAnomaliesLocked(ctx, found); err != nil {
-				return result, err
-			}
+			b.queueAnomaliesLocked(found)
 			b.savedCode[mmsi] = signature
 			b.savedAt[mmsi] = f.EventTS
 			b.lastRecorded[mmsi] = f.EventTS
@@ -556,9 +558,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 		// as repeated flags. Only a *stored* clean fix proves the event stopped,
 		// so a short clean gap keeps the current incident open.
 		if !hasSaved || !f.EventTS.Before(savedAt.Add(b.cfg.FlagInterval)) {
-			if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
-				return result, err
-			}
+			b.queueFixesLocked(f)
 			b.replay.add(f)
 			b.savedCode[mmsi] = ""
 			b.savedAt[mmsi] = f.EventTS
@@ -633,43 +633,19 @@ func cooldownKey(a core.Anomaly) string {
 	}
 }
 
-func (b *Buffer) writeFixesLocked(ctx context.Context, fixes []core.Fix) error {
-	if len(fixes) == 0 {
-		return nil
-	}
-	_, err := b.store.UpsertFixes(ctx, fixes)
-	if err != nil {
-		return fmt.Errorf("persist flagged traffic: %w", err)
-	}
-	return nil
-}
-
-func (b *Buffer) writeAnomaliesLocked(ctx context.Context, anomalies []core.Anomaly) error {
-	if len(anomalies) == 0 {
-		return nil
-	}
-	_, err := b.store.UpsertAnomalies(ctx, anomalies)
-	if err != nil {
-		return fmt.Errorf("persist flag events: %w", err)
-	}
-	return nil
-}
-
-// flushHistoryLocked writes one track's RAM history to disk. It is used when a
-// track first becomes flagged so its incident has the complete preceding track.
-func (b *Buffer) flushHistoryLocked(ctx context.Context, mmsi int64) error {
+// flushHistoryLocked queues one track's RAM history for disk. It is used when
+// a track first becomes flagged so its incident has the complete preceding
+// track.
+func (b *Buffer) flushHistoryLocked(mmsi int64) {
 	fixes := b.history[mmsi]
 	if len(fixes) == 0 {
-		return nil
+		return
 	}
-	if err := b.writeFixesLocked(ctx, fixes); err != nil {
-		return err
-	}
+	b.queueFixesLocked(fixes...)
 	for _, f := range fixes {
 		b.ramBytes -= approxFixBytes(f)
 	}
 	b.history[mmsi] = nil
-	return nil
 }
 
 // enforceLimitLocked drops the oldest normal fixes until the RAM budget is met.
@@ -763,6 +739,10 @@ func (b *Buffer) dropTrackLocked(mmsi int64) {
 // Flush writes every remaining RAM fix and flag result to disk. Called on a
 // graceful shutdown and after a one-shot ingest.
 func (b *Buffer) Flush(ctx context.Context) (int, error) {
+	// Queued flagged traffic goes first so a newer RAM copy of a fix wins.
+	if err := b.persistQueued(ctx); err != nil {
+		return 0, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -818,14 +798,15 @@ func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limi
 	// enough: the newest n of the union can only come from those subsets.
 	// Loading the entire history and sorting it per request was the main cost
 	// of the map/flags endpoint on small servers.
-	stored, err := b.store.Fixes(ctx, mmsi, from, to, n)
-	if err != nil {
-		return nil, err
-	}
+	//
+	// RAM is read before SQLite: a fix moving from the persist queue to disk
+	// is then always seen in one of the two.
 	b.mu.RLock()
 	history := b.history[mmsi]
-	live := make([]core.Fix, 0, len(history)+1)
+	unsaved := b.unsavedFixesLocked(mmsi)
+	live := make([]core.Fix, 0, len(history)+len(unsaved)+1)
 	live = append(live, history...)
+	live = append(live, unsaved...)
 	if f, ok := b.latest[mmsi]; ok {
 		live = append(live, f)
 	}
@@ -834,6 +815,10 @@ func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limi
 		live = live[len(live)-n:]
 	}
 	b.mu.RUnlock()
+	stored, err := b.store.Fixes(ctx, mmsi, from, to, n)
+	if err != nil {
+		return nil, err
+	}
 	merged := mergeFixes(stored, live)
 	merged = filterFixes(merged, from, to)
 	if len(merged) > n {
@@ -996,13 +981,14 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	// Over-fetch slightly so merged/deduplicated rows can still fill the cap.
 	// The store already applies ORDER BY started_at DESC LIMIT.
 	fetch := n * 2
+	// RAM first, as in Fixes, so a queued anomaly is never missed.
+	b.mu.RLock()
+	pending := append(b.unsavedAnomaliesLocked(), b.anomalies...)
+	b.mu.RUnlock()
 	stored, err := b.store.Anomalies(ctx, from, to, fetch)
 	if err != nil {
 		return nil, err
 	}
-	b.mu.RLock()
-	pending := append([]core.Anomaly{}, b.anomalies...)
-	b.mu.RUnlock()
 	sort.Slice(pending, func(i, j int) bool {
 		return pending[i].StartedAt.Before(pending[j].StartedAt)
 	})
