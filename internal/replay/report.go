@@ -37,14 +37,19 @@ func IsPriorityCode(code string) bool {
 // Report is the machine-readable summary printed by
 // `reevaluate -report=json`. Stored describes the anomaly table as it is now
 // (the baseline); Reevaluated describes what the current rules produce from
-// the stored positions. With -dry-run the table is left untouched, so two
-// runs of different rule versions on the same copy can be compared.
+// the stored positions; Written describes the table re-evaluation writes:
+// Reevaluated plus the Kept stored live findings with a KeptCodes code. With
+// -dry-run the table is left untouched, so two runs of different rule
+// versions on the same copy can be compared.
 type Report struct {
-	DryRun      bool   `json:"dry_run"`
-	Vessels     int    `json:"vessels"`
-	Fixes       int    `json:"fixes"`
-	Stored      Counts `json:"stored"`
-	Reevaluated Counts `json:"reevaluated"`
+	DryRun      bool     `json:"dry_run"`
+	Vessels     int      `json:"vessels"`
+	Fixes       int      `json:"fixes"`
+	KeptCodes   []string `json:"kept_codes"`
+	Kept        int      `json:"kept"`
+	Stored      Counts   `json:"stored"`
+	Reevaluated Counts   `json:"reevaluated"`
+	Written     Counts   `json:"written"`
 }
 
 // Counts summarises one set of findings.
@@ -107,15 +112,18 @@ const (
 	reportPlaceRound = 1e2
 )
 
-// NewReport builds a report from the stored anomaly table and the
-// re-evaluated findings.
-func NewReport(res Result, stored, reevaluated []core.Anomaly, vessels map[int64]core.Vessel) Report {
+// NewReport builds a report from the stored anomaly table, the re-evaluated
+// findings and the set that re-evaluation writes.
+func NewReport(res Result, stored, reevaluated, written []core.Anomaly, vessels map[int64]core.Vessel) Report {
 	return Report{
 		DryRun:      res.DryRun,
 		Vessels:     res.Vessels,
 		Fixes:       res.Fixes,
+		KeptCodes:   append([]string(nil), KeptCodes...),
+		Kept:        res.Kept,
 		Stored:      Count(stored, vessels),
 		Reevaluated: Count(reevaluated, vessels),
+		Written:     Count(written, vessels),
 	}
 }
 

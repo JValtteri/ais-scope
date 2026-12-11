@@ -42,9 +42,14 @@ type Options struct {
 }
 
 type Result struct {
-	Vessels   int
-	Fixes     int
-	Findings  int
+	Vessels int
+	Fixes   int
+	// Findings counts the rows the anomaly table holds afterwards (or would
+	// hold, with DryRun): the re-evaluated findings plus Kept.
+	Findings int
+	// Kept counts stored live findings with a KeptCodes code that were kept
+	// unchanged because their detectors cannot reproduce them.
+	Kept      int
 	Replaced  int
 	FlagCodes int
 	DryRun    bool
@@ -54,7 +59,9 @@ type Result struct {
 // Run re-evaluates every stored vessel track with the current detector set and
 // replaces the anomaly table with the result. The detectors are pure functions
 // of a complete track, so replaying the whole history does not need the RAM
-// window the live ingester uses.
+// window the live ingester uses. Replacement is additive for KeptCodes: a
+// live finding whose detector needs denser fixes than are stored is kept, so
+// re-evaluation never deletes what it cannot reproduce.
 func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (Result, error) {
 	var result Result
 	if opts.MaxFixes <= 0 {
@@ -106,23 +113,28 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	if err != nil {
 		return result, fmt.Errorf("load vessel metadata: %w", err)
 	}
-	findings := evaluate(tracks, ids, vessels, report, totalFixes)
-	findings, flagCodes := assignIncidents(tracks, findings, nextID)
+	stored, err := st.Anomalies(ctx, time.Time{}, time.Time{}, math.MaxInt32)
+	if err != nil {
+		return result, fmt.Errorf("load stored anomalies: %w", err)
+	}
+	findings := markReevaluated(evaluate(tracks, ids, vessels, report, totalFixes))
+	kept := keptFindings(stored)
+	written, flagCodes := assignIncidents(tracks, mergeKept(findings, kept), nextID)
 
-	result.Findings = len(findings)
+	result.Findings = len(written)
+	result.Kept = len(kept)
 	result.FlagCodes = len(flagCodes)
 	if opts.Report {
-		stored, err := st.Anomalies(ctx, time.Time{}, time.Time{}, math.MaxInt32)
-		if err != nil {
-			return result, fmt.Errorf("load stored anomalies: %w", err)
-		}
-		rep := NewReport(result, stored, findings, vessels)
+		// The rule output gets its own incident numbering, as if nothing had
+		// been kept, so it can be compared with other rule versions.
+		evaluated, _ := assignIncidents(tracks, append([]core.Anomaly(nil), findings...), nextID)
+		rep := NewReport(result, stored, evaluated, written, vessels)
 		result.Report = &rep
 	}
 	if opts.DryRun {
 		return result, nil
 	}
-	n, err := st.ReplaceIncidents(ctx, findings, flagCodes)
+	n, err := st.ReplaceIncidents(ctx, written, flagCodes)
 	if err != nil {
 		return result, fmt.Errorf("replace incidents: %w", err)
 	}
@@ -302,6 +314,14 @@ func assignIncidents(tracks map[int64][]core.Fix, findings []core.Anomaly, nextI
 					MMSI: mmsi, EventTS: fix.EventTS, Code: flagCode,
 				})
 			}
+		}
+	}
+	// A kept live finding can end on a fix that was never stored. It still
+	// needs an incident of its own.
+	for i := range findings {
+		if findings[i].IncidentID == 0 {
+			nextID++
+			findings[i].IncidentID = nextID
 		}
 	}
 	return findings, updates

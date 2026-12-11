@@ -277,8 +277,8 @@ func reevaluate(args []string) error {
 	if result.DryRun {
 		action = "would replace"
 	}
-	log.Printf("reevaluation complete: %d vessels, %d positions, %d findings %s %d stored anomalies, %d flag codes updated",
-		result.Vessels, result.Fixes, result.Findings, action, result.Replaced, result.FlagCodes)
+	log.Printf("reevaluation complete: %d vessels, %d positions, %d findings (%d live findings kept) %s %d stored anomalies, %d flag codes updated",
+		result.Vessels, result.Fixes, result.Findings, result.Kept, action, result.Replaced, result.FlagCodes)
 	if result.Report != nil {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
