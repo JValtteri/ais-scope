@@ -61,5 +61,6 @@ run_browser_test vessel-loader.test.html "replay snapshot loader checks"
 run_browser_test geometry-cache.test.html "projected geometry cache checks"
 run_browser_test loading-status.test.html "loading and throttle indicator checks"
 run_browser_test incident-priority.test.html "incident priority, ranking and vessel order checks"
+run_browser_test map-clarity.test.html "jump stub and incident cluster checks"
 
-echo "OK: alignment, hit testing, track-section rendering, replay timeline/loader, geometry-cache, loading-status, incident-priority and vessel-order checks passed"
+echo "OK: alignment, hit testing, track-section rendering, replay timeline/loader, geometry-cache, loading-status, incident-priority, vessel-order and map-clarity checks passed"

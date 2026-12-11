@@ -2053,6 +2053,13 @@ import {
       centerOn(pick.point);
       return;
     }
+    if (pick.kind === "cluster") {
+      // Zoom onto the grouped markers; the cluster splits at the new level.
+      const b = pick.bounds;
+      const spread = Math.max(b.maxX - b.minX, (b.maxY - b.minY) * W / H) * 1.6;
+      focusProjected(pick, Math.min(state.view.w / 2.5, Math.max(spread, MIN_VIEW_W)));
+      return;
+    }
     if (pick.kind === "incident") {
       selectVessel(pick.mmsi, false).then((detail) => {
         if (!detail) return;
