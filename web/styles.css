@@ -292,7 +292,18 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
   background: var(--panel); color: var(--text); border: 1px solid var(--line);
   border-radius: 5px; font: inherit; font-size: .78rem;
 }
+.list-filter-row { display: flex; align-items: flex-end; }
+.list-filter-row .list-filter { flex: 1 1 auto; min-width: 0; }
+.list-filter-row .list-sort { flex: 0 0 7.5rem; padding-left: 0; }
 .vessel-list, .anomaly-list { list-style: none; margin: 0; padding: 0; }
+.vessel-list li.list-group-head {
+  position: sticky; top: 0; z-index: 1; cursor: default; border-radius: 0;
+  padding: .3rem .5rem; background: var(--bg, #0b1220); color: var(--muted);
+  font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+}
+.vessel-list li.list-group-head:hover { background: var(--bg, #0b1220); }
+.list-group-head .count { color: var(--text); }
+.list-group-head .muted { font-weight: 400; text-transform: none; letter-spacing: 0; }
 .vessel-list li { padding: .4rem .5rem; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 4px; }
 .vessel-list li:hover, .vessel-list li.selected { background: var(--panel-2); }
 .vessel-list .mmsi { color: var(--muted); font-variant-numeric: tabular-nums; }

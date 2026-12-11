@@ -79,6 +79,7 @@
             </label>
           </div>
           <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>
+          <label class="check" title="Tugs, pilot and other service craft, leisure and fishing boats moving under 0.5 kn"><input id="filter-small-craft" type="checkbox"> Hide stationary small craft</label>
           <div class="menu-actions">
             <button id="filter-reset" type="button">Reset filters</button>
             <button id="filter-close" type="button">Done</button>
@@ -167,9 +168,18 @@
                     aria-selected="false" aria-controls="panel-thresholds" tabindex="-1">Thresholds</button>
           </div>
           <div id="panel-vessels" role="tabpanel" aria-labelledby="tab-vessels">
-            <label class="list-filter">Search vessels
-              <input id="vessel-search" type="search" placeholder="Name or MMSI">
-            </label>
+            <div class="list-filter-row">
+              <label class="list-filter">Search vessels
+                <input id="vessel-search" type="search" placeholder="Name or MMSI">
+              </label>
+              <label class="list-filter list-sort">Sort by
+                <select id="vessel-sort">
+                  <option value="last-seen">Last seen</option>
+                  <option value="speed">Speed</option>
+                  <option value="name">Name</option>
+                </select>
+              </label>
+            </div>
             <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>

@@ -6,7 +6,12 @@ import {
 import {
   clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
 } from "./timeline.js";
-import { groupIncidents, isHighPriorityIncident } from "./incident-priority.js";
+import {
+  groupByFamily, groupIncidents, isHighPriorityIncident, leadIncident, rankFlagged,
+} from "./incident-priority.js";
+import {
+  DEFAULT_VESSEL_SORT, isStationarySmallCraft, normalizeVesselSort, sortVessels,
+} from "./vessel-order.js";
 import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
 import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
 import { cachedProjection } from "./geometry-cache.js";
@@ -124,6 +129,7 @@ import {
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
     vesselSearch: document.getElementById("vessel-search"),
+    vesselSort: document.getElementById("vessel-sort"),
     flaggedCount: document.getElementById("flagged-count"),
     flaggedCountLow: document.getElementById("flagged-count-low"),
     flaggedList: document.getElementById("flagged-list"),
@@ -158,6 +164,7 @@ import {
     filterSpeed: document.getElementById("filter-speed"),
     filterMaxAge: document.getElementById("filter-max-age"),
     filterFlagged: document.getElementById("filter-flagged"),
+    filterSmallCraft: document.getElementById("filter-small-craft"),
     filterReset: document.getElementById("filter-reset"),
     filterClose: document.getElementById("filter-close"),
     aboutToggle: document.getElementById("about-toggle"),
@@ -182,10 +189,12 @@ import {
     dataVersion: null,
     highlighted: null,
     activeTab: "vessels",
+    vesselSort: DEFAULT_VESSEL_SORT,
     incidentsExpanded: false,
     filters: {
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
       flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
+      hideSmallCraft: false,
     },
     playback: null,
     debounce: null,
@@ -286,6 +295,7 @@ import {
         if (w > 0 && h > 0) state.view = { x, y, w, h };
       }
       if (Number.isFinite(saved.selected)) state.selected = saved.selected;
+      state.vesselSort = normalizeVesselSort(saved.vesselSort);
       if (Number.isFinite(saved.slider)) {
         el.slider.value = String(Math.max(0, Math.min(1000, saved.slider)));
       }
@@ -301,6 +311,7 @@ import {
         view: [state.view.x, state.view.y, state.view.w, state.view.h],
         selected: state.selected,
         slider: Number(el.slider.value),
+        vesselSort: state.vesselSort,
       }));
     } catch (err) {
       console.warn("could not save map state", err);
@@ -1148,6 +1159,7 @@ import {
       if (f.maxAgeMin !== null &&
           !(Number.isFinite(v.stale_s) && v.stale_s <= f.maxAgeMin * 60)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
+      if (f.hideSmallCraft && v.mmsi !== state.selected && isStationarySmallCraft(v)) return false;
       return true;
     });
   }
@@ -1378,9 +1390,9 @@ import {
   // menu query instead.
   function renderVesselList(vessels = filteredVessels()) {
     const query = state.filters.vesselQuery.trim().toLowerCase();
-    const shown = query
+    const shown = sortVessels(query
       ? vessels.filter((v) => `${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query))
-      : vessels;
+      : vessels, state.vesselSort);
     const loading = loadStatus.isPending("ships") && !state.vessels.length;
     el.vesselCount.textContent = loading ? "…" : String(shown.length);
     el.vesselCount.title = loading
@@ -1492,7 +1504,9 @@ import {
   // A track with any high-priority incident belongs in the high tab; the lower
   // tab keeps tracks whose incidents are all low priority. That way each vessel
   // appears once, under its most important finding. Each panel has its own event
-  // type dropdown so a reviewer can narrow the two lists independently.
+  // type dropdown so a reviewer can narrow the two lists independently. Both
+  // lists are ranked by significance (or severity) and recency; the lower one
+  // is also grouped by detector family (incident-priority.js).
   function renderFlaggedList() {
     const visible = filteredFlagged();
     const groups = {
@@ -1504,8 +1518,10 @@ import {
     state.filters.eventTypeLow = fillEventTypeOptions(
       el.flaggedTypeLow, incidentCodes(groups["flagged-low"]), state.filters.eventTypeLow);
     const shown = {
-      flagged: groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)),
-      "flagged-low": groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)),
+      flagged: rankFlagged(
+        groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)), incidentsOf),
+      "flagged-low": rankFlagged(
+        groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)), incidentsOf),
     };
     const loading = loadStatus.isPending("incidents") && !state.flagged.length;
     for (const [tab, countEl] of [["flagged", el.flaggedCount], ["flagged-low", el.flaggedCountLow]]) {
@@ -1516,10 +1532,10 @@ import {
     el.flaggedList.setAttribute("aria-busy", String(loading));
     el.flaggedListLow.setAttribute("aria-busy", String(loading));
     renderFlaggedPanel(el.flaggedList, shown.flagged, "high");
-    renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower");
+    renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower", true);
   }
 
-  function renderFlaggedPanel(list, items, priority) {
+  function renderFlaggedPanel(list, items, priority, byFamily = false) {
     list.replaceChildren();
     if (!items.length) {
       const empty = document.createElement("li");
@@ -1534,46 +1550,61 @@ import {
       list.append(empty);
       return;
     }
-    const ordered = [...items].sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
-    for (const item of ordered) {
-      const flags = sortedIncidents(incidentsOf(item));
-      const latest = flags[0];
-      const li = document.createElement("li");
-      li.tabIndex = 0;
-      li.className = `${item.reviewed ? "reviewed" : "pending"}${item.mmsi === state.selected ? " selected" : ""}`;
-      li.innerHTML =
-        `<span class="severity">sev ${h(item.max_severity ?? "—")}</span> · ` +
-        (item.reviewed
-          ? `<span class="reviewed-label">✓ reviewed</span>`
-          : `<span class="severity">pending review</span>`) + `<br>` +
-        `<span class="flag">${h(item.flag_emoji)}</span> ` +
-        `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
-        `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
-        `<span class="flags">${flags.length} incident(s) · latest ` +
-        `<span class="incident-type">${h(latest?.code || "—")}</span>${relatedCodeChips(latest)} · ` +
-        `${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
-      const choose = () => {
-        if (item.mmsi === state.selected && state.track.length) {
-          if (latest) {
-            state.highlighted = { ...latest, mmsi: item.mmsi };
-            renderTrack();
-            focusIncident(latest);
-          } else {
-            fitTrack();
-          }
-          return;
-        }
-        selectFlagged(item, latest).catch((err) => console.warn("flagged track selection failed", err));
-      };
-      li.addEventListener("click", choose);
-      li.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          choose();
-        }
-      });
-      list.append(li);
+    const sections = byFamily ? groupByFamily(items, incidentsOf) : [{ items }];
+    for (const section of sections) {
+      if (section.label) {
+        const head = document.createElement("li");
+        head.className = "list-group-head";
+        const pending = section.items.filter((item) => !item.reviewed).length;
+        head.innerHTML = `${h(section.label)} <span class="count">${section.items.length}</span>` +
+          (pending !== section.items.length ? ` <span class="muted">${pending} pending</span>` : "");
+        list.append(head);
+      }
+      for (const item of section.items) list.append(flaggedRow(item));
     }
+  }
+
+  function flaggedRow(item) {
+    const incidents = incidentsOf(item);
+    const lead = leadIncident(incidents);
+    const significance = Number.isFinite(lead?.significance) ? lead.significance : null;
+    const li = document.createElement("li");
+    li.tabIndex = 0;
+    li.className = `${item.reviewed ? "reviewed" : "pending"}${item.mmsi === state.selected ? " selected" : ""}`;
+    li.innerHTML =
+      (significance !== null
+        ? `<span class="severity">sig ${h(significance)}</span> · `
+        : `<span class="severity">sev ${h(item.max_severity ?? "—")}</span> · `) +
+      (item.reviewed
+        ? `<span class="reviewed-label">✓ reviewed</span>`
+        : `<span class="severity">pending review</span>`) + `<br>` +
+      `<span class="flag">${h(item.flag_emoji)}</span> ` +
+      `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
+      `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
+      `<span class="flags">${incidents.length} incident(s) · top ` +
+      `<span class="incident-type">${h(lead?.code || "—")}</span>${relatedCodeChips(lead)} · ` +
+      `${h(fmtTime(lead?.ended_at || lead?.started_at))}</span>`;
+    const choose = () => {
+      if (item.mmsi === state.selected && state.track.length) {
+        if (lead) {
+          state.highlighted = { ...lead, mmsi: item.mmsi };
+          renderTrack();
+          focusIncident(lead);
+        } else {
+          fitTrack();
+        }
+        return;
+      }
+      selectFlagged(item, lead).catch((err) => console.warn("flagged track selection failed", err));
+    };
+    li.addEventListener("click", choose);
+    li.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        choose();
+      }
+    });
+    return li;
   }
 
   function markReviewed(mmsi) {
@@ -2301,6 +2332,7 @@ import {
     state.filters = {
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
       flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
+      hideSmallCraft: false,
     };
     el.filterQuery.value = "";
     el.vesselSearch.value = "";
@@ -2309,6 +2341,7 @@ import {
     el.filterSpeed.value = "";
     syncMaxAgeSelect();
     el.filterFlagged.checked = false;
+    el.filterSmallCraft.checked = false;
     refreshFilterOptions();
     applyFilters();
   });
@@ -2350,6 +2383,15 @@ import {
   el.filterFlagged.addEventListener("change", () => {
     state.filters.flaggedOnly = el.filterFlagged.checked;
     applyFilters();
+  });
+  el.filterSmallCraft.addEventListener("change", () => {
+    state.filters.hideSmallCraft = el.filterSmallCraft.checked;
+    applyFilters();
+  });
+  el.vesselSort.addEventListener("change", () => {
+    state.vesselSort = normalizeVesselSort(el.vesselSort.value);
+    saveState();
+    renderVesselList();
   });
 
   // --- phone bottom sheet ---------------------------------------------------
@@ -2445,6 +2487,7 @@ import {
 
   // --- boot -----------------------------------------------------------------
   restoreState();
+  el.vesselSort.value = state.vesselSort;
   restoreLegend();
   updateTimeLabel();
   applyView();

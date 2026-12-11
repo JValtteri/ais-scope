@@ -100,9 +100,11 @@
         "single-day ticks should not carry a date");
     });
 
-    check("motion speed mismatch belongs to the lower-priority tab", () => {
-      assert(isHighPriorityIncident({ code: "MOTION_DIRECTION_MISMATCH" }),
-        "direction mismatch should stay high priority");
+    // Motion mismatches are an interference signature; both go to the lower
+    // tab (mapping in incident-priority.js, fuller checks in its own test).
+    check("motion mismatches belong to the lower-priority tab", () => {
+      assert(!isHighPriorityIncident({ code: "MOTION_DIRECTION_MISMATCH" }),
+        "direction mismatch must be lower priority");
       assert(!isHighPriorityIncident({ code: "MOTION_SPEED_MISMATCH" }),
         "speed mismatch must be lower priority");
       assert(isHighPriorityIncident({ code: "SUSPECTED_COLLISION" }),
