@@ -86,11 +86,66 @@ Distinct-bucket playback is measured at two levels:
 |---|---|---|---|---|---|
 | Step 1 baseline, 2026-12-12 | x86 (Ryzen 3 4450U) | 11.4 ms/bucket, worst 23 ms | 36.7 ms/bucket, worst 95 ms | 138×200, 62×429; p50 70 ms, p90 94 ms, p99 151 ms; WAL grew to 4.4 MB | 66×200, 134×429; p50 0.6 ms (429s), p90 67 ms, max 127 ms |
 | Step 2 (replay index), 2026-12-12 | x86 (Ryzen 3 4450U) | 0.40–0.45 ms/bucket, worst 2.4 ms | 0.90 ms/bucket, worst 8.6 ms | 138×200, 62×429; p50 27 ms, p90 35 ms, p99 44 ms; WAL unchanged | 61×200, 139×429; p50 0.8 ms (429s), p90 26 ms, max 30 ms; WAL unchanged |
-| Steps 1–2 | Pi 3B+ | not measured yet | | | |
+| Step 3 (batched frames), 2026-12-12 | x86 (Ryzen 3 4450U) | — | — | `--frames`: 18 requests (10 frames + 8 health), 0×429, 0 stalls; frames p50 52 ms, p95 84 ms; 308 KB gzip per 20-frame batch | `--frames --no-pace`: 10×200; p50 62 ms, max 80 ms |
+| Steps 1–3 | Pi 3B+ | not measured yet | | | |
 
 After step 2 the HTTP time is mostly JSON encoding and gzip of the
 ~1,000-vessel, 18-field payload (P9, step 3). The 429 share is unchanged
 because the rate limiter is step 4.
+
+### Step 3 notes
+
+- Endpoints (`internal/api/replay.go`):
+  `GET /api/v1/replay/frames?from=&to=&step=<ms>[&bbox=][&limit=]` returns
+  frames at `from, from+step, … ≤ to`, plus `to` itself when it is off the
+  grid. Each frame is `{"t": <ms>, "mmsi": [], "lon": [], "lat": [], "cog": [],
+  "sog": [], "heading": [], "age": []}`, sorted by MMSI; lon/lat have 5
+  decimals, motion 1 decimal or null, age is whole seconds. Each frame holds
+  exactly the fixes `/vessels?t=` returns (`TestReplayFramesMatchPerBucketVessels`).
+  Caps: 32 frames and 40,000 entries per response, cut after a whole frame,
+  with `truncated` and `next`. `limit` is per frame, as on `/vessels`.
+  `GET /api/v1/replay/vessels?mmsi=a,b,…` (≤ 1,000) returns the metadata
+  fields of a `/vessels` item, served from the traffic metadata cache. Both
+  go through the response cache/ETag and the heavy-endpoint semaphore.
+  `traffic.Buffer.Frames` answers all index-covered frames under one read
+  lock; the current time and pre-horizon times fall back to `Latest`.
+- The response cache now gzips at `BestSpeed`: a 750 KB frames batch took
+  ~40 ms at the default level and ~8 ms at level 1, for ~11 % more bytes.
+  This also applies to `/map/flags`.
+- Client (`web/replay-frames.js`, `createBatchPrefetcher` in
+  `web/vessel-loader.js`, `createPlaybackClock` in `web/replay-clock.js`):
+  the frame grid is the existing 200-bucket snapshot grid; batches are 20
+  frames (the last one also carries the newest fix), so the full range is 10
+  requests. The batch under the playhead and two ahead are kept loaded, one
+  request at a time; a failed batch is retried after 1 s. Frames are kept
+  across playbacks while the stored range is unchanged. If the playhead
+  reaches unloaded frames the clock pauses ("buffering") and resumes at the
+  same rate. Metadata is seeded from every `/vessels` response and fetched in
+  chunks of 500 for MMSIs never seen; vessels without metadata yet render
+  with placeholders.
+- Interpolation is by fix time, not frame time; course and heading turn the
+  short way. Two fixes more than `max(30 min, 2 × step)` apart (42 min on
+  the reference range) are drawn as a jump at the newer fix's time, so an
+  AIS gap never looks like continuous motion. A vessel missing from the next
+  frame stays at its last fix until that frame; one that is new appears at
+  its first fix time. `stale_s` is measured from the newest real fix at or
+  before the playhead.
+- The map redraws every animation frame during playback; the sidebar list
+  refreshes at most every 500 ms. Pausing keeps the interpolated positions;
+  seeking while paused uses the single-snapshot `/vessels` path as before;
+  the end of playback hands over to a `/vessels` snapshot.
+- The clock exposes `setSpeed(speed, now)` (0.25–8×, keeps the playhead) and
+  `pause`/`resume`. `app.js` wraps it as `setPlaybackSpeed()` and, until a
+  control exists, `window.aisScopePlayback.setSpeed()`. The speed is kept
+  across plays.
+- Real UI, headless Chromium over CDP (40 s playback of the full range from
+  0): 19 API requests in total: 10 `/replay/frames` (all 200, 45–80 ms),
+  8 `/health` polls, 1 final `/vessels`; 0 metadata requests (the boot
+  snapshot covered every MMSI); no 429s. Before: 200 `/vessels` requests,
+  62 of them 429.
+- Not done: delta encoding between frames (35 % of entries repeat the
+  previous frame's fix; gzip already removes much of that), and the final
+  frame at the newest fix still goes through the SQLite `Latest` path.
 
 ### Step 2 notes
 
