@@ -173,15 +173,17 @@ func ParseVessels(data []byte, source string, now time.Time) ([]core.Vessel, err
 			UpdatedAt:   now.UTC(),
 			Source:      source,
 		}
-		// AIS draught and dimensions are reported in decimetres.
+		// AIS (ITU-R M.1371 message 5) reports draught in 1/10 m but the
+		// reference-point distances A-D in whole metres, and Digitraffic
+		// passes both through unscaled.
 		if row.Draught > 0 {
 			v.DraughtM = core.Ptr(row.Draught / 10)
 		}
 		if row.ReferencePointA+row.ReferencePointB > 0 {
-			v.LengthM = core.Ptr((row.ReferencePointA + row.ReferencePointB) / 10)
+			v.LengthM = core.Ptr(row.ReferencePointA + row.ReferencePointB)
 		}
 		if row.ReferencePointC+row.ReferencePointD > 0 {
-			v.BeamM = core.Ptr((row.ReferencePointC + row.ReferencePointD) / 10)
+			v.BeamM = core.Ptr(row.ReferencePointC + row.ReferencePointD)
 		}
 		out = append(out, v)
 	}

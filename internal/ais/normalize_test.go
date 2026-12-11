@@ -111,6 +111,15 @@ func TestParseVesselsFixtureAndMID(t *testing.T) {
 	if len(vessels) != 40 {
 		t.Fatalf("got %d vessels, want 40", len(vessels))
 	}
+	// The recorded snapshot: KATJA (IMO 9454838) is a 115 m x 14 m cargo
+	// ship with 6.6 m draught (A=101 B=14 C=8 D=6 draught=66).
+	for _, v := range vessels {
+		if v.MMSI == 304134000 {
+			if deref(v.LengthM) != 115 || deref(v.BeamM) != 14 || deref(v.DraughtM) != 6.6 {
+				t.Fatalf("KATJA dimensions: length %v beam %v draught %v", deref(v.LengthM), deref(v.BeamM), deref(v.DraughtM))
+			}
+		}
+	}
 	foundFI := false
 	for _, v := range vessels {
 		if v.MMSI/1000000 == 230 {
@@ -124,14 +133,21 @@ func TestParseVesselsFixtureAndMID(t *testing.T) {
 		t.Fatal("fixture should contain at least one Finnish MMSI")
 	}
 
-	// AIS dimensions and draught are decimetres in the source.
+	// AIS draught is in decimetres, the reference points in metres.
 	synthetic := []byte(`[{"mmsi":230123456,"name":"TEST","referencePointA":100,"referencePointB":80,"referencePointC":20,"referencePointD":10,"draught":65,"timestamp":1}]`)
 	parsed, err := ParseVessels(synthetic, SourceName, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	v := parsed[0]
-	if v.LengthM == nil || *v.LengthM != 18 || v.BeamM == nil || *v.BeamM != 3 || v.DraughtM == nil || *v.DraughtM != 6.5 {
-		t.Fatalf("decimetre conversion failed: %+v", v)
+	if v.LengthM == nil || *v.LengthM != 180 || v.BeamM == nil || *v.BeamM != 30 || v.DraughtM == nil || *v.DraughtM != 6.5 {
+		t.Fatalf("unit conversion failed: length %v beam %v draught %v", deref(v.LengthM), deref(v.BeamM), deref(v.DraughtM))
 	}
+}
+
+func deref(p *float64) float64 {
+	if p == nil {
+		return -1
+	}
+	return *p
 }
