@@ -132,8 +132,11 @@ prints a progress indicator with object count, percent complete, and ETA. Use
 
 API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
-`/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response). The API is read-only: a client
+`/api/v1/anomalies`, `/api/v1/map/flags` (flagged tracks and event
+geometry for the map, in one bounded response), and for replay playback
+`/api/v1/replay/frames?from=&to=&step=` (up to 32 time frames per request as
+column arrays) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
+vessel). The API is read-only: a client
 cannot modify the database, so no auth layer is needed in this offline, read-only app.
 API requests are limited per client IP (60-request burst, then 2/s) and
 expensive map queries are capped at four concurrent requests; health checks use

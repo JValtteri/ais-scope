@@ -89,6 +89,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.cached(s.heavyOnly(s.track)))
 	mux.HandleFunc("GET /api/v1/anomalies", s.cached(s.heavyOnly(s.anomalies)))
 	mux.HandleFunc("GET /api/v1/map/flags", s.cached(s.heavyOnly(s.flags)))
+	mux.HandleFunc("GET /api/v1/replay/frames", s.cached(s.heavyOnly(s.replayFrames)))
+	mux.HandleFunc("GET /api/v1/replay/vessels", s.cached(s.heavyOnly(s.replayVessels)))
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}

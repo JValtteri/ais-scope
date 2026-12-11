@@ -127,10 +127,12 @@ func (s *Server) cached(next http.HandlerFunc) http.HandlerFunc {
 		payload := capture.body.Bytes()
 		header := capture.header.Clone()
 		// Cache the compressed bytes too: re-gzipping a multi-megabyte flag
-		// payload on every poll is expensive on a small ARM core.
+		// payload on every poll is expensive on a small ARM core. BestSpeed
+		// is ~5x faster than the default level for ~10 % more bytes, which is
+		// the right trade on a Pi serving a LAN (replay frames, map flags).
 		if acceptsGzip(r) && len(payload) >= gzipMinBytes {
 			var buf bytes.Buffer
-			gz := gzip.NewWriter(&buf)
+			gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 			if _, err := gz.Write(payload); err == nil {
 				if err := gz.Close(); err == nil {
 					payload = buf.Bytes()
