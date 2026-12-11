@@ -66,6 +66,27 @@ on 32-bit ARM with an SD card is typically 10–20× slower than these figures.
     x86, no SQLite writes during playback, and zero 429s in the playback
     simulation.
 
+## Measurements
+
+Distinct-bucket playback is measured at two levels:
+
+- Go: `go test ./internal/traffic -run Playback -bench Playback -benchtime 3x`
+  plays 200 distinct buckets through `Buffer.Latest` (the `/api/v1/vessels`
+  path). `TestPlaybackDistinctBucketsBudget` guards the average per bucket.
+  `BenchmarkPlaybackReferenceDB` runs the same playback over a real database
+  when `AIS_SCOPE_BENCH_DB` points at one; it copies the file to a temporary
+  directory first.
+- HTTP: `scripts/analysis/playback-bench.py`, paced (UI timing) and
+  `--no-pace`, 30 s apart, against a server on a copy of the reference DB
+  with `-poll 0`. With `--no-pace` most requests hit the rate limiter (P3),
+  so its percentiles mix 429s with real responses; use the Go benchmark for
+  raw per-bucket cost.
+
+| When | Where | Go fixture (300 vessels, 18k fixes) | Go reference DB | HTTP paced | HTTP `--no-pace` |
+|---|---|---|---|---|---|
+| Step 1 baseline, 2026-12-12 | x86 (Ryzen 3 4450U) | 11.4 ms/bucket, worst 23 ms | 36.7 ms/bucket, worst 95 ms | 138×200, 62×429; p50 70 ms, p90 94 ms, p99 151 ms; WAL grew to 4.4 MB | 66×200, 134×429; p50 0.6 ms (429s), p90 67 ms, max 127 ms |
+| Step 1 baseline | Pi 3B+ | not measured yet | | | |
+
 ## Handoff: how to start (for a fresh session)
 
 - Read this file, then the code in the order of the findings table. The main
