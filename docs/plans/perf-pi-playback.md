@@ -85,7 +85,48 @@ Distinct-bucket playback is measured at two levels:
 | When | Where | Go fixture (300 vessels, 18k fixes) | Go reference DB | HTTP paced | HTTP `--no-pace` |
 |---|---|---|---|---|---|
 | Step 1 baseline, 2026-12-12 | x86 (Ryzen 3 4450U) | 11.4 ms/bucket, worst 23 ms | 36.7 ms/bucket, worst 95 ms | 138×200, 62×429; p50 70 ms, p90 94 ms, p99 151 ms; WAL grew to 4.4 MB | 66×200, 134×429; p50 0.6 ms (429s), p90 67 ms, max 127 ms |
-| Step 1 baseline | Pi 3B+ | not measured yet | | | |
+| Step 2 (replay index), 2026-12-12 | x86 (Ryzen 3 4450U) | 0.40–0.45 ms/bucket, worst 2.4 ms | 0.90 ms/bucket, worst 8.6 ms | 138×200, 62×429; p50 27 ms, p90 35 ms, p99 44 ms; WAL unchanged | 61×200, 139×429; p50 0.8 ms (429s), p90 26 ms, max 30 ms; WAL unchanged |
+| Steps 1–2 | Pi 3B+ | not measured yet | | | |
+
+After step 2 the HTTP time is mostly JSON encoding and gzip of the
+~1,000-vessel, 18-field payload (P9, step 3). The 429 share is unchanged
+because the rate limiter is step 4.
+
+### Step 2 notes
+
+- The compact fix storage is `internal/traffic/compact.go` (`CompactFix`,
+  `Series`), kept free of buffer state so other code, such as the planned
+  high-resolution ring buffer in `detect/rule-tuning`, can reuse it.
+- Deviations from the plan, chosen as the conservative option:
+  - Coordinates are int32 fixed-point at 1e-7 degree instead of float32.
+    It is the same 4 bytes, but has uniform ~1 cm precision and round-trips
+    the API's 7-decimal output exactly.
+  - Heading (int16 tenths) and the position-accuracy bit are kept too, so
+    the `/vessels` response for a replay bucket has the same fields as before.
+    A fix is 23 bytes.
+  - Vessel metadata for replay comes from a small cache in `traffic`
+    (`vesselcache.go`), invalidated by `Ingest` when it writes metadata.
+    Without it the per-bucket `VesselsByMMSI` query was 80 % of the cost
+    (4.1 ms/bucket on the reference DB).
+- The index is capped by `Config.ReplayIndexBytes` (32 MiB, about 1.3 M
+  fixes; the reference DB uses ~6 MB). When it is trimmed, a horizon advances
+  by an eighth of the indexed span. Each vessel keeps its newest fix before the
+  horizon as an anchor. A vessel that was silent for more than 24 h before the
+  horizon is dropped. Times before the horizon use a read-only SQLite
+  `MAX(event_ts) GROUP BY mmsi` query (~3.5 ms on the 5,000-fix store fixture,
+  so expect far more on a Pi; it should be rare).
+- If the database has at least `loadLimit` (1 M) positions, `Load` cannot
+  seed the index completely. `AllFixes` is ordered by MMSI, so whole vessels
+  are missing. The horizon is then set just after the loaded data, and all
+  older times read SQLite.
+- The index is not pruned when the store prunes. Replay can show positions
+  that are no longer on disk. This includes RAM-only history the RAM budget
+  evicted from `history`.
+- Current-time lookups (at or after the index's newest fix) still use the old
+  `latest_position` path unchanged.
+- Step 8 should account for the index in the RAM budget. It is reported in
+  `traffic.Stats` (`ReplayFixes`, `ReplayBytes`) but not counted against
+  `MaxRAMBytes`.
 
 ## Handoff: how to start (for a fresh session)
 

@@ -96,18 +96,19 @@ The renderer alignment page additionally checks that a vessel-only scene update
 does not clear the basemap, while a pan or replaced static geometry does. This
 guards the bitmap cache without depending on wall-clock timing.
 
-On the backend, `internal/store/store_test.go` covers incremental snapshot
-builds, LRU eviction, out-of-order keys, boundary fixes, write invalidation and
-concurrent readers/writers. `TestReplaySnapshotLookupBudget` keeps the cached
-average under 20 ms (the old full-window query was ~27 ms on this fixture) and
-asserts that the warm bucket is never rebuilt. Race-enabled builds relax only
-the timing threshold to 200 ms; the rebuild assertion still runs. `make bench` runs
-`BenchmarkLatestHistoricalSnapshot` and `BenchmarkLatestHistoricalCold`; the
-local baseline is roughly 2 ms cached versus 30 ms cold on 5,000 fixes. The
-cold benchmark times only the rebuild read; its invalidation write is excluded.
-The cached path is deliberately kept simple: vessel metadata is still looked up
-per request, so the benchmark measures the whole query rather than only the
-snapshot table.
+On the backend, replay is measured the way the UI plays it: 200 distinct
+buckets in sequence, never a warm one. `TestPlaybackDistinctBucketsBudget` in
+`internal/traffic` keeps the average under 2 ms per bucket on x86 (about
+0.4 ms on its 18,000-fix fixture; the old SQLite snapshot path took ~11 ms)
+and asserts that the WAL does not change, so playback never writes. Race
+builds relax only the timing to 50 ms. `TestReplayIndexMatchesStore` and
+`TestReplayIndexTrimFallsBackToStore` compare the in-memory index with the
+SQLite query, before and after the index is trimmed; `TestReplayShowsRAMOnlyTraffic`
+covers fixes that never reached disk. `compact_test.go` covers the compact fix
+series. In `internal/store`, `TestHistoricalLookupBudgetAndReadOnly` keeps the
+read-only fallback query under 20 ms on 5,000 fixes. `make bench` runs the
+playback benchmarks; set `AIS_SCOPE_BENCH_DB` to a database file to include
+`BenchmarkPlaybackReferenceDB`, which copies the file before opening it.
 
 The Playwright/Vitest stack below remains the longer-term automated target; the
 checks above are the automated headless/Go gate used for the no-build frontend.

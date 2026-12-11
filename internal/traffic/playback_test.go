@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -95,9 +96,14 @@ func playOnce(tb testing.TB, b *Buffer, times []time.Time) (worst time.Duration,
 
 // TestPlaybackDistinctBucketsBudget plays 200 distinct buckets once, as the UI
 // does, and checks the average cost per bucket.
+// It also checks that playback never writes to the database.
 func TestPlaybackDistinctBucketsBudget(t *testing.T) {
-	b, _, first, last := newPlaybackFixture(t)
+	b, path, first, last := newPlaybackFixture(t)
 	times := playbackTimes(first, last)
+	if _, err := b.store.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	walBefore := fileSize(t, path+"-wal")
 	start := time.Now()
 	worst, rows := playOnce(t, b, times)
 	per := time.Since(start) / time.Duration(len(times))
@@ -105,8 +111,146 @@ func TestPlaybackDistinctBucketsBudget(t *testing.T) {
 	if rows == 0 {
 		t.Fatal("playback returned no vessels")
 	}
+	if walAfter := fileSize(t, path+"-wal"); walAfter != walBefore {
+		t.Fatalf("playback wrote to the database: WAL %d -> %d bytes", walBefore, walAfter)
+	}
 	if per > playbackBucketBudget {
 		t.Fatalf("distinct playback bucket averaged %s, budget is %s", per, playbackBucketBudget)
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+// The replay index must give the same answer as the SQLite query it replaces
+// for persisted history.
+func TestReplayIndexMatchesStore(t *testing.T) {
+	b, _, first, last := newPlaybackFixture(t)
+	ctx := context.Background()
+	for _, at := range playbackTimes(first, last)[:40] {
+		got, err := b.Latest(ctx, playbackBBox, at, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := b.store.Latest(ctx, playbackBBox, at, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSamePositions(t, at, got, want)
+	}
+}
+
+func assertSamePositions(t *testing.T, at time.Time, got, want []core.VesselPosition) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("at %s: %d vessels, store has %d", at, len(got), len(want))
+	}
+	for i := range want {
+		g, w := got[i].Fix, want[i].Fix
+		if g.MMSI != w.MMSI || !g.EventTS.Equal(w.EventTS) ||
+			math.Abs(g.Lat-w.Lat) > 1e-7 || math.Abs(g.Lon-w.Lon) > 1e-7 ||
+			!sameTenths(g.SOG, w.SOG) || !sameTenths(g.COG, w.COG) || g.PosAccuracy != w.PosAccuracy ||
+			g.Source != w.Source {
+			t.Fatalf("at %s row %d: index %+v, store %+v", at, i, g, w)
+		}
+		if got[i].Vessel.MMSI != w.MMSI {
+			t.Fatalf("at %s row %d: vessel metadata %+v", at, i, got[i].Vessel)
+		}
+	}
+}
+
+func sameTenths(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return math.Abs(*a-*b) < 0.051
+}
+
+// Normal traffic stays in RAM until shutdown. Replay must still show it
+// (finding P2): before the index, historical lookups read only the disk.
+func TestReplayShowsRAMOnlyTraffic(t *testing.T) {
+	ctx := context.Background()
+	b, st := newTestBuffer(t, Config{NormalInterval: 10 * time.Minute, FlagInterval: 5 * time.Minute}, &stubDetector{})
+	steps := []time.Time{testStart, testStart.Add(10 * time.Minute), testStart.Add(20 * time.Minute)}
+	for i, at := range steps {
+		if _, err := b.Ingest(ctx, []core.Fix{testFix(60+float64(i)/10, at)}, nil, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := diskFixCount(t, st, 230000001); n != 0 {
+		t.Fatalf("normal traffic reached disk: %d fixes", n)
+	}
+	bbox := core.BBox{MinLon: 0, MinLat: 0, MaxLon: 90, MaxLat: 90}
+	rows, err := b.Latest(ctx, bbox, testStart.Add(15*time.Minute), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !rows[0].Fix.EventTS.Equal(steps[1]) || math.Abs(rows[0].Fix.Lat-60.1) > 1e-7 {
+		t.Fatalf("replay of RAM-only traffic = %+v", rows)
+	}
+	if rows, err := b.Latest(ctx, bbox, testStart.Add(-time.Minute), 10); err != nil || len(rows) != 0 {
+		t.Fatalf("replay before the first fix = %+v, err = %v", rows, err)
+	}
+}
+
+// When the index is trimmed to its budget, times before the new horizon are
+// answered by SQLite and times after it still match the store.
+func TestReplayIndexTrimFallsBackToStore(t *testing.T) {
+	b, _, first, last := newPlaybackFixture(t)
+	ctx := context.Background()
+	b.mu.Lock()
+	b.replay.maxBytes = b.replay.bytes / 2
+	b.replay.trim()
+	horizon := b.replay.horizon
+	bytes, limit := b.replay.bytes, b.replay.maxBytes
+	b.mu.Unlock()
+	if horizon <= first.UnixMilli() || bytes > limit {
+		t.Fatalf("trim left horizon %d, %d of %d bytes", horizon, bytes, limit)
+	}
+	for _, at := range playbackTimes(first, last) {
+		got, err := b.Latest(ctx, playbackBBox, at, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := b.store.Latest(ctx, playbackBBox, at, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSamePositions(t, at, got, want)
+	}
+}
+
+// Metadata is cached for replay, so a metadata update must invalidate it.
+func TestReplaySeesVesselMetadataUpdates(t *testing.T) {
+	b, _, first, last := newPlaybackFixture(t)
+	ctx := context.Background()
+	at := first.Add(last.Sub(first) / 2)
+	rows, err := b.Latest(ctx, playbackBBox, at, 1000)
+	if err != nil || len(rows) == 0 || rows[0].Vessel.Name != "" {
+		t.Fatalf("before metadata: %+v, err = %v", rows, err)
+	}
+	mmsi := rows[0].Fix.MMSI
+	vessel := core.Vessel{MMSI: mmsi, Name: "RENAMED", Flag: "FI", UpdatedAt: last, Source: "test"}
+	if _, err := b.Ingest(ctx, nil, []core.Vessel{vessel}, last); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = b.Latest(ctx, playbackBBox, at, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.Fix.MMSI == mmsi && row.Vessel.Name != "RENAMED" {
+			t.Fatalf("replay kept stale metadata: %+v", row.Vessel)
+		}
 	}
 }
 

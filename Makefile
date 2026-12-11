@@ -16,6 +16,7 @@ test-frontend:
 
 # Replay/query budgets are documented in docs/TESTING.md.
 bench:
+	$(GO) test ./internal/traffic -run '^$$' -bench 'BenchmarkPlayback' -benchtime 5x -benchmem
 	$(GO) test ./internal/store -run '^$$' -bench 'BenchmarkLatestHistorical' -benchmem
 
 vet:

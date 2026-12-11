@@ -56,16 +56,19 @@ type Config struct {
 	FlagInterval    time.Duration
 	AnomalyCooldown time.Duration
 	Source          string
+	// ReplayIndexBytes bounds the in-memory replay index; see replay.go.
+	ReplayIndexBytes int64
 }
 
 func DefaultConfig() Config {
 	return Config{
-		MaxRAMBytes:     DefaultMaxRAMBytes,
-		MaxTracks:       DefaultMaxTracks,
-		NormalInterval:  DefaultNormalInterval,
-		FlagInterval:    DefaultFlagInterval,
-		AnomalyCooldown: DefaultAnomalyCooldown,
-		Source:          "digitraffic",
+		MaxRAMBytes:      DefaultMaxRAMBytes,
+		MaxTracks:        DefaultMaxTracks,
+		NormalInterval:   DefaultNormalInterval,
+		FlagInterval:     DefaultFlagInterval,
+		AnomalyCooldown:  DefaultAnomalyCooldown,
+		Source:           "digitraffic",
+		ReplayIndexBytes: DefaultReplayIndexBytes,
 	}
 }
 
@@ -88,6 +91,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Source == "" {
 		c.Source = def.Source
+	}
+	if c.ReplayIndexBytes <= 0 {
+		c.ReplayIndexBytes = def.ReplayIndexBytes
 	}
 	return c
 }
@@ -128,6 +134,9 @@ type Stats struct {
 	PendingAnomalies int
 	FirstFix         time.Time
 	LastFix          time.Time
+	// ReplayFixes and ReplayBytes describe the in-memory replay index.
+	ReplayFixes int
+	ReplayBytes int64
 }
 
 type Option func(*Buffer)
@@ -165,6 +174,11 @@ type Buffer struct {
 	history map[int64][]core.Fix
 	// recent is a short raw window used to detect flags on the incoming fix.
 	recent map[int64][]core.Fix
+	// replay holds every recorded fix, persisted or RAM-only, in compact form
+	// so historical Latest lookups never touch SQLite.
+	replay *replayIndex
+	// vessels caches metadata for replay lookups; it has its own lock.
+	vessels *vesselCache
 
 	lastRecorded map[int64]time.Time
 	// savedCode and savedAt describe the most recent fix actually written to
@@ -221,6 +235,8 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 	for _, opt := range opts {
 		opt(b)
 	}
+	b.replay = newReplayIndex(b.cfg.ReplayIndexBytes)
+	b.vessels = newVesselCache()
 	return b
 }
 
@@ -235,6 +251,7 @@ func Open(ctx context.Context, st *store.Store, cfg Config, opts ...Option) (*Bu
 
 // Load rebuilds RAM state from the persistent store. Flags and incidents keep
 // their persisted identities, so a restart does not split or merge incidents.
+// It also seeds the replay index with the stored history.
 func (b *Buffer) Load(ctx context.Context) error {
 	byMMSI, err := b.store.AllFixes(ctx, time.Time{}, time.Time{}, loadLimit)
 	if err != nil {
@@ -250,6 +267,8 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.latest = map[int64]core.Fix{}
 	b.history = map[int64][]core.Fix{}
 	b.recent = map[int64][]core.Fix{}
+	b.replay = newReplayIndex(b.cfg.ReplayIndexBytes)
+	b.vessels.reset()
 	b.lastRecorded = map[int64]time.Time{}
 	b.savedCode = map[int64]string{}
 	b.savedAt = map[int64]time.Time{}
@@ -300,6 +319,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 		}
 		sort.Slice(fixes, func(i, j int) bool { return fixes[i].EventTS.Before(fixes[j].EventTS) })
 		b.history[mmsi] = append([]core.Fix{}, fixes...)
+		b.replay.seed(mmsi, fixes)
 		for _, f := range fixes {
 			b.ramBytes += approxFixBytes(f)
 		}
@@ -325,6 +345,17 @@ func (b *Buffer) Load(ctx context.Context) error {
 	for _, fixes := range byMMSI {
 		positions += len(fixes)
 	}
+	if positions >= loadLimit {
+		// AllFixes is ordered by MMSI, so a truncated load misses whole
+		// vessels. Only times after the loaded data are complete in RAM;
+		// SQLite answers everything older.
+		b.replay.horizon = b.replay.newest + 1
+		b.log.Printf("replay index: database has more than %d positions; replay before %s reads from disk",
+			loadLimit, time.UnixMilli(b.replay.horizon).UTC().Format(time.RFC3339))
+	}
+	if b.replay.bytes > b.replay.maxBytes {
+		b.replay.trim()
+	}
 	b.log.Printf("loaded previous session data from database: %d positions, %d tracks, %d flags",
 		positions, len(b.latest), len(anomalies))
 	return nil
@@ -342,6 +373,8 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	var result Result
 	if len(vessels) > 0 {
 		n, err := b.store.UpsertVessels(ctx, vessels)
+		// Invalidate even on error; a stale cache entry is worse than a miss.
+		b.vessels.invalidate(vessels)
 		if err != nil {
 			return result, fmt.Errorf("store vessels: %w", err)
 		}
@@ -505,6 +538,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 			if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
 				return result, err
 			}
+			b.replay.add(f)
 			if err := b.writeAnomaliesLocked(ctx, found); err != nil {
 				return result, err
 			}
@@ -525,6 +559,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 			if err := b.writeFixesLocked(ctx, []core.Fix{f}); err != nil {
 				return result, err
 			}
+			b.replay.add(f)
 			b.savedCode[mmsi] = ""
 			b.savedAt[mmsi] = f.EventTS
 			b.lastRecorded[mmsi] = f.EventTS
@@ -535,6 +570,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 		b.cleanSince[mmsi] = true
 		if !hasRecorded || !f.EventTS.Before(recordedAt.Add(b.cfg.NormalInterval)) {
 			b.history[mmsi] = append(b.history[mmsi], f)
+			b.replay.add(f)
 			b.lastRecorded[mmsi] = f.EventTS
 			b.ramBytes += approxFixBytes(f)
 			result.RAMFixes++
@@ -753,6 +789,10 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 			return written, fmt.Errorf("flush positions: %w", err)
 		}
 		written = n
+		// The temporary newest fixes are recorded now, so replay shows them.
+		for _, f := range b.latest {
+			b.replay.add(f)
+		}
 	}
 	if len(b.anomalies) > 0 {
 		if _, err := b.store.UpsertAnomalies(ctx, b.anomalies); err != nil {
@@ -802,11 +842,22 @@ func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limi
 	return merged, nil
 }
 
-// Latest returns the newest fix per MMSI, overlaid with RAM positions.
+// Latest returns the newest fix per MMSI at or before at, overlaid with RAM
+// positions. Historical times inside the replay index are answered from RAM
+// with no SQLite query except the vessel metadata read; the current time and
+// times older than the index use the store.
 func (b *Buffer) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
 	if at.IsZero() {
 		at = b.now().UTC()
 	}
+	atMS := at.UnixMilli()
+	b.mu.RLock()
+	if b.replay.covers(atMS) && atMS < b.replay.newest {
+		fixes := b.replay.asOf(atMS, bbox, b.latest)
+		b.mu.RUnlock()
+		return b.withVessels(ctx, fixes, limit)
+	}
+	b.mu.RUnlock()
 	// The final bbox filter runs after this query, so the store must receive
 	// the caller's bbox. The limit must be bounded too: store.Latest sizes its
 	// result slices from it, and loadLimit would allocate ~176 MiB per poll.
@@ -866,6 +917,30 @@ func (b *Buffer) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+// withVessels attaches metadata to fixes already sorted newest first.
+func (b *Buffer) withVessels(ctx context.Context, fixes []core.Fix, limit int) ([]core.VesselPosition, error) {
+	if limit > 0 && len(fixes) > limit {
+		fixes = fixes[:limit]
+	}
+	ids := make([]int64, len(fixes))
+	for i, f := range fixes {
+		ids[i] = f.MMSI
+	}
+	vessels, err := b.vessels.get(ctx, b.store, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.VesselPosition, len(fixes))
+	for i, f := range fixes {
+		v, ok := vessels[f.MMSI]
+		if !ok {
+			v = core.Vessel{MMSI: f.MMSI, Flag: "??", Source: f.Source}
+		}
+		out[i] = core.VesselPosition{Vessel: v, Fix: f}
 	}
 	return out, nil
 }
@@ -975,6 +1050,8 @@ func (b *Buffer) Stats(ctx context.Context) (Stats, error) {
 	stats := Stats{MaxRAMBytes: b.cfg.MaxRAMBytes, MaxTracks: b.cfg.MaxTracks}
 	b.mu.RLock()
 	stats.RAMBytes = b.ramBytes
+	stats.ReplayFixes = b.replay.fixes
+	stats.ReplayBytes = b.replay.bytes
 	stats.Tracks = len(b.latest)
 	stats.PendingAnomalies = len(b.anomalies)
 	for _, fixes := range b.history {
