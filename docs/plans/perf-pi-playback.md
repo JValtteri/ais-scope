@@ -16,7 +16,7 @@ on 32-bit ARM with an SD card is typically 10–20× slower than these figures.
 | P5 | **`/health` is uncached and scans everything.** It runs `COUNT(*)` over `position`, `MIN/MAX(event_ts)`, and `Buffer.Stats` loops over every RAM fix. Every open tab polls it every 5 s. | 40 ms per call on x86, which is roughly 0.5 s on a Pi. |
 | P6 | **`/map/flags` is huge and rebuilt on every ingest.** It carries 96 vessels with full tracks: 25k points, **1.3 MB raw / 344 KB gzip**. It is rebuilt whenever the data version changes (every 60 s poll), with one SQLite track query per vessel. | 230 ms cold on x86. |
 | P7 | **The memory budget undercounts actual RAM use.** `Load()` copies the entire disk history into `b.history`, so data on disk is duplicated in RAM. `core.Fix` has 5 pointer fields, and the budget assumes 192 B per fix. | **RSS 227 MB** while the budget reports 49 MB. A full 100 MiB budget would mean about 450+ MB RSS, which risks out-of-memory kills on a 1 GB Pi. |
-| P8 | **The binary is 32-bit ARM.** `build_arm_binary.sh` builds GOARCH=arm. It also sets `ARM=7`, which Go ignores (it happens to default to GOARM=7). modernc SQLite does a lot of 64-bit integer math, which is slow on 32-bit ARM. | If the Pi runs a 64-bit OS (Pi 3/4/5 can), an arm64 build is a cheap win. |
+| P8 | **The target is a Pi 3B+ on 32-bit Raspbian**, as the user confirmed: 4× Cortex-A53 at 1.4 GHz, **1 GB RAM**, SD card. `build_arm_binary.sh` builds GOARCH=arm (armv7, the correct target). It also sets `ARM=7`, which Go ignores; GOARM happens to default to 7 anyway. modernc SQLite does a lot of 64-bit integer math, which is slow on 32-bit ARM. | arm64 is **not** an option without reinstalling the OS, so assume armv7. CPU work and SQLite I/O are the real cost, and 1 GB RAM makes P7 critical. |
 | P9 | **The playback payload is bloated.** Each bucket returns 18 fields per vessel, including flag emoji, country name and type label: 273 KB raw / 37 KB gzip. Playback needs about 6 fields, and metadata does not change between buckets. | `vesselPositionJSON` |
 | P10 | **The benchmarks measure the wrong path.** `BenchmarkLatestHistoricalSnapshot` and the budget test time a *repeated warm* bucket, which playback never does. | `store_test.go:713` |
 
@@ -57,11 +57,37 @@ on 32-bit ARM with an SD card is typically 10–20× slower than these figures.
    index from step 2 covers replay. Use the compact representation for
    `history` and `recent`, and fix `approxFixBytes` so it matches measured
    RSS. Add a test that checks RSS against the budget.
-9. **Build.** Add Makefile targets for `GOARCH=arm64` and `GOARCH=arm GOARM=7`,
-   fix the `ARM=7` typo, and document which one to use per Pi model/OS.
+9. **Build.** Add a `make build-pi` target (`GOOS=linux GOARCH=arm GOARM=7
+   CGO_ENABLED=0`), fix the `ARM=7` typo, and pass `-ldflags="-s -w"` to cut
+   binary size. Set a sensible `GOMEMLIMIT` default (e.g. 300 MiB) for the
+   1 GB Pi. Mention in the docs that 64-bit Raspberry Pi OS would help, as
+   an optional operations change, but don't assume it.
 10. **Gate.** Update `docs/TESTING.md` budgets: ≤ 2 ms per distinct bucket on
     x86, no SQLite writes during playback, and zero 429s in the playback
     simulation.
+
+## Handoff: how to start (for a fresh session)
+
+- Read this file, then the code in the order of the findings table. The main
+  paths are `internal/store/store.go` (`Latest`, `historicalFixes`,
+  `buildReplaySnapshot`), `internal/traffic/traffic.go` (`Load`, `applyFix`,
+  `Latest`, `Stats`), `internal/api/{server,cache,limits}.go`, and
+  `web/{app.js,replay-clock.js,vessel-loader.js}`.
+- Reference data: `data/ais-scope.db` is gitignored and lives only on the
+  developer machine. **Always work on a copy**, e.g.
+  `cp data/ais-scope.db* /tmp/x/`.
+- Reproduce the baseline:
+  ```bash
+  go build -o /tmp/x/ais-scope ./cmd/ais-scope
+  /tmp/x/ais-scope serve -db /tmp/x/ais-scope.db -web web -addr 127.0.0.1:18080 -poll 0 &
+  python3 -I scripts/analysis/playback-bench.py http://127.0.0.1:18080
+  ```
+  Baseline on x86, 2026-12-11: about 30 % 429s at UI pacing, p50 ≈ 70 ms per
+  bucket. Use `--no-pace` for raw latency, and wait 30 s between runs.
+- On the Pi, run the same script from a laptop against the Pi's address.
+  Record the results in this file before and after each step.
+- Steps 1–2 come first; most of the rest depends on the replay index.
+  Commit each numbered step separately with its test.
 
 ## Acceptance (measured on the Pi)
 
