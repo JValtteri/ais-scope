@@ -190,6 +190,15 @@ func anomalyPair(a core.Anomaly) [2]int64 {
 // full encounter, including the sustained separation that ends it, is present
 // in the supplied window.
 func (e *Encounter) EvaluatePair(a, b []core.Fix, port PortFunc, harbour HarbourFunc) []core.Anomaly {
+	return e.evaluatePair(a, b, port, harbour, false)
+}
+
+// evaluatePair is EvaluatePair with a history switch. Live (history false),
+// the pair is cut to the PairWindow before its newest fix and only the first
+// encounter is returned. Over a whole history every encounter is returned,
+// and each finding ends when its separation is complete rather than at the
+// end of the window.
+func (e *Encounter) evaluatePair(a, b []core.Fix, port PortFunc, harbour HarbourFunc, history bool) []core.Anomaly {
 	if harbour == nil {
 		harbour = HarbourDistanceM
 	}
@@ -208,10 +217,12 @@ func (e *Encounter) EvaluatePair(a, b []core.Fix, port PortFunc, harbour Harbour
 	if bTrack[len(bTrack)-1].EventTS.After(latest) {
 		latest = bTrack[len(bTrack)-1].EventTS
 	}
-	start := latest.Add(-e.cfg.PairWindow)
-	aTrack = fixesInWindow(aTrack, start, latest)
-	bTrack = fixesInWindow(bTrack, start, latest)
-	samples := encounterSamples(aTrack, bTrack, e.cfg)
+	if !history {
+		start := latest.Add(-e.cfg.PairWindow)
+		aTrack = fixesInWindow(aTrack, start, latest)
+		bTrack = fixesInWindow(bTrack, start, latest)
+	}
+	samples := encounterSamples(aTrack, bTrack, e.cfg, history)
 	if len(samples) < 2 {
 		return nil
 	}
@@ -223,6 +234,7 @@ func (e *Encounter) EvaluatePair(a, b []core.Fix, port PortFunc, harbour Harbour
 	farOK := func(s encounterSample) bool {
 		return s.ok && s.distanceM > e.cfg.EndDistanceM
 	}
+	out := []core.Anomaly{}
 	for i := 0; i < len(samples); {
 		if !closeOK(samples[i]) {
 			i++
@@ -234,17 +246,23 @@ func (e *Encounter) EvaluatePair(a, b []core.Fix, port PortFunc, harbour Harbour
 		}
 		closeFor := samples[closeEnd-1].at.Sub(samples[i].at)
 		if closeFor >= e.cfg.MinCloseDuration {
-			if finding := e.maybeFinding(pair, samples, i, closeEnd, farOK, port, harbour); finding != nil {
-				return []core.Anomaly{*finding}
+			if finding := e.maybeFinding(pair, samples, i, closeEnd, farOK, port, harbour, history); finding != nil {
+				out = append(out, *finding)
+				if !history {
+					return out
+				}
 			}
 		}
 		i = closeEnd
 	}
-	return nil
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (e *Encounter) maybeFinding(pair [2]int64, samples []encounterSample, closeStart, closeEnd int,
-	farOK func(encounterSample) bool, port PortFunc, harbour HarbourFunc) *core.Anomaly {
+	farOK func(encounterSample) bool, port PortFunc, harbour HarbourFunc, history bool) *core.Anomaly {
 	sepStart := -1
 	sepEnd := -1
 	for i := closeEnd; i < len(samples); {
@@ -306,8 +324,11 @@ func (e *Encounter) maybeFinding(pair [2]int64, samples []encounterSample, close
 	}
 	e.emitted[id] = true
 
+	// Live, the finding ends on the newest sample so the buffer keeps it on
+	// the fix that carried it. Over a whole history the newest sample can be
+	// days later, so the finding ends with the separation.
 	last := endedAt
-	if len(samples) > 0 && samples[len(samples)-1].at.After(last) {
+	if !history && len(samples) > 0 && samples[len(samples)-1].at.After(last) {
 		last = samples[len(samples)-1].at
 	}
 	first := samples[closeStart]
@@ -356,7 +377,12 @@ type encounterSample struct {
 	ok        bool
 }
 
-func encounterSamples(a, b []core.Fix, cfg EncounterConfig) []encounterSample {
+// encounterSamples resamples both tracks on a common SampleStep grid. With
+// skipGaps, a run of samples that a fix gap longer than MaxFixGap makes
+// unusable is collapsed into one unusable sample. The encounter rule treats
+// any unusable sample as a break, so the result is the same, but a long
+// history with sparse stored fixes is not resampled every 30 s.
+func encounterSamples(a, b []core.Fix, cfg EncounterConfig, skipGaps bool) []encounterSample {
 	if len(a) == 0 || len(b) == 0 {
 		return nil
 	}
@@ -375,9 +401,23 @@ func encounterSamples(a, b []core.Fix, cfg EncounterConfig) []encounterSample {
 	for at := first; !at.After(last); at = at.Add(cfg.SampleStep) {
 		prevA, nextA, okA := bracketFix(a, at)
 		prevB, nextB, okB := bracketFix(b, at)
-		if !okA || !okB || nextA.EventTS.Sub(prevA.EventTS) > cfg.MaxFixGap ||
-			nextB.EventTS.Sub(prevB.EventTS) > cfg.MaxFixGap {
+		gapA := !okA || nextA.EventTS.Sub(prevA.EventTS) > cfg.MaxFixGap
+		gapB := !okB || nextB.EventTS.Sub(prevB.EventTS) > cfg.MaxFixGap
+		if gapA || gapB {
 			out = append(out, encounterSample{at: at})
+			if skipGaps && okA && okB {
+				// Every grid time up to and including the fix that ends the
+				// gap has the same bracketing fixes, so it is unusable too.
+				skipTo := at
+				if gapA && nextA.EventTS.After(skipTo) {
+					skipTo = nextA.EventTS
+				}
+				if gapB && nextB.EventTS.After(skipTo) {
+					skipTo = nextB.EventTS
+				}
+				steps := skipTo.Sub(first)/cfg.SampleStep + 1
+				at = first.Add(steps * cfg.SampleStep).Add(-cfg.SampleStep)
+			}
 			continue
 		}
 		sogA, hasSogA := interpolateSOG(prevA, nextA, at)

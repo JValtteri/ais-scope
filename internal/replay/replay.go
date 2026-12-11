@@ -162,7 +162,11 @@ func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.V
 	// Cross-vessel findings need the whole fleet at once. They are deduplicated
 	// against the per-vessel findings below, since the batch stage also runs
 	// teleport detectors for its correlated-jump rule.
-	findings = append(findings, detector.NewDefaultBatch().Evaluate(tracks, vessels)...)
+	// History mode: the whole stored history is one snapshot, so the pair
+	// detectors must cover every pair's whole overlap (finding A7).
+	batch := detector.NewDefaultBatch()
+	batch.History = true
+	findings = append(findings, batch.Evaluate(tracks, vessels)...)
 	return Finalise(tracks, findings)
 }
 

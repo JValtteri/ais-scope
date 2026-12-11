@@ -23,6 +23,11 @@ type Batch struct {
 	Port    PortFunc
 	Harbour HarbourFunc
 
+	// History makes the pair detectors cover each pair's whole overlap
+	// instead of the window before its newest fix. Re-evaluation sets it,
+	// because it sees the whole stored history in one snapshot.
+	History bool
+
 	// seen holds the findings already returned, keyed by identity, with the
 	// newest fix time of the snapshot that produced them. Entries older than
 	// seenRetention are dropped so the map cannot grow without bound.
@@ -99,10 +104,19 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		}
 	}
 	out = append(out, b.Correlated.EvaluateAnomalies(teleports)...)
-	collisions := b.Collision.EvaluateCandidates(tracks)
+	var collisions []core.Anomaly
+	if b.History {
+		collisions = b.Collision.EvaluateHistory(tracks)
+	} else {
+		collisions = b.Collision.EvaluateCandidates(tracks)
+	}
 	out = append(out, collisions...)
 	if b.Encounter != nil {
-		out = append(out, b.Encounter.EvaluateCandidates(tracks, port, harbour, collisions)...)
+		if b.History {
+			out = append(out, b.Encounter.EvaluateHistory(tracks, port, harbour, collisions)...)
+		} else {
+			out = append(out, b.Encounter.EvaluateCandidates(tracks, port, harbour, collisions)...)
+		}
 	}
 
 	now := latestFixTime(tracks)
