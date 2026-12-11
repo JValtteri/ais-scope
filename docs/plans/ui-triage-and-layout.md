@@ -23,7 +23,12 @@ at 1440×900 and 390×844, against the local database.
    is. Show the highest-priority code as its title and list the others as
    secondary chips. Add a case to a headless test (new
    `incident-priority.test.html`), wired into `scripts/test-frontend-alignment.sh`.
-2. **Rank and group the lists (U2, U7).** Sort flagged vessels by max
+2. **Rank and group the lists (U2, U7).** The user's priority events are
+   collisions, rendezvous and interdictions, anchor drops while underway,
+   sideslip / anchor drag, and AIS blackout used as cover. Put those in the
+   High priority tab, and keep interference and teleport episodes in the
+   lower tab. Once `detect/rule-tuning` adds rarity-based `significance`,
+   rank by it; until then, sort flagged vessels by max
    severity, then recency. Group the lower-priority tab by detector family
    (jumps / gaps / speed / identity) with counts. Add a sort selector to the
    vessel list (last seen, speed, name). Optionally add a "hide stationary
@@ -50,6 +55,27 @@ at 1440×900 and 390×844, against the local database.
 8. Add screenshot checks at 1440×900 and 390×844 to the frontend test script
    (layout assertions: map height ≥ 60 % of the viewport on phones, no
    wrapped tab row).
+
+## Handoff: how to start (for a fresh session)
+
+- Frontend: vanilla ES modules in `web/` with no build step. `app.js` is the
+  main module: lists, filters, `syncScene`; `renderer.js` is the Canvas2D
+  renderer; `incident-priority.js` holds the tab split; `styles.css` and
+  `index.html`. Headless tests are `web/*.test.html`, run by
+  `make test-frontend` (needs Chromium).
+- Run the app against a **copy** of the reference DB (`data/ais-scope.db`
+  is gitignored and exists only on the developer machine):
+  ```bash
+  mkdir -p /tmp/x && cp data/ais-scope.db* /tmp/x/
+  go run ./cmd/ais-scope serve -db /tmp/x/ais-scope.db -addr 127.0.0.1:18080 -poll 0
+  chromium --headless=new --no-sandbox --hide-scrollbars --window-size=390,844 \
+    --virtual-time-budget=15000 --screenshot=/tmp/x/phone.png http://127.0.0.1:18080/
+  ```
+  Repeat at 1440,900 for desktop. Compare against the findings above.
+- U1 can be checked against the reference DB: in `/api/v1/map/flags`,
+  MMSI 511102043 (YORUNGE) incident 4136 has both MOTION codes.
+- Do the work in this order: 1 → 4 → 5 → 2 → 3 → 7 → 8, then 6 after
+  `perf/pi-playback` lands. Commit each step separately.
 
 ## Acceptance
 
