@@ -244,6 +244,17 @@ button:focus-visible, input:focus-visible, li:focus-visible, #map:focus-visible 
 .key-gap { border-top: 2px dashed var(--gap-line); }
 .key-flag-event { width: .55rem; height: .55rem; border-radius: 50%; background: var(--warning); box-shadow: 0 0 0 1px #0a121a; }
 .key-selected { border-top: 3px solid var(--accent-bright); }
+/* Jump stub, arrowhead and destination ring as drawn by drawJumpStubs(). */
+.key-jump { width: 1.5rem; height: .65rem; overflow: visible; }
+.key-jump line { stroke: var(--teleport-line); stroke-width: 2; stroke-linecap: round; }
+.key-jump path { fill: var(--teleport-line); }
+.key-jump circle { fill: #06131b; stroke: var(--teleport-line); stroke-width: 1.6; }
+/* Count badge for merged incident markers (badgeSprite()). */
+.key-cluster {
+  width: auto; min-width: 1rem; height: 1rem; padding: 0 .15rem;
+  border: 2px solid var(--warning); border-radius: 999px; background: #06131b;
+  color: var(--text); font-size: .6rem; font-weight: 700; line-height: .8rem; text-align: center;
+}
 .map-note { color: var(--muted); font-size: .75rem; margin: .45rem 0 0; }
 .sheet-toggle { display: none; }
 
