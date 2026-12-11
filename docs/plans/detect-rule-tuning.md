@@ -38,6 +38,8 @@ ferries leaving coverage) must rank low.
 | A3 | **`reevaluate` deletes findings it cannot reproduce.** `replay.Run` → `ReplaceIncidents` replaces the whole anomaly table using findings from the sparse stored tracks. Any live collision, sideslip or speed finding is lost for good. | `internal/replay/replay.go`, `store.ReplaceIncidents`. |
 | A4 | **Sideslip's sensor-bias suppression never works live.** It needs 6 h of history (`ConstantBiasDuration`) to recognise a constant heading offset (a misaligned compass), but the live window is about 30 min. Once A2 is fixed, vessels with a constant offset will produce false sideslips unless this is fixed too. | `sideslip.go:143` |
 | A5 | **Speed-change thresholds miss anchor drops.** It needs a 12 kn change within 5 min (`MaxDeltaKn`). A vessel at 10 kn dropping anchor never reaches that. Nothing uses vessel size/class, nav-status changes (to "at anchor", 1) or the slow-down profile that follows. | `speedchange.go` `DefaultSpeedChangeConfig` |
+| A6 | **Gap findings can never fire live.** DarkGap needs 5 fixes after the gap but ends its finding on the first of them (`EndedAt = b`). The live buffer keeps only findings that end on the newest fix, so every live gap finding is dropped; only `GAP_AT_BERTH` (no post-gap window) can survive. The 119 GAP findings in the reference DB therefore come from `reevaluate`, not from live detection. | `darkgap.go` `makeAnomaly(..., a.EventTS, b.EventTS, ...)`; `traffic.go` `applyFix` keeps `a.EndedAt.Equal(f.EventTS)`. Found by the `priority-blackout-cover` fixture (live mode). |
+| A7 | **In `reevaluate`, the pair detectors only look at the newest window of each pair.** Collision evaluates the last 10 min (`PairWindow`) before the pair's newest fix, encounter the last 2 h. Over a 70 h history everything earlier is invisible, even with dense data. | `collision.go` `evaluatePair` (`start := end.Add(-PairWindow)`), `encounter.go` `EvaluatePair`. |
 
 ### B. Noise from interference and missing context
 
@@ -52,7 +54,7 @@ ferries leaving coverage) must rank low.
 | B7 | **Severity is a hand-set constant per code, not based on rarity or false-positive likelihood.** POSITION_OUTLIER is fixed at 0.35. GAP_COURSE_CHANGE and GAP_PROJECTION_DEVIATION duplicate each other. | |
 | B8 | **Nothing guards against ingest outages.** A server restart or upstream outage creates a gap on every vessel. No outage exists in this DB, but every restart will hit it. | |
 | B9 | **`Batch.seen` grows forever**, a memory leak on a 1 GB Pi. | `detector/batch.go` |
-| B10 | **There is no evaluation set.** | |
+| B10 | **There is no evaluation set.** Fixed by step 1 (see "Step 1 status"). | |
 
 ## Plan (in order)
 
@@ -72,7 +74,7 @@ ferries leaving coverage) must rank low.
    Add one for each noise pattern as well: spoof sink, Vyborg toggling, a
    ferry leaving coverage, a gap with bad SOG, a stationary vessel's gap.
    Golden tests assert the expected outcome for every fixture.
-2. **Give the detectors the data they need (A1, A2, A4).** Keep a separate,
+2. **Give the detectors the data they need (A1, A2, A4, A6).** Keep a separate,
    compact **high-resolution ring buffer per vessel**: every raw fix for the
    last ~3 h (≈ 180 fixes; about 20 MB for 5,000 tracks at ~24 B per compact
    fix, which fits the Pi). Feed it to the batch stage (collision, encounter)
@@ -80,12 +82,17 @@ ferries leaving coverage) must rank low.
    *downsampled* heading-offset statistic per vessel (running mean/std over
    6–24 h) for sideslip bias suppression. Coordinate the compact fix type
    with `perf/pi-playback` step 2; one shared type is ideal.
-3. **Persist evidence windows, and make `reevaluate` additive (A3).** When a
+   Make live findings that end before the newest fix survive (A6): either
+   the buffer accepts not-yet-emitted findings anywhere in the window, or
+   DarkGap ends its finding on the fix that completes the post-gap window.
+   Update `scenario.LiveWindow` to the ring-buffer size.
+3. **Persist evidence windows, and make `reevaluate` additive (A3, A7).** When a
    priority finding fires live, persist the raw fixes for ±30 min around it
    at full resolution, for both vessels in pair findings. `reevaluate` must
    never delete findings whose detector cannot run on stored data. Either
    keep those codes untouched, or re-run them only on stored evidence
-   windows.
+   windows. Pair detectors in `reevaluate` must slide their window over the
+   history (or over each evidence window), not look only at its end (A7).
 4. **Rework the priority detectors (A5, A4).**
    - *Anchor drop:* deceleration relative to what the vessel class/length
      can do; final SOG < 2 kn; away from harbour and anchorage; corroborated
@@ -138,6 +145,114 @@ ferries leaving coverage) must rank low.
 8. **Bound `Batch.seen` (B9)** by time, like `Encounter.prune`.
 9. Bump detector versions, run `reevaluate --dry-run` on a DB copy, compare
    with the baseline, and update `docs/ANOMALY_DETECTION.md`.
+
+## Step 1 status: evaluation harness (done 2026-12-12)
+
+### Tools
+
+- `ais-scope reevaluate -db COPY.db -max-db-mb 1000 -retention 8760h
+  -dry-run -report=json > report.json` prints a JSON report to stdout
+  (progress and logs go to stderr). `stored` describes the anomaly table as
+  it is; `reevaluated` describes what the current rules produce from the
+  stored positions. Each has per-code counts (findings, vessels, incidents),
+  per-pattern counts (findings, vessels) and the spoofing sinks found.
+  Patterns mirror `anomaly-audit.py`: `priority_event`, `jump_over_100km`,
+  `jump_touches_sink`, `jump_vyborg_bay`, `jump_repeat_same_vessel`,
+  `gap_over_2h`, `gap_pre_sog_over_30kn`, `gap_moved_under_5km`,
+  `gap_touches_sink`, `gap_fails_sanity`, `gap_no_coverage_mask`,
+  `gap_passenger_or_tug`. GAP patterns skip `GAP_AT_BERTH`. Dry-run never
+  writes the anomaly table, but `store.Open` still runs its schema
+  migration and `latest_position` backfill, so always use a copy.
+  `replay.PriorityCodes` is the list behind `priority_event`; later steps
+  that add priority codes add them there.
+- Scenario fixtures: `internal/detector/testdata/scenarios/*.json`, run by
+  `go test ./internal/detector/scenario/`. Each vessel is a start point plus
+  legs (course/speed ramps, heading offset, sawtooth SOG, dark legs,
+  reported-SOG override, spoofed position or circle). Each requirement is a
+  count range for a set of codes (`@priority` expands to
+  `replay.PriorityCodes`), optionally per vessel or filtered by evidence.
+  Every fixture runs in two modes: `full` (`replay.Evaluate` over the whole
+  1 fix/min track: what the detectors can do with the data) and `live` (a
+  poll-by-poll emulation of `traffic.Buffer` with its 32-fix window,
+  `scenario.LiveWindow`).
+- **Pending markers.** A requirement the current rules fail has
+  `"pending": {"full"|"live"|"*": "step N: reason"}`. The test still runs
+  it: it is skipped while it fails, and **fails once it passes**, telling
+  you to delete the marker. To un-skip, delete the entry.
+
+### Fixture status (P = passes now, S = pending, with the step that fixes it)
+
+| Fixture | Requirement | live | full |
+|---|---|---|---|
+| priority-rendezvous | one ENCOUNTER | S step 4 (+2) | S step 4 |
+| | kind = rendezvous | S step 4 | S step 4 |
+| | no SUSPECTED_COLLISION | P | P |
+| priority-interdiction | one ENCOUNTER | S step 4 (+2) | S step 4 |
+| | kind = interdiction | S step 4 | S step 4 |
+| | no SUSPECTED_COLLISION | S step 4 | P (only because of A7) |
+| priority-anchor-drop | one SPEED_DROP/ANCHOR_DROP | S step 4 | S step 4 |
+| | no SIDESLIP at anchor | P | P |
+| priority-anchor-drag | SIDESLIP fires | P | P |
+| | one finding per drag | S step 4 (5 now) | S step 4 (7 now) |
+| priority-blackout-cover | one GAP finding | S step 2 (A6) | P |
+| | no teleport | P | P |
+| noise-spoof-sink | no priority code | S step 6 (SPEED_SPIKE) | S step 6 (+GAP) |
+| | one jump/episode per vessel | P | P |
+| | one zone finding | S step 6 | S step 6 |
+| noise-vyborg-toggling | no priority code | P | P |
+| | one jump/episode per vessel | S step 6 (3 now) | S step 6 (3 now) |
+| noise-ferry-leaves-coverage | no priority code | P (only because of A6) | S step 5 |
+| noise-gap-bad-sog | no priority code | P (only because of A6) | S step 5 |
+| noise-stationary-gap | no priority code | P (only because of A6) | S step 5 |
+
+The rendezvous and interdiction fixtures are detected in full mode if the
+encounter rule's 5 kn limit is lifted for the departure, so the geometry is
+sound; the limit is the only blocker there. When step 2 fixes A6, the three
+gap noise fixtures will start failing in live mode; step 2 must then mark
+them `"live": "step 5: ..."`.
+
+Undecided: the code names `ANCHOR_DROP`, `INTERFERENCE_EPISODE` and
+`INTERFERENCE_ZONE` in the fixtures are placeholders accepted alongside the
+current codes; steps 4 and 6 may rename them. The `kind` evidence key for
+encounters is likewise a proposal. Whether SUSPECTED_COLLISION may also fire
+for an interdiction is open; the fixture says it should not.
+
+### Baseline (reference DB copy, 2026-12-12)
+
+958 vessels, 254,790 positions. `anomaly-audit.py` and the dry-run report
+agree.
+
+| Code | stored (rows / vessels / incidents) | reevaluated |
+|---|---|---|
+| GAP_PROJECTION_DEVIATION | 103 / 50 / 96 | 103 / 50 / 96 |
+| TELEPORT | 89 / 48 / 89 | 89 / 48 / 89 |
+| GAP_COURSE_CHANGE | 15 / 15 / 15 | 15 / 15 / 15 |
+| POSITION_OUTLIER | 15 / 14 / 15 | 15 / 14 / 15 |
+| MOTION_SPEED_MISMATCH | 5 / 3 / 4 | 2 / 2 / 2 |
+| GAP_IMPOSSIBLE_SPEED | 1 / 1 / 1 | 1 / 1 / 1 |
+| MOTION_DIRECTION_MISMATCH | 1 / 1 / 1 | 1 / 1 / 1 |
+| SPEED_DROP | 1 / 1 / 1 | 1 / 1 / 1 |
+| SPEED_SPIKE | 1 / 1 / 1 | 1 / 1 / 1 |
+| **Total** | **231** | **228** |
+
+| Pattern (findings / vessels) | stored = reevaluated |
+|---|---|
+| priority_event | 121 / 60 |
+| jump_over_100km | 59 / 39 |
+| jump_touches_sink | 54 / 36 |
+| jump_repeat_same_vessel | 53 / 27 |
+| jump_vyborg_bay | 17 / 7 |
+| gap_fails_sanity | 105 / 54 (of 119 GAP findings) |
+| gap_over_2h | 69 / 46 |
+| gap_moved_under_5km | 61 / 27 |
+| gap_pre_sog_over_30kn | 40 / 15 |
+| gap_touches_sink | 39 / 14 |
+| gap_passenger_or_tug | 54 / 18 |
+| gap_no_coverage_mask | 119 / 58 |
+
+Sinks: 57.68N 32.53E (54 jump ends, 36 vessels), 60.05N 28.59E (3, 3),
+60.16N 28.07E (3, 3). Zero ENCOUNTER, SIDESLIP and SUSPECTED_COLLISION.
+Stored fix spacing: 2,885 intervals under 2 min, 70,315 of 9–11 min.
 
 ## Targets
 

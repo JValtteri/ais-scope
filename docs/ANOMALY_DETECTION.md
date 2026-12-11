@@ -920,7 +920,11 @@ in the Gulf of Finland and poor in the Danish straits is not ready.
 
 ### 9.4 Regression protection
 
-- Synthetic scenarios in `data/scenarios/` for unit tests.
+- Synthetic scenarios in `internal/detector/testdata/scenarios/` for golden
+  tests (`go test ./internal/detector/scenario/`); see the step 1 status in
+  `docs/plans/detect-rule-tuning.md` for the format and pending markers.
+- `ais-scope reevaluate -dry-run -report=json` on a database copy for
+  per-code and per-pattern counts against the stored baseline.
 - A downsampled "golden day" fixture for end-to-end detector counts.
 - A CI job that fails if the flag count for the golden day changes by more than a
   set tolerance without an explicit config version bump.
@@ -1034,5 +1038,7 @@ not a determination of wrongdoing."
 | Duplicate/out-of-order fixes | No flags |
 | Clock skew + 30 min gap | Gap flagged with low confidence or suppressed |
 
-The exact fixtures live in `data/scenarios/*.yaml`; the expected detection codes and
-minimum severity are asserted in unit tests. See [TESTING.md](TESTING.md).
+The scenarios in this table are unit tests in `internal/detector/*_test.go`.
+The priority-event and noise-pattern fixtures live in
+`internal/detector/testdata/scenarios/*.json`, with expected codes and counts
+asserted by `internal/detector/scenario`. See [TESTING.md](TESTING.md).
