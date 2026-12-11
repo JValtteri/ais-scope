@@ -102,6 +102,7 @@ func (s *Server) cached(next http.HandlerFunc) http.HandlerFunc {
 		key := r.URL.RequestURI() + "|v=" + strconv.FormatUint(s.version(), 10) + "|enc=" + encoding
 		entry, hit := s.cache.get(key, now)
 		if hit {
+			markFree(r)
 			if etagMatches(r.Header.Get("If-None-Match"), entry.etag) {
 				w.Header().Set("ETag", entry.etag)
 				w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"math"
 	"net"
 	"net/http"
@@ -11,7 +12,8 @@ import (
 
 const (
 	// A browser UI polls several endpoints every five seconds; this allows
-	// normal use with burst capacity while slowing abusive clients.
+	// normal use with burst capacity while slowing abusive clients. Only
+	// requests that do real work are charged: see withRateLimit.
 	requestsPerSecond = 2.0
 	requestBurst      = 60
 	maxTrackedClients = 4096
@@ -87,16 +89,52 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// refund returns a token reserved by allow, for a request that turned out to
+// cost nothing worth limiting.
+func (l *rateLimiter) refund(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if budget, ok := l.clients[ip]; ok {
+		budget.tokens = math.Min(requestBurst, budget.tokens+1)
+	}
+}
+
+// requestCharge records whether a request was served without real work.
+type requestCharge struct{ free bool }
+
+type chargeKey struct{}
+
+// markFree tells the rate limiter not to charge this request: a 304, a
+// response-cache hit, or a cached /health. Serving those costs a map lookup
+// and a write, so charging them would only throttle well-behaved polling and
+// playback while protecting nothing.
+func markFree(r *http.Request) {
+	if c, ok := r.Context().Value(chargeKey{}).(*requestCharge); ok {
+		c.free = true
+	}
+}
+
 // withRateLimit applies the per-IP bucket to API requests. Static files are
-// served without it because the API owns the expensive queries.
+// served without it because the API owns the expensive queries. A request
+// needs a token to be admitted; the token is given back when the handler
+// marks the request free, so only cache misses use up the budget.
 func (s *Server) withRateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") && !s.rate.allow(clientIP(r), time.Now()) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ip := clientIP(r)
+		if !s.rate.allow(ip, time.Now()) {
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, errTooManyRequests)
 			return
 		}
-		next.ServeHTTP(w, r)
+		charge := &requestCharge{}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), chargeKey{}, charge)))
+		if charge.free {
+			s.rate.refund(ip)
+		}
 	})
 }
 
