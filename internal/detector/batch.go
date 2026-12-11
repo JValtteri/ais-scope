@@ -1,7 +1,6 @@
 package detector
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -24,8 +23,24 @@ type Batch struct {
 	Port    PortFunc
 	Harbour HarbourFunc
 
-	seen map[string]bool
+	// seen holds the findings already returned, keyed by identity, with the
+	// newest fix time of the snapshot that produced them. Entries older than
+	// seenRetention are dropped so the map cannot grow without bound.
+	seen map[seenKey]time.Time
 }
+
+type seenKey struct {
+	code      string
+	mmsi      int64
+	related   int64
+	startedAt int64
+	endedAt   int64
+}
+
+// seenRetention bounds Batch.seen. It matches Encounter.prune: a day is far
+// longer than any pair window (10 min collision, 2 h encounter), so a finding
+// still inside a live window is never forgotten and re-emitted.
+const seenRetention = 24 * time.Hour
 
 func NewDefaultBatch() *Batch {
 	return &Batch{
@@ -36,7 +51,7 @@ func NewDefaultBatch() *Batch {
 		Teleport:   NewTeleport(DefaultTeleportConfig()),
 		Port:       NoPort,
 		Harbour:    HarbourDistanceM,
-		seen:       map[string]bool{},
+		seen:       map[seenKey]time.Time{},
 	}
 }
 
@@ -90,17 +105,31 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		out = append(out, b.Encounter.EvaluateCandidates(tracks, port, harbour, collisions)...)
 	}
 
+	now := latestFixTime(tracks)
+	if b.seen == nil {
+		b.seen = map[seenKey]time.Time{}
+	}
+	b.pruneSeen(now.Add(-seenRetention))
 	unique := []core.Anomaly{}
 	for _, a := range out {
-		key := fmt.Sprintf("%s:%d:%d:%d:%d", a.Code, a.MMSI, a.RelatedMMSI,
-			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
-		if b.seen[key] {
+		key := seenKey{a.Code, a.MMSI, a.RelatedMMSI, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+		if _, ok := b.seen[key]; ok {
+			b.seen[key] = now
 			continue
 		}
-		b.seen[key] = true
+		b.seen[key] = now
 		unique = append(unique, a)
 	}
 	return unique
+}
+
+// pruneSeen forgets findings last produced by a snapshot older than before.
+func (b *Batch) pruneSeen(before time.Time) {
+	for key, at := range b.seen {
+		if at.Before(before) {
+			delete(b.seen, key)
+		}
+	}
 }
 
 // EvaluateCandidates compares nearby tracks using a spatial grid instead of
