@@ -22,15 +22,20 @@
         <span class="spinner" aria-hidden="true"></span>
         <span id="load-status-text"></span>
       </div>
-      <div id="health" class="health loading"><span class="spinner" aria-hidden="true"></span> Loading health…</div>
-      <button id="about-toggle" class="icon-button" type="button" title="About this data"
-              aria-label="About this data" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
+      <span id="freshness" class="freshness loading" role="status" title="Data freshness">
+        <span class="fresh-dot" aria-hidden="true"></span><span id="freshness-text">Loading…</span>
+      </span>
+      <button id="about-toggle" class="icon-button" type="button" title="About this data, storage and map help"
+              aria-label="About this data, storage and map help" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
       <div id="about-menu" class="menu about-menu" hidden>
         <div class="menu-title">About this data</div>
+        <div id="health" class="health loading"><span class="spinner" aria-hidden="true"></span> Loading health…</div>
         <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
         <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0<br>
            Shorelines and inland waters: Natural Earth (public domain)<br>
            MID flags: ITU-R M.585 via mids.json (Apache-2.0)</p>
+        <div class="menu-title menu-subtitle">Using the map</div>
+        <p id="map-note" class="map-note">Drag to pan, scroll, pinch, or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
         <div class="menu-actions"><button id="about-close" type="button">Close</button></div>
       </div>
     </div>
@@ -41,7 +46,7 @@
       <div class="map-wrap">
         <div class="map-toolbar">
           <button id="filter-toggle" type="button" aria-expanded="false" aria-controls="filter-menu">Filters</button>
-          <label for="time-slider">Playhead</label>
+          <label for="time-slider" class="playhead-label">Playhead</label>
           <div class="slider-wrap">
             <input id="time-slider" type="range" min="0" max="1000" value="1000" step="1" aria-label="Replay position in stored time range">
             <div id="time-ticks" class="time-ticks" aria-hidden="true"></div>
@@ -112,11 +117,12 @@
             </div>
           </div>
         </div>
-
-        <p id="map-note" class="map-note">Drag to pan, scroll, pinch, or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
       </div>
 
-      <aside class="sidebar">
+      <aside class="sidebar" id="sidebar" aria-label="Vessel lists and detail">
+        <!-- Phones only: the sidebar is a bottom sheet over the map. -->
+        <button id="sheet-toggle" class="sheet-toggle" type="button"
+                aria-expanded="false" aria-controls="sidebar">Show list</button>
         <section class="card detail" id="detail" hidden>
           <div class="section-head">
             <h2>Vessel detail</h2>

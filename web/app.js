@@ -97,6 +97,10 @@ import {
   });
   const el = {
     health: document.getElementById("health"),
+    freshness: document.getElementById("freshness"),
+    freshnessText: document.getElementById("freshness-text"),
+    sidebar: document.getElementById("sidebar"),
+    sheetToggle: document.getElementById("sheet-toggle"),
     loadStatus: document.getElementById("load-status"),
     loadStatusText: document.getElementById("load-status-text"),
     throttleStatus: document.getElementById("throttle-status"),
@@ -767,10 +771,11 @@ import {
     const sourceError = health.ingest.last_error
       ? ` · <span class="source-error" title="${h(health.ingest.last_error)}">source error</span>`
       : "";
+    // Storage telemetry lives in the ⓘ popover; the header shows freshness only.
     el.health.innerHTML =
-      `${h(s.positions)} stored · ` +
-      `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
-      `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
+      `<div>${h(s.positions)} stored · ` +
+      `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags</div>` +
+      `<div>Last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}</div>` +
       `<span class="usage-meter" title="Database ${pct.toFixed(0)}% of limit">` +
       `<span class="meter-label">DB</span>` +
       `<span class="db-meter"><span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>` +
@@ -779,11 +784,34 @@ import {
       `<span class="meter-label">RAM</span>` +
       `<span class="db-meter"><span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span>` +
       `<span class="meter-value">${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB</span></span>`;
+    updateFreshness(health.ingest.last_success_at, health.ingest.last_error);
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
     renderTimeTicks();
     return health;
+  }
+
+  // Header freshness dot: how long ago the last successful ingest ran.
+  function updateFreshness(lastSuccess, lastError) {
+    const ts = lastSuccess ? Date.parse(lastSuccess) : NaN;
+    const minutes = Number.isFinite(ts) ? Math.max(0, (Date.now() - ts) / 60000) : null;
+    let level = "stale";
+    let text = "No ingest yet";
+    if (minutes !== null) {
+      level = minutes <= 5 ? "fresh" : minutes <= 30 ? "lagging" : "stale";
+      text = minutes < 1 ? "Live" : minutes < 90 ? `${Math.round(minutes)} min old`
+        : minutes < 48 * 60 ? `${Math.round(minutes / 60)} h old` : `${Math.round(minutes / 1440)} d old`;
+    }
+    if (lastError) {
+      level = "error";
+      text = `${text} · source error`;
+    }
+    el.freshness.className = `freshness ${level}`;
+    el.freshnessText.textContent = text;
+    el.freshness.title = minutes === null
+      ? "No successful ingest recorded"
+      : `Last ingest ${fmtTime(lastSuccess)}${lastError ? ` — source error: ${lastError}` : ""}`;
   }
 
   function selectedTime() {
@@ -1788,6 +1816,7 @@ import {
     if (lastDetailMMSI !== vessel.mmsi) {
       lastDetailMMSI = vessel.mmsi;
       state.incidentsExpanded = false;
+      if (isPhoneLayout()) setSheetOpen(true);
       el.detail.scrollIntoView({ behavior: "smooth", block: "start" });
     }
     renderDetailFields();
@@ -2133,7 +2162,11 @@ import {
   el.zoomIn.addEventListener("click", () => zoomAt(1 / 1.3));
   el.zoomOut.addEventListener("click", () => zoomAt(1.3));
   el.resetView.addEventListener("click", resetView);
-  el.focusVessel.addEventListener("click", focusSelectedVessel);
+  el.focusVessel.addEventListener("click", () => {
+    focusSelectedVessel();
+    // On phones the sheet covers the map; drop it so the fitted track shows.
+    if (isPhoneLayout()) setSheetOpen(false);
+  });
   el.pointPrev.addEventListener("click", () => stepTrackPoint(-1));
   el.pointNext.addEventListener("click", () => stepTrackPoint(1));
   el.pointLatest.addEventListener("click", showLatestPoint);
@@ -2319,6 +2352,30 @@ import {
     applyFilters();
   });
 
+  // --- phone bottom sheet ---------------------------------------------------
+  // Under 700 px the sidebar is a bottom sheet over the map (styles.css). It
+  // peeks with its first row visible and opens on demand or on a selection.
+  const phoneQuery = window.matchMedia("(max-width: 699px)");
+  function isPhoneLayout() {
+    return phoneQuery.matches;
+  }
+
+  function setSheetOpen(open) {
+    el.sidebar.classList.toggle("sheet-open", open);
+    el.sheetToggle.setAttribute("aria-expanded", String(open));
+    el.sheetToggle.textContent = open ? "Show map" : "Show list";
+    if (!open) el.sidebar.scrollTop = 0;
+  }
+
+  el.sheetToggle.addEventListener("click", () =>
+    setSheetOpen(!el.sidebar.classList.contains("sheet-open")));
+  // A tap anywhere on the peeking sheet opens it, so the visible tab row works.
+  el.sidebar.addEventListener("click", (event) => {
+    if (!isPhoneLayout() || el.sidebar.classList.contains("sheet-open")) return;
+    if (el.sheetToggle.contains(event.target)) return;
+    setSheetOpen(true);
+  });
+
   // --- about popover --------------------------------------------------------
   function toggleAboutMenu(open, returnFocus = false) {
     el.aboutMenu.hidden = !open;
@@ -2414,6 +2471,8 @@ import {
     })
     .catch((err) => {
       el.health.textContent = `Health error: ${err.message}`;
+      el.freshness.className = "freshness error";
+      el.freshnessText.textContent = "Health error";
       el.vesselList.innerHTML = `<li>Health error: ${h(err.message)}</li>`;
     });
 })();
