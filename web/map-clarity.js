@@ -185,6 +185,22 @@ export function projectZones(regional = [], project) {
   return zones;
 }
 
+// The projected zones to draw at replay time t (Unix ms): those whose span,
+// widened by padMs on both sides, contains t. t = null is the live view,
+// which shows every zone in the window, like the incident markers. A zone
+// without a readable span is always kept.
+export function zonesAt(zones, t, padMs = 0) {
+  if (t === null || t === undefined || !Number.isFinite(t)) return zones;
+  return zones.filter((z) => {
+    const start = Date.parse(z?.zone?.started_at);
+    const end = Date.parse(z?.zone?.ended_at);
+    if (!Number.isFinite(start) && !Number.isFinite(end)) return true;
+    const from = (Number.isFinite(start) ? start : end) - padMs;
+    const to = (Number.isFinite(end) ? end : start) + padMs;
+    return t >= from && t <= to;
+  });
+}
+
 function utcStamp(value) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return null;

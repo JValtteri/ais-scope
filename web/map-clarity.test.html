@@ -32,7 +32,7 @@
   <script type="module">
     import {
       clusterLevel, clusterMarkers, inZone, jumpStub, jumpThreshold, levelScale, projectZones,
-      splitJumps, zoneLabel,
+      splitJumps, zoneLabel, zonesAt,
     } from "./map-clarity.js";
     import { MapRenderer } from "./renderer.js";
 
@@ -187,6 +187,20 @@
       assert(!inZone([], { x: 3253, y: 232 }), "empty zone list matched");
     });
 
+    check("zonesAt keeps zones active at the replay time, padded by the incident window", () => {
+      const hour = 3600 * 1000;
+      const zones = projectZones([sink, { ...sink, started_at: "2026-03-02T09:00:00Z", ended_at: "2026-03-02T10:00:00Z" }], linear);
+      const at = (iso) => zonesAt(zones, Date.parse(iso), hour).map((z) => z.zone.started_at);
+      assert(at("2026-03-01T10:00:00Z").join() === sink.started_at, `inside: ${at("2026-03-01T10:00:00Z")}`);
+      assert(at("2026-03-01T08:15:00Z").length === 1, "within the pad before the start");
+      assert(at("2026-03-01T12:15:00Z").length === 1, "within the pad after the end");
+      assert(at("2026-03-01T13:00:00Z").length === 0, "zone shown 1.5 h after it ended");
+      assert(at("2026-03-01T07:00:00Z").length === 0, "zone shown 2 h before it started");
+      assert(zonesAt(zones, null, hour) === zones, "live view must keep every zone");
+      const undated = projectZones([{ ...sink, started_at: null, ended_at: "bad" }], linear);
+      assert(zonesAt(undated, Date.parse("2020-01-01T00:00:00Z"), hour).length === 1, "undated zone dropped");
+    });
+
     // --- renderer integration ------------------------------------------
 
     const renderer = new MapRenderer({
@@ -287,6 +301,25 @@
       // The stub at the origin outside the zone is still drawn.
       const origin = renderer.toScreen({ x: 45, y: 150 }, t);
       assert(pixel(origin.x + 8, origin.y)[3] > 0, "origin stub missing");
+    });
+
+    check("a zone outside the replay time is neither drawn nor picked, but still hides its jumps", () => {
+      const t = renderer.transform();
+      const c = renderer.toScreen(sinkZone, t);
+      renderer.setScene({ ...base, flaggedTracks: [], incidents: [], zones: [], visibleZones: [] });
+      renderer.draw();
+      const empty = [...pixel(c.x + 9, c.y)].join(",");
+      const intoSink = {
+        ...jumpTrack, mmsi: "spoofed-late",
+        points: [{ x: 40, y: 150 }, { x: 45, y: 150 }, { x: 350, y: 150 },
+          { x: 60, y: 150 }, { x: 65, y: 150 }],
+      };
+      renderer.setScene({ ...base, flaggedTracks: [intoSink], incidents: [], zones: [sinkZone], visibleZones: [] });
+      renderer.draw();
+      assert([...pixel(c.x + 9, c.y)].join(",") === empty, "inactive zone circle painted");
+      assert([...pixel(c.x - 3.4, c.y)].join(",") === empty, "jump ring stacked on the inactive zone");
+      const pick = renderer.pick(...client(352, 150));
+      assert(!pick || pick.kind !== "zone", "inactive zone is pickable");
     });
 
     check("without zones the jump ring is drawn as before", () => {

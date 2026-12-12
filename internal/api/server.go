@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,7 @@ type Server struct {
 	cache   *responseCache
 
 	healthCache healthCache
+	flagJSON    *flagJSONCache
 }
 
 type Option func(*Server)
@@ -75,6 +77,8 @@ func New(st *store.Store, webDir string, opts ...Option) *Server {
 		rate:    newRateLimiter(),
 		heavy:   make(chan struct{}, maxConcurrentHeavy),
 		cache:   newResponseCache(),
+
+		flagJSON: newFlagJSONCache(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -366,14 +370,16 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		order = order[:limit]
 	}
 
-	items := make([]map[string]any, 0, len(order))
+	vessels, err := s.flagVessels(ctx, order)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	enc := s.flagJSON.begin()
+	items := make([][]byte, 0, len(order))
 	for _, mmsi := range order {
-		vessel, _, err := s.vesselInfo(ctx, mmsi)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		fixes, err := s.trackFixes(ctx, mmsi, from, to, flagTrackRows)
+		vessel := vessels[mmsi]
+		fixes, err := s.mapTrack(ctx, mmsi, from, to, flagTrackRows)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -386,11 +392,11 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		for _, f := range fixes {
 			points = append(points, []any{round7(f.Lon), round7(f.Lat), f.EventTS.UnixMilli()})
 		}
-		flags := make([]map[string]any, 0, len(byMMSI[mmsi]))
+		flags := make([][]byte, 0, len(byMMSI[mmsi]))
 		firstByIncident := map[string]core.Anomaly{}
 		maxSeverity := 0.0
 		for _, a := range byMMSI[mmsi] {
-			flags = append(flags, anomalyJSON(a, firsts[anomalyKey(a)], relatedNames[a.RelatedMMSI]))
+			flags = append(flags, enc.anomaly(a, firsts[anomalyKey(a)], relatedNames[a.RelatedMMSI]))
 			key := incidentKey(a)
 			current, ok := firstByIncident[key]
 			if !ok || a.StartedAt.Before(current.StartedAt) ||
@@ -407,35 +413,74 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 		for _, a := range firstByIncident {
 			incidents = append(incidents, a)
 		}
+		// Fully ordered, so an unchanged data set gives the same bytes (and
+		// ETag) on every rebuild.
 		sort.Slice(incidents, func(i, j int) bool {
-			if incidents[i].StartedAt.Equal(incidents[j].StartedAt) {
-				return incidents[i].Code < incidents[j].Code
+			a, b := incidents[i], incidents[j]
+			switch {
+			case !a.StartedAt.Equal(b.StartedAt):
+				return a.StartedAt.After(b.StartedAt)
+			case a.Code != b.Code:
+				return a.Code < b.Code
+			case !a.EndedAt.Equal(b.EndedAt):
+				return a.EndedAt.Before(b.EndedAt)
 			}
-			return incidents[i].StartedAt.After(incidents[j].StartedAt)
+			return incidentKey(a) < incidentKey(b)
 		})
-		incidentJSON := make([]map[string]any, 0, len(incidents))
+		incidentJSON := make([][]byte, 0, len(incidents))
 		for _, a := range incidents {
-			incidentJSON = append(incidentJSON, anomalyJSON(a, true, relatedNames[a.RelatedMMSI]))
+			incidentJSON = append(incidentJSON, enc.anomaly(a, true, relatedNames[a.RelatedMMSI]))
 		}
 		country := core.CountryFromMMSI(mmsi)
 		name := ""
 		if vessel != nil {
 			name = vessel.Name
 		}
-		items = append(items, map[string]any{
-			"mmsi": mmsi, "name": name, "flag": country.ISO2,
-			"flag_emoji": country.Emoji(), "country_name": country.Name,
-			"ship_type":    vesselShipType(vessel),
-			"max_severity": maxSeverity, "anomalies": flags,
-			"incidents": incidentJSON, "incident_count": len(incidentJSON),
-			"points": points, "points_total": total,
-		})
+		// Keys in sorted order: the bytes match encoding a map.
+		var item bytes.Buffer
+		item.Grow(256 + 40*len(points) + encodedLen(flags) + encodedLen(incidentJSON))
+		jw := jsonWriter{buf: &item}
+		jw.open()
+		jw.array("anomalies", flags)
+		jw.value("country_name", country.Name)
+		jw.value("flag", country.ISO2)
+		jw.value("flag_emoji", country.Emoji())
+		jw.value("incident_count", len(incidentJSON))
+		jw.array("incidents", incidentJSON)
+		jw.value("max_severity", maxSeverity)
+		jw.value("mmsi", mmsi)
+		jw.value("name", name)
+		jw.value("points", points)
+		jw.value("points_total", total)
+		jw.value("ship_type", vesselShipType(vessel))
+		jw.close()
+		items = append(items, item.Bytes())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(items),
-		"items": items, "regional": regional, "attribution": Attribution,
-		"caveat": "Review flags are evidence for human review, not a determination of wrongdoing or contact.",
-	})
+	enc.finish()
+	regionalJSON := make([][]byte, 0, len(regional))
+	for _, z := range regional {
+		raw, err := json.Marshal(z)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		regionalJSON = append(regionalJSON, raw)
+	}
+	var out bytes.Buffer
+	out.Grow(512 + encodedLen(items) + encodedLen(regionalJSON))
+	jw := jsonWriter{buf: &out}
+	jw.open()
+	jw.value("attribution", Attribution)
+	jw.value("caveat", "Review flags are evidence for human review, not a determination of wrongdoing or contact.")
+	jw.value("count", len(items))
+	jw.array("items", items)
+	jw.array("regional", regionalJSON)
+	jw.close()
+	out.WriteByte('\n')
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out.Bytes())
 }
 
 // isRegionalZone reports a finding about an area rather than a vessel: an
@@ -505,6 +550,42 @@ func (s *Server) trackFixes(ctx context.Context, mmsi int64, from, to time.Time,
 	return s.store.Fixes(ctx, mmsi, from, to, limit)
 }
 
+// mapTrack reads a /map/flags track: from the replay index when a traffic
+// buffer is attached (no SQLite query), otherwise from the store.
+func (s *Server) mapTrack(ctx context.Context, mmsi int64, from, to time.Time, limit int) ([]core.Fix, error) {
+	if s.traffic != nil {
+		return s.traffic.MapTrack(ctx, mmsi, from, to, limit)
+	}
+	return s.store.Fixes(ctx, mmsi, from, to, limit)
+}
+
+// flagVessels returns metadata for the flagged vessels in one batch: from
+// the traffic buffer's metadata cache when attached, otherwise one store
+// lookup per vessel. A vessel without metadata maps to nil, which renders the
+// same as an empty record.
+func (s *Server) flagVessels(ctx context.Context, ids []int64) (map[int64]*core.Vessel, error) {
+	out := make(map[int64]*core.Vessel, len(ids))
+	if s.traffic != nil {
+		meta, err := s.traffic.VesselMeta(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, v := range meta {
+			v := v
+			out[id] = &v
+		}
+		return out, nil
+	}
+	for _, id := range ids {
+		v, _, err := s.store.Vessel(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out[id] = v
+	}
+	return out, nil
+}
+
 func (s *Server) flagsInWindow(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
 	if s.traffic != nil {
 		return s.traffic.Anomalies(ctx, from, to, limit)
@@ -520,17 +601,22 @@ func incidentKey(a core.Anomaly) string {
 	return fmt.Sprintf("legacy-%d-%s-%d-%d", a.MMSI, a.Code, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
 }
 
-// anomalyKey uniquely identifies one finding, including repeated findings in
+// findingKey uniquely identifies one finding, including repeated findings in
 // the same incident.
-func anomalyKey(a core.Anomaly) string {
-	return fmt.Sprintf("%d-%s-%s-%d-%d", a.MMSI, a.Code, a.DetectorVersion,
-		a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
+type findingKey struct {
+	mmsi           int64
+	code, version  string
+	started, ended int64
+}
+
+func anomalyKey(a core.Anomaly) findingKey {
+	return findingKey{a.MMSI, a.Code, a.DetectorVersion, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
 }
 
 // firstIncidents marks the earliest finding of each incident. Only those are
 // listed in the UI; every finding is still drawn on the map.
-func firstIncidents(anomalies []core.Anomaly) map[string]bool {
-	out := map[string]bool{}
+func firstIncidents(anomalies []core.Anomaly) map[findingKey]bool {
+	out := map[findingKey]bool{}
 	first := map[string]core.Anomaly{}
 	for _, a := range anomalies {
 		key := incidentKey(a)
@@ -551,6 +637,7 @@ func firstIncidents(anomalies []core.Anomaly) map[string]bool {
 // and older rows without a stored name still show one when metadata exists.
 func (s *Server) relatedNames(ctx context.Context, anomalies []core.Anomaly) map[int64]string {
 	names := map[int64]string{}
+	ids := make([]int64, 0)
 	for _, a := range anomalies {
 		if a.RelatedMMSI == 0 {
 			continue
@@ -559,11 +646,16 @@ func (s *Server) relatedNames(ctx context.Context, anomalies []core.Anomaly) map
 			continue
 		}
 		names[a.RelatedMMSI] = ""
-		v, _, err := s.vesselInfo(ctx, a.RelatedMMSI)
-		if err != nil || v == nil {
-			continue
+		ids = append(ids, a.RelatedMMSI)
+	}
+	vessels, err := s.flagVessels(ctx, ids)
+	if err != nil {
+		return names
+	}
+	for id, v := range vessels {
+		if v != nil {
+			names[id] = strings.TrimSpace(v.Name)
 		}
-		names[a.RelatedMMSI] = strings.TrimSpace(v.Name)
 	}
 	return names
 }

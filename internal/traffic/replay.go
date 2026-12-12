@@ -1,8 +1,11 @@
 package traffic
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
+	"sync"
 
 	"ais-scope/internal/core"
 )
@@ -23,6 +26,7 @@ const (
 
 // replayTrack is one vessel's recorded positions.
 type replayTrack struct {
+	mmsi   int64
 	series Series
 	source string
 }
@@ -42,6 +46,14 @@ type replayIndex struct {
 	fixes    int
 	bytes    int64
 	maxBytes int64
+
+	// sorted lists the tracks by MMSI for frame batches. Writers (who hold
+	// Buffer.mu exclusively) set sortedDirty when a track is added or
+	// removed; readers rebuild it under sortedMu while holding Buffer.mu
+	// for reading.
+	sortedMu    sync.Mutex
+	sorted      []*replayTrack
+	sortedDirty bool
 }
 
 func newReplayIndex(maxBytes int64) *replayIndex {
@@ -65,8 +77,9 @@ func (x *replayIndex) add(f core.Fix) {
 	}
 	tr := x.tracks[f.MMSI]
 	if tr == nil {
-		tr = &replayTrack{source: f.Source}
+		tr = &replayTrack{mmsi: f.MMSI, source: f.Source}
 		x.tracks[f.MMSI] = tr
+		x.sortedDirty = true
 		x.bytes += replayTrackOverhead + int64(len(f.Source))
 	}
 	if f.Source != "" && f.Source != tr.source {
@@ -99,11 +112,12 @@ func (x *replayIndex) seed(mmsi int64, fixes []core.Fix) {
 		x.bytes -= replayTrackOverhead + int64(len(old.source)) + old.series.Bytes()
 		x.fixes -= old.series.Len()
 	}
-	tr := &replayTrack{series: *NewSeries(len(fixes)), source: fixes[len(fixes)-1].Source}
+	tr := &replayTrack{mmsi: mmsi, series: *NewSeries(len(fixes)), source: fixes[len(fixes)-1].Source}
 	for _, f := range fixes {
 		tr.series.Append(CompactFromFix(f))
 	}
 	x.tracks[mmsi] = tr
+	x.sortedDirty = true
 	x.bytes += replayTrackOverhead + int64(len(tr.source)) + tr.series.Bytes()
 	x.fixes += tr.series.Len()
 	if last, ok := tr.series.Last(); ok && last.TS > x.newest {
@@ -148,6 +162,7 @@ func (x *replayIndex) trim() {
 				x.bytes -= replayTrackOverhead + int64(len(tr.source)) + before
 				x.fixes -= n
 				delete(x.tracks, mmsi)
+				x.sortedDirty = true
 				continue
 			}
 			// Keep the newest fix before the horizon as the anchor.
@@ -168,6 +183,25 @@ func (x *replayIndex) refreshOldest() {
 			x.oldest = f.TS
 		}
 	}
+}
+
+// sortedTracks returns the tracks ordered by MMSI. The caller holds
+// Buffer.mu (for reading is enough) and must not modify the slice.
+func (x *replayIndex) sortedTracks() []*replayTrack {
+	x.sortedMu.Lock()
+	defer x.sortedMu.Unlock()
+	if x.sortedDirty || len(x.sorted) != len(x.tracks) {
+		// A new slice: a reader from before the last write may still hold
+		// the old one.
+		sorted := make([]*replayTrack, 0, len(x.tracks))
+		for _, tr := range x.tracks {
+			sorted = append(sorted, tr)
+		}
+		x.sorted = sorted
+		slices.SortFunc(x.sorted, func(a, b *replayTrack) int { return cmp.Compare(a.mmsi, b.mmsi) })
+		x.sortedDirty = false
+	}
+	return x.sorted
 }
 
 // asOf returns, for every indexed vessel inside bbox, its newest fix at or
@@ -240,6 +274,7 @@ func (x *replayIndex) prune(unflaggedCut, flaggedCut int64, flagged func(int64) 
 			x.bytes -= replayTrackOverhead + int64(len(tr.source)) + before
 			x.fixes -= n
 			delete(x.tracks, mmsi)
+			x.sortedDirty = true
 			continue
 		}
 		x.bytes += tr.series.Bytes() - before

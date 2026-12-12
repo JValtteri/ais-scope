@@ -3,8 +3,7 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
+	"hash/crc64"
 	"net/http"
 	"strconv"
 	"strings"
@@ -170,12 +169,15 @@ func (s *Server) cached(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 		}
-		sum := sha256.Sum256(payload)
+		// The ETag only has to tell versions of one URL apart. CRC-64 is
+		// table-driven on 32-bit ARM, where SHA-256 has no assembly and
+		// cost tens of ms per megabyte of payload on the Pi (ticket 09).
+		sum := crc64.Checksum(payload, etagTable)
 		entry = cacheEntry{
 			status:  capture.status,
 			header:  header,
 			body:    bytes.Clone(payload),
-			etag:    `"` + hex.EncodeToString(sum[:8]) + `"`,
+			etag:    `"` + strconv.FormatUint(sum, 16) + `"`,
 			expires: now.Add(cachedTTL),
 		}
 		entry.header.Set("ETag", entry.etag)
@@ -188,6 +190,8 @@ func (s *Server) cached(next http.HandlerFunc) http.HandlerFunc {
 func acceptsGzip(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
 }
+
+var etagTable = crc64.MakeTable(crc64.ECMA)
 
 func etagMatches(header, etag string) bool {
 	if header == "" || etag == "" {
