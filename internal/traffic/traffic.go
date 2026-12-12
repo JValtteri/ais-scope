@@ -529,6 +529,12 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 		// newest position is kept in RAM for the UI.
 	}
 
+	n, err := b.persistEvidenceLocked(ctx, f, found)
+	if err != nil {
+		return result, err
+	}
+	result.PersistedFixes += n
+
 	b.latest[mmsi] = f
 	b.enforceLimitLocked()
 	return result, nil

@@ -192,3 +192,65 @@ func TestBlackoutGapFiresLiveOnce(t *testing.T) {
 		t.Fatalf("after restart: %d gap findings, want the original one: %+v", len(again), again)
 	}
 }
+
+// pairStub flags SUSPECTED_COLLISION with a related vessel on one fix.
+type pairStub struct {
+	at      time.Time
+	related int64
+}
+
+func (d pairStub) Evaluate(fixes []core.Fix) []core.Anomaly {
+	last := fixes[len(fixes)-1]
+	if last.MMSI == d.related || !last.EventTS.Equal(d.at) {
+		return nil
+	}
+	return []core.Anomaly{{
+		MMSI: last.MMSI, RelatedMMSI: d.related, Code: "SUSPECTED_COLLISION",
+		DetectorVersion: "stub-v1", StartedAt: last.EventTS.Add(-2 * time.Minute), EndedAt: last.EventTS,
+		Severity: 0.9, Confidence: 0.9, Summary: "stub", Evidence: []byte(`{}`),
+	}}
+}
+
+// TestEvidenceWindowStoresBothVesselsAtFullResolution checks plan step 3:
+// a priority finding persists every raw fix from 30 min before it to 30 min
+// after it, for both vessels of the pair.
+func TestEvidenceWindowStoresBothVesselsAtFullResolution(t *testing.T) {
+	const a, rel = int64(230000001), int64(230000002)
+	event := testStart.Add(90 * time.Minute)
+	st := openTestStore(t)
+	b := New(st, Config{}, WithDetector(pairStub{at: event, related: rel}))
+	fixes := []core.Fix{}
+	for i := 0; i < 180; i++ {
+		at := testStart.Add(time.Duration(i) * time.Minute)
+		for _, mmsi := range []int64{a, rel} {
+			f := testFix(60+float64(i)*1e-3, at)
+			f.MMSI = mmsi
+			fixes = append(fixes, f)
+		}
+	}
+	ingestByPoll(t, b, fixes)
+
+	// The finding spans event-2m..event, so the window is event-32m..event+30m.
+	from, to := event.Add(-32*time.Minute), event.Add(30*time.Minute)
+	for _, mmsi := range []int64{a, rel} {
+		stored, err := st.Fixes(context.Background(), mmsi, from, to, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 63 {
+			t.Fatalf("vessel %d: %d stored fixes in the evidence window, want 63 (one a minute)", mmsi, len(stored))
+		}
+		late, err := st.Fixes(context.Background(), mmsi, to.Add(time.Millisecond), testStart.Add(3*time.Hour), 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(late) > 30 {
+			t.Fatalf("vessel %d: %d fixes stored after the window; it must close", mmsi, len(late))
+		}
+	}
+	// The flagged fix keeps its flag code; evidence copies never overwrite it.
+	stored, err := st.Fixes(context.Background(), a, event, event, 10)
+	if err != nil || len(stored) != 1 || stored[0].FlagCode != "SUSPECTED_COLLISION" {
+		t.Fatalf("flagged fix = %+v, err %v", stored, err)
+	}
+}

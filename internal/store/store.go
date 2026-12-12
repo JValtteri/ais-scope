@@ -141,6 +141,10 @@ const fixColumns = `mmsi, event_ts, received_at, lat, lon, sog, cog, heading, ro
 // snapshots of 5,000 tracks stay well below the 100 MiB database budget.
 const maxReplaySnapshots = 16
 
+// flaggedMMSI selects every vessel named by a finding, as subject or as the
+// other vessel of a pair.
+const flaggedMMSI = `SELECT mmsi FROM anomaly UNION SELECT related_mmsi FROM anomaly WHERE related_mmsi <> 0`
+
 // DefaultFlaggedRetention keeps tracks with review flags for a year; unflagged
 // history uses the shorter retention supplied to Open.
 const DefaultFlaggedRetention = 365 * 24 * time.Hour
@@ -1058,10 +1062,12 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err erro
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff); err != nil {
 		return 0, err
 	}
+	// The other vessel of a pair finding is protected too: its evidence
+	// window is half of the finding's evidence.
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM position
-WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
-   OR (mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)`,
+WHERE (mmsi IN (`+flaggedMMSI+`) AND event_ts < ?)
+   OR (mmsi NOT IN (`+flaggedMMSI+`) AND event_ts < ?)`,
 		flaggedCutoff, unflaggedCutoff)
 	if err != nil {
 		return 0, err
@@ -1078,7 +1084,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 		res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position
-  WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)
+  WHERE mmsi NOT IN (`+flaggedMMSI+`)
   ORDER BY event_ts LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
 		if err != nil {
