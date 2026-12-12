@@ -147,7 +147,13 @@ func (e findingEvidence) endpoints() ([2][2]float64, bool) {
 	return [2][2]float64{{*e.FromLat, *e.FromLon}, {*e.ToLat, *e.ToLon}}, true
 }
 
-func isJump(code string) bool { return code == "TELEPORT" || code == "POSITION_OUTLIER" }
+// isJump: findings that carry one position jump's endpoints. An
+// INTERFERENCE_EPISODE carries its first jump, so after step 6 the jump
+// patterns count episodes (one per vessel transit) instead of single jumps,
+// and the sinks stay visible.
+func isJump(code string) bool {
+	return code == "TELEPORT" || code == "POSITION_OUTLIER" || code == "INTERFERENCE_EPISODE"
+}
 
 func isGap(code string) bool { return len(code) > 4 && code[:4] == "GAP_" && code != "GAP_AT_BERTH" }
 
