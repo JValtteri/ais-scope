@@ -10,7 +10,7 @@ import (
 
 const (
 	CollisionDetector = "suspected_collision"
-	CollisionVersion  = "suspected_collision-v0.2"
+	CollisionVersion  = "suspected_collision-v0.3"
 )
 
 type CollisionConfig struct {
@@ -34,6 +34,13 @@ type CollisionConfig struct {
 	MaxTrackAge        time.Duration
 	StaleAfter         time.Duration
 	StationarySOGKn    float64
+	// ApproachLookback and MinApproachClosingKn describe the final approach:
+	// the range closing rate over the ApproachLookback before CPA. Below
+	// MinApproachClosingKn the vessels were brought alongside under control
+	// (pilot boarding, a patrol stopping a ship, a planned rendezvous), so a
+	// stop at CPA is not collision evidence.
+	ApproachLookback     time.Duration
+	MinApproachClosingKn float64
 }
 
 func DefaultCollisionConfig() CollisionConfig {
@@ -58,6 +65,10 @@ func DefaultCollisionConfig() CollisionConfig {
 		MaxTrackAge:        120 * time.Minute,
 		StaleAfter:         20 * time.Minute,
 		StationarySOGKn:    0.5,
+		// A ship that hits another closes at its own speed until contact; one
+		// that comes alongside has shed almost all of it in the last minute.
+		ApproachLookback:     60 * time.Second,
+		MinApproachClosingKn: 3,
 	}
 }
 
@@ -131,6 +142,12 @@ func NewSuspectedCollision(cfg CollisionConfig) *SuspectedCollision {
 	if cfg.StationarySOGKn <= 0 {
 		cfg.StationarySOGKn = def.StationarySOGKn
 	}
+	if cfg.ApproachLookback <= 0 {
+		cfg.ApproachLookback = def.ApproachLookback
+	}
+	if cfg.MinApproachClosingKn <= 0 {
+		cfg.MinApproachClosingKn = def.MinApproachClosingKn
+	}
 	return &SuspectedCollision{cfg: cfg, port: NoPort, harbour: HarbourDistanceM}
 }
 
@@ -200,6 +217,9 @@ func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc
 		end = bTrack[len(bTrack)-1].EventTS
 	}
 	start := end.Add(-d.cfg.PairWindow)
+	// The final approach can begin before the pair window, so it is measured
+	// on the whole supplied tracks.
+	aFull, bFull := aTrack, bTrack
 	aTrack = fixesBetween(aTrack, start, end)
 	bTrack = fixesBetween(bTrack, start, end)
 	if len(aTrack) < d.cfg.MinFixes || len(bTrack) < d.cfg.MinFixes {
@@ -240,6 +260,13 @@ func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc
 	// A majority of anchored/moored/aground reports is a stronger benign
 	// explanation than a low reported SOG alone (COG becomes noisy at anchor).
 	if stationaryByStatus(preA) || stationaryByStatus(preB) {
+		return nil
+	}
+	// A controlled approach: the range was closing slowly just before CPA.
+	// When the closing rate cannot be measured (a fix gap, or CPA at the start
+	// of the window) the finding is kept.
+	approachKn, hasApproach := approachClosingKn(aFull, bFull, cpa, d.cfg.ApproachLookback, 3*d.cfg.MaxInterpolationS)
+	if hasApproach && approachKn < d.cfg.MinApproachClosingKn {
 		return nil
 	}
 	ta, tb := transition(aTrack, cpa.at), transition(bTrack, cpa.at)
@@ -321,6 +348,7 @@ func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc
 		"cpa_b_lon":           round(cpa.lonB, 6),
 		"cpa_interpolated":    cpa.interpolated,
 		"closing_speed_kn":    round(cpa.closingKn, 2),
+		"approach_closing_kn": approachEvidence(approachKn, hasApproach),
 		"port_distance_m":     portDistanceM,
 		"port_exclusion_m":    d.cfg.PortDistanceM,
 		"pre_sog_kn":          round(mathMax(ta.preSOG, tb.preSOG), 2),
@@ -350,6 +378,29 @@ func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc
 		cpa.at, cpa.at, severity, confidence, summary, evidence)
 	anomaly.RelatedMMSI = highMMSI
 	return []core.Anomaly{anomaly}
+}
+
+// approachClosingKn is the mean rate at which the range shrank over the
+// lookback before CPA, in knots. Positions at the start of the lookback are
+// interpolated between fixes at most maxGap apart; ok is false when either
+// track has no such bracket.
+func approachClosingKn(a, b []core.Fix, cpa cpaResult, lookback, maxGap time.Duration) (float64, bool) {
+	at := cpa.at.Add(-lookback)
+	prevA, nextA, okA := bracketFix(a, at)
+	prevB, nextB, okB := bracketFix(b, at)
+	if !okA || !okB || nextA.EventTS.Sub(prevA.EventTS) > maxGap || nextB.EventTS.Sub(prevB.EventTS) > maxGap {
+		return 0, false
+	}
+	pa, pb := interpolate(prevA, nextA, at), interpolate(prevB, nextB, at)
+	closedM := core.DistanceM(pa.Lat, pa.Lon, pb.Lat, pb.Lon) - cpa.distanceM
+	return math.Max(0, closedM) / lookback.Hours() / 1852, true
+}
+
+func approachEvidence(kn float64, ok bool) any {
+	if !ok {
+		return "unknown"
+	}
+	return round(kn, 2)
 }
 
 type kinematic struct {

@@ -681,6 +681,28 @@ B) course change: |ΔCOG| ≥ 30° between adjacent fixes near CPA
 C) sideslip change: |Δ(COG − heading)| ≥ 30° between adjacent fixes near CPA
 ```
 
+**Controlled approach (`suspected_collision-v0.3`):** a ship that hits another
+closes the range at about its own speed until contact; one that is brought
+alongside (pilot boarding, a patrol stopping a ship, a planned rendezvous) has
+shed nearly all of it by then. The detector measures the mean range closing rate
+over the `approach_lookback` (60 s) before CPA, from positions interpolated on the
+whole supplied tracks (the approach can start before the pair window), between
+fixes at most 180 s apart:
+
+```
+approach_closing_kn = max(0, range(cpa_time − 60 s) − cpa_m) / 60 s
+approach_closing_kn < 3 kn  →  suppress (controlled alongside approach)
+```
+
+3 kn sits between the two cases: a ship that runs into another at 5 kn or more
+closes at about that speed in its last minute, while a vessel stopping alongside from 20 kn with a 4-min
+deceleration closes the last minute at about 2–3 kn, and two ships already lying
+alongside that then depart close at well under 1 kn. When the rate cannot be
+measured (a fix gap over 180 s at the lookback time, or CPA within a minute of
+the first fix), the finding is kept and `approach_closing_kn` is `"unknown"`.
+The decision is local to the collision detector: the encounter finding that
+would describe the same meeting comes only after 45 min of separation.
+
 Excess deceleration beyond 2× the type limit and a silent track end within
 500 m of the other vessel are corroborating evidence, not standalone triggers.
 A majority of at-anchor/moored/aground status in the pre-CPA window suppresses a
@@ -731,7 +753,7 @@ it is now a required gate.
   limitation in the evidence card.
 
 **Evidence:** both MMSIs, CPA and time, observed vs interpolated flag, projected
-positions at CPA, closing speed, pre/post SOG, deceleration, course change,
+positions at CPA, closing speed, approach closing rate, pre/post SOG, deceleration, course change,
 track-end flag, distance to port, coverage fraction, and both track segments.
 The UI summary is "Two vessels came within 84 m at 14:32 UTC; one lost 11 kn in
 40 s. AIS cannot confirm contact."
@@ -753,7 +775,7 @@ or "accident" in the primary label.
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
 | `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
-| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change | 0.60–0.95 |
+| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
 | `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
@@ -849,6 +871,7 @@ buffer and persisted on graceful shutdown.
 | Anchored vessels swinging | `suspected_collision` | 3 kn median pre-speed, majority at-anchor/moored status suppression |
 | Stale stored track | `suspected_collision` | 120 min snapshot-relative age gate; no fallback to the whole track |
 | Tug / pilot / towing operation | `suspected_collision` | Downweight and require stronger kinematics; never treat proximity alone as a flag |
+| Vessel brought alongside under control (pilot boarding, interdiction, rendezvous) | `suspected_collision` | Range closing < 3 kn over the minute before CPA suppresses |
 | Single position glitch creating a pair | `suspected_collision` | Clean and outlier-filter tracks before pairing |
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
 | AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
@@ -961,6 +984,8 @@ suspected_collision:
   track_end_min: 30
   port_buffer_km: 1
   max_interpolation_s: 60
+  approach_lookback_s: 60       # range closing rate measured over this
+  min_approach_closing_kn: 3    # below: controlled alongside approach, suppress
 
 scoring:
   weights:

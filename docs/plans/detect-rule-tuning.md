@@ -190,7 +190,7 @@ ferries leaving coverage) must rank low.
 | | no SUSPECTED_COLLISION | P | P |
 | priority-interdiction | one ENCOUNTER | S step 4 | S step 4 |
 | | kind = interdiction | S step 4 | S step 4 |
-| | no SUSPECTED_COLLISION | S step 4 | S step 4 (failed once step 3 fixed A7) |
+| | no SUSPECTED_COLLISION | P (step 4) | P (step 4) |
 | priority-anchor-drop | one ANCHOR_DROP (step 4), no SPEED_DROP | P | P |
 | | no SIDESLIP at anchor | P | P |
 | priority-anchor-drag | SIDESLIP fires | P | P |
@@ -404,8 +404,18 @@ reference DB is about 9 s.
   `noise-compass-offset` (32° offset from first sight through a turn and a
   slow-down, plus 15° leeway) must stay quiet; v0.1 gave 45 findings there.
   Not done: proximity to seabed infrastructure (no dataset yet).
-- Rendezvous vs interdiction, collision controlled-approach suppression:
-  not started.
+- **Collision controlled-approach suppression: done.**
+  `suspected_collision-v0.3`. The range closing rate over the 60 s before
+  CPA, measured on the whole supplied tracks (fix brackets ≤ 180 s), must
+  be ≥ 3 kn; below that the vessels were brought alongside under control
+  and the finding is dropped. Unmeasurable (sparse fixes) keeps the
+  finding, evidence `approach_closing_kn: "unknown"`. Decided inside the
+  collision detector, since the encounter finding comes 45 min later. The
+  interdiction fixture's collision (CPA when the two lying-alongside ships
+  depart, closing 0.1 kn) is gone in both modes. On the reference DB all 13
+  collisions are "unknown" (stored fixes too sparse), so this rule alone
+  removes none of them.
+- Rendezvous vs interdiction: not started.
 
 ## Targets
 

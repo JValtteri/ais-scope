@@ -33,7 +33,6 @@
      "why": "the finding must say interdiction (fast approach, other vessel stops), not rendezvous",
      "pending": {"*": "step 4: ENCOUNTER evidence has no kind; step 4 adds rendezvous vs interdiction"}},
     {"id": "not-collision", "codes": ["SUSPECTED_COLLISION"], "max": 0,
-     "why": "a controlled stop alongside is not a collision",
-     "pending": {"*": "step 4: the patrol's 22 to 0 kn stop 48 m from the cargo ship fires SUSPECTED_COLLISION (in full mode too, since step 3 made re-evaluation cover the whole pair history); the interdiction rule must claim a fast approach that ends alongside"}}
+     "why": "a controlled stop alongside is not a collision"}
   ]
 }

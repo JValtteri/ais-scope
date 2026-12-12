@@ -475,6 +475,38 @@ func TestSuspectedCollisionPairIsSymmetric(t *testing.T) {
 	}
 }
 
+// A vessel that sheds its speed and comes alongside a stopped one closes the
+// last minute at about 1 kn: a controlled approach, not a collision, even
+// though its speed drop near CPA is the usual trigger.
+func TestCollisionSuppressesControlledAlongsideApproach(t *testing.T) {
+	a := []core.Fix{
+		fix(0, 59.0000, 20.0000, withMMSI(230000001), withSOG(8), withCOG(90), withHDG(90)),
+		fix(60, 59.0000, 20.0040, withMMSI(230000001), withSOG(5), withCOG(90), withHDG(90)),
+		fix(120, 59.0000, 20.0045, withMMSI(230000001), withSOG(1), withCOG(90), withHDG(90)),
+		fix(180, 59.0000, 20.0045, withMMSI(230000001), withSOG(0), withCOG(90), withHDG(90)),
+	}
+	b := []core.Fix{
+		fix(0, 59.0000, 20.0050, withMMSI(230000002), withSOG(0), withCOG(90), withHDG(90)),
+		fix(60, 59.0000, 20.0050, withMMSI(230000002), withSOG(0), withCOG(90), withHDG(90)),
+		fix(120, 59.0000, 20.0050, withMMSI(230000002), withSOG(0), withCOG(90), withHDG(90)),
+		fix(180, 59.0000, 20.0050, withMMSI(230000002), withSOG(0), withCOG(90), withHDG(90)),
+	}
+	if dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort); len(dets) != 0 {
+		t.Fatalf("controlled approach produced %v", codes(dets))
+	}
+	// Only the approach gate suppresses it.
+	loose := DefaultCollisionConfig()
+	loose.MinApproachClosingKn = 0.01
+	wantCode(t, NewSuspectedCollision(loose).EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION")
+	// The same stop after closing the last minute at 7 kn is kept.
+	a[1].Lon, a[1].SOG, a[2].SOG = 20.0010, core.Ptr(7.0), core.Ptr(7.0)
+	dets := NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort)
+	x := wantCode(t, dets, "SUSPECTED_COLLISION")
+	if kn, _ := evidence(t, x)["approach_closing_kn"].(float64); kn < 3 {
+		t.Fatalf("approach_closing_kn = %v, want >= 3", evidence(t, x)["approach_closing_kn"])
+	}
+}
+
 func TestClosePassWithoutKinematicsIsNotFlagged(t *testing.T) {
 	a, b := closePair()
 	for i := range a {

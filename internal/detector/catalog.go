@@ -181,6 +181,7 @@ func Catalog() []Category {
 				{"Anchored vessel", "majority at-anchor/moored/aground status suppresses"},
 				{"Significant change", "speed ≥ 2 kn, course ≥ 30°, or sideslip ≥ 30°"},
 				{"Speed drop", "≥ 70% within 3 min or 6 kn → 2 kn"},
+				{"Controlled approach", "range closing < 3 kn over the minute before CPA suppresses (kept when unmeasurable)"},
 				{"Stale track", "allowed only below 0.5 kn"},
 				{"Track end", "within 500 m and no fix for ≥ 30 min (strengthens, not triggers)"},
 				{"Port penalty", "confidence reduced within 1 km of port"},
