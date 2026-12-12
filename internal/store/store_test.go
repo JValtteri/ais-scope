@@ -838,3 +838,28 @@ func TestStatsCountersTrackWrites(t *testing.T) {
 	}
 	requireCountsMatchTables(t, st, "reopen")
 }
+
+func TestDeleteAnomaliesRemovesByKey(t *testing.T) {
+	st := newTestStore(t, 10<<20, 24*time.Hour)
+	ctx := context.Background()
+	start := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	drop := core.Anomaly{MMSI: 230000001, Code: "SPEED_DROP", DetectorVersion: "speed_change-v0.1",
+		StartedAt: start, EndedAt: start.Add(10 * time.Minute), Summary: "drop"}
+	anchor := core.Anomaly{MMSI: 230000001, Code: "ANCHOR_DROP", DetectorVersion: "anchor_drop-v0.1",
+		StartedAt: start, EndedAt: start.Add(15 * time.Minute), Summary: "anchor"}
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{drop, anchor}); err != nil {
+		t.Fatal(err)
+	}
+	other := drop
+	other.MMSI = 230000002 // not stored: deleting it is a no-op
+	if n, err := st.DeleteAnomalies(ctx, []core.Anomaly{drop, other}); err != nil || n != 1 {
+		t.Fatalf("deleted %d, err %v; want 1", n, err)
+	}
+	rows, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
+	if err != nil || len(rows) != 1 || rows[0].Code != "ANCHOR_DROP" {
+		t.Fatalf("anomalies = %+v, err = %v; want only the ANCHOR_DROP", rows, err)
+	}
+	if stats, err := st.Stats(ctx); err != nil || stats.Anomalies != 1 {
+		t.Fatalf("stats anomalies = %d, err %v; want 1", stats.Anomalies, err)
+	}
+}
