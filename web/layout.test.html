@@ -85,7 +85,11 @@
       const bodies = [
         [/^\/api\/v1\/health/, () => health],
         [/^\/api\/v1\/detectors/, () => ({ active: [], count: 0, items: [] })],
-        [/^\/api\/v1\/map\/flags/, () => ({ count: flags.length, items: flags })],
+        // One regional zone exercises the zone layer in the full app.
+        [/^\/api\/v1\/map\/flags/, () => ({ count: flags.length, items: flags, regional: [{
+          code: "INTERFERENCE_ZONE", lat: 57.68, lon: 32.53, radius_m: 1500, vessel_count: 36,
+          started_at: iso(LAST - 7200e3), ended_at: iso(LAST),
+        }] })],
         [/^\/api\/v1\/vessels\?/, () => ({ at: iso(LAST), count: vessels.length, items: vessels })],
         [/^\/api\/v1\/anomalies/, () => ({ count: 0, items: [] })],
       ];
