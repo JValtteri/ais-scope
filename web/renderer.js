@@ -57,7 +57,7 @@ function readPalette() {
     accentBright: value("--accent-bright", "#9ceaff"),
     warning: value("--warning", "#f2b366"),
     danger: value("--danger", "#ef7d7d"),
-    gap: value("--gap-line", "#4b4bef"),
+    gap: value("--gap-line", "#5a7aff"),
     teleport: value("--teleport-line", "#7d7def"),
     reviewed: "#799a91",
     ship,

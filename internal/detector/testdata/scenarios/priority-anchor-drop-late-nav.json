@@ -1,0 +1,23 @@
+{
+  "name": "priority-anchor-drop-late-nav",
+  "kind": "priority",
+  "plan": "Priority 2: anchor drop while underway, reported at anchor late. Ticket 10.",
+  "description": "A 300 m tanker at 12 kn in open water 75 km from Helsinki stops to 1 kn in 2 min, faster than it can brake, keeps its heading, and only switches nav status to 1 (at anchor) 10 min after the stop.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000122, "name": "AD TANKER", "ship_type": 80, "length_m": 300,
+     "lat": 59.75, "lon": 23.5,
+     "legs": [
+       {"min": 30, "sog": 12, "cog": 75, "nav": 0},
+       {"min": 2, "sog": 12, "sog_to": 1, "cog": 75},
+       {"min": 10, "sog": 0.3, "cog": 200, "hdg": 75},
+       {"min": 30, "sog": 0.2, "cog": 200, "hdg": 75, "nav": 1}
+     ]}
+  ],
+  "expect": [
+    {"id": "drop", "codes": ["ANCHOR_DROP"], "min": 1, "max": 1,
+     "why": "a stop faster than the ship can brake, away from harbour, then reported at anchor, is an anchor drop"},
+    {"id": "no-speed-drop", "codes": ["SPEED_DROP"], "max": 0,
+     "why": "one stop is one finding: the ANCHOR_DROP decided when nav status 1 arrives supersedes the SPEED_DROP decided 5 min after the stop"}
+  ]
+}

@@ -17,7 +17,8 @@ import (
 // fixes, or its last detector.LivePairSpan if detector.PairCandidates marks
 // it, plus the new fixes; then each new fix runs Set.EvaluateLive over its
 // ring ending with the fix. A finding is kept when it ends on the new fix,
-// or, if detector.DecidedLate, the first time it appears. replay.Finalise
+// or, if detector.DecidedLate, the first time it appears; it retracts an
+// earlier finding it detector.Supersedes. replay.Finalise
 // applies the cooldown.
 //
 // It deliberately mirrors traffic.Buffer (Ingest, observeInterference,
@@ -174,7 +175,14 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 					if a.MMSI == 0 {
 						a.MMSI = f.MMSI
 					}
-					found = append(found, a)
+					// traffic.Buffer retracts what a new finding supersedes.
+					kept := found[:0]
+					for _, b := range found {
+						if !detector.Supersedes(a, b) {
+							kept = append(kept, b)
+						}
+					}
+					found = append(kept, a)
 				}
 			}
 		}

@@ -58,7 +58,7 @@ func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class Vessel
 	out = append(out, s.Motion.Evaluate(short)...)
 	out = append(out, s.Identity.Evaluate(rawShort)...)
 	out = append(out, s.Land.Evaluate(short)...)
-	return out
+	return oneFindingPerStop(out)
 }
 
 // DecidedLate reports whether a per-vessel finding can be decided only after

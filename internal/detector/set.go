@@ -62,7 +62,7 @@ func (s *Set) EvaluateClass(fixes []core.Fix, class VesselClass) []core.Anomaly 
 	out = append(out, s.Motion.Evaluate(fixes)...)
 	out = append(out, s.Identity.Evaluate(raw)...)
 	out = append(out, s.Land.Evaluate(fixes)...)
-	return out
+	return oneFindingPerStop(out)
 }
 
 // WithInterference shares an interference tracker with the set.
@@ -78,4 +78,42 @@ func (s *Set) darkGap(fixes []core.Fix) []core.Anomaly {
 	return s.DarkGap.EvaluateReporting(fixes, func(a, b core.Fix) bool {
 		return s.Interference.SpoofedBetween(b.MMSI, a.EventTS, b.EventTS)
 	})
+}
+
+// Supersedes reports whether finding a replaces finding b: an ANCHOR_DROP
+// and a SPEED_DROP of the same vessel that overlap in time describe one stop,
+// and the anchor drop is the more specific of the two. SpeedChange leaves a
+// stop reported at anchor to AnchorDrop, but only looks
+// SpeedChangeConfig.Window past it, so a ship that reports nav status 1
+// later gets a SPEED_DROP first and an ANCHOR_DROP when the status arrives.
+// Live, the caller retracts a SPEED_DROP it emitted before the ANCHOR_DROP
+// that supersedes it.
+func Supersedes(a, b core.Anomaly) bool {
+	return a.Code == AnchorDropCode && b.Code == "SPEED_DROP" && a.MMSI == b.MMSI &&
+		!b.StartedAt.After(a.EndedAt) && !a.StartedAt.After(b.EndedAt)
+}
+
+// oneFindingPerStop drops every SPEED_DROP an ANCHOR_DROP in out supersedes.
+func oneFindingPerStop(out []core.Anomaly) []core.Anomaly {
+	drop := map[int]bool{}
+	for _, a := range out {
+		if a.Code != AnchorDropCode {
+			continue
+		}
+		for j, b := range out {
+			if Supersedes(a, b) {
+				drop[j] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return out
+	}
+	kept := out[:0]
+	for i, a := range out {
+		if !drop[i] {
+			kept = append(kept, a)
+		}
+	}
+	return kept
 }

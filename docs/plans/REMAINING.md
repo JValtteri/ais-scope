@@ -67,8 +67,6 @@ what is left, in the recommended order.
 
 ## Known small issues
 
-- Live, a large ship can get both `SPEED_DROP` and `ANCHOR_DROP` when its
-  nav status changes more than 5 min after the stop.
 - The 8 live findings in the reference DB predate the `reevaluated` evidence
   mark. Reevaluate treats them as live forever, so delete them by hand if
   rules change.

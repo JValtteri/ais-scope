@@ -61,6 +61,12 @@ type lateKey struct {
 	start, end int64
 }
 
+// stopKey is the store key of an emitted SPEED_DROP, less its MMSI and code.
+type stopKey struct {
+	version    string
+	start, end int64
+}
+
 type hiresTrack struct {
 	fixes   *Series
 	extra   []hiresExtra
@@ -68,6 +74,9 @@ type hiresTrack struct {
 	// late remembers findings decided after the fix they end on (A6), so
 	// each is emitted once.
 	late []lateKey
+	// stops remembers the SPEED_DROPs emitted from this ring, which a later
+	// ANCHOR_DROP for the same stop supersedes (detector.Supersedes).
+	stops []stopKey
 	// evidenceUntil is the Unix-ms end of the evidence window this vessel
 	// is in: raw fixes up to it are written to the store as they arrive.
 	evidenceUntil int64
@@ -104,7 +113,7 @@ func (h *hiresStore) class(mmsi int64) detector.VesselClass { return h.classes[m
 
 func (t *hiresTrack) footprint() int64 {
 	n := int64(hiresTrackOverhead) + t.fixes.Bytes() + int64(cap(t.extra))*hiresExtraBytes +
-		int64(cap(t.late))*hiresLateKeyBytes
+		int64(cap(t.late)+cap(t.stops))*hiresLateKeyBytes
 	if t.heading != nil {
 		n += detector.HeadingStatsBytes
 	}
@@ -254,6 +263,59 @@ func (h *hiresStore) markPersisted(fixes []core.Fix) {
 			t.extra[i-1].bits |= hiresPersisted
 		}
 	}
+}
+
+// rememberStop records an emitted SPEED_DROP and forgets the ones ending
+// before oldest: an ANCHOR_DROP starts inside the window, so it can no longer
+// overlap them.
+func (h *hiresStore) rememberStop(a core.Anomaly, oldest time.Time) {
+	t := h.track(a.MMSI)
+	before := t.fixes.Len()
+	defer h.update(t, before)
+	t.stops = pruneStops(t.stops, oldest)
+	key := stopKey{version: a.DetectorVersion, start: a.StartedAt.UnixMilli(), end: a.EndedAt.UnixMilli()}
+	for _, k := range t.stops {
+		if k == key {
+			return
+		}
+	}
+	t.stops = append(t.stops, key)
+}
+
+// supersededStops removes and returns the remembered SPEED_DROPs that a
+// supersedes, as keys for retracting them.
+func (h *hiresStore) supersededStops(a core.Anomaly, oldest time.Time) []core.Anomaly {
+	t := h.tracks[a.MMSI]
+	if t == nil || len(t.stops) == 0 {
+		return nil
+	}
+	before := t.fixes.Len()
+	defer h.update(t, before)
+	t.stops = pruneStops(t.stops, oldest)
+	var out []core.Anomaly
+	kept := t.stops[:0]
+	for _, k := range t.stops {
+		b := core.Anomaly{MMSI: a.MMSI, Code: "SPEED_DROP", DetectorVersion: k.version,
+			StartedAt: time.UnixMilli(k.start).UTC(), EndedAt: time.UnixMilli(k.end).UTC()}
+		if detector.Supersedes(a, b) {
+			out = append(out, b)
+		} else {
+			kept = append(kept, k)
+		}
+	}
+	t.stops = kept
+	return out
+}
+
+func pruneStops(stops []stopKey, oldest time.Time) []stopKey {
+	cut := oldest.UnixMilli()
+	kept := stops[:0]
+	for _, k := range stops {
+		if k.end >= cut {
+			kept = append(kept, k)
+		}
+	}
+	return kept
 }
 
 // acceptLate reports whether a late-decided finding is new for this vessel
