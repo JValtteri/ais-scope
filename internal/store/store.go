@@ -115,6 +115,13 @@ const flaggedMMSI = `SELECT mmsi FROM anomaly UNION SELECT related_mmsi FROM ano
 // history uses the shorter retention supplied to Open.
 const DefaultFlaggedRetention = 365 * 24 * time.Hour
 
+// flaggedCapRatio bounds flagged history under cap pressure: once the size
+// cap has cut unflagged traffic back to a horizon of H, flagged history older
+// than flaggedCapRatio*H ages out too. Flagged tracks still outlive ordinary
+// traffic, but stale findings can no longer pin the file at its cap while
+// unflagged retention collapses to hours.
+const flaggedCapRatio = 4
+
 // Store is a single-file, size-bounded store.
 type Store struct {
 	db        *sql.DB
@@ -138,6 +145,14 @@ type Store struct {
 	// index) can drop the same rows. Guarded by countMu.
 	capCutoffUnflagged int64
 	capCutoffAll       int64
+	// capCutoffFlagged is the horizon below which the size cap has deleted
+	// flagged history while unflagged traffic was still stored.
+	capCutoffFlagged int64
+
+	// balance is the flagged/unflagged split as of the prune at balanceAt.
+	// Guarded by countMu.
+	balance   historyBalance
+	balanceAt time.Time
 }
 
 // Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
@@ -403,6 +418,12 @@ type Stats struct {
 	FlaggedRetentionH float64
 	FirstFix          time.Time
 	LastFix           time.Time
+	// FlaggedPositions is how many stored positions belong to tracks with a
+	// finding, and UnflaggedHorizonH how far back unflagged history reaches,
+	// both as of the last prune (zero before the first). The size cap can
+	// pull the horizon well under RetentionH.
+	FlaggedPositions  int
+	UnflaggedHorizonH float64
 }
 
 type scanner interface {
@@ -1077,55 +1098,169 @@ WHERE (mmsi IN (`+flaggedMMSI+`) AND event_ts < ?)
 	removedRows, _ := res.RowsAffected()
 	s.addCounts(-int(removedRows), 0)
 
+	capped, err := s.enforceCap(ctx, now)
+	removedRows += capped
+	if err != nil {
+		return int(removedRows), err
+	}
+	s.refreshBalance(ctx, now, capped > 0)
+	return int(removedRows), nil
+}
+
+// enforceCap deletes history in batches until the file is under the byte
+// cap and reports the positions it removed.
+func (s *Store) enforceCap(ctx context.Context, now time.Time) (int64, error) {
 	target := int64(float64(s.maxBytes) * 0.8)
+	var removedRows int64
 	for {
 		size, err := s.fileSize()
 		if err != nil || size <= s.maxBytes {
-			return int(removedRows), err
+			return removedRows, err
 		}
-		// Prefer unflagged history when the hard cap forces an early deletion.
-		s.noteCapCutoff(ctx, false)
-		res, err := s.db.ExecContext(ctx, `
+		n, progressed, err := s.capStep(ctx, now)
+		s.addCounts(-int(n), 0)
+		removedRows += n
+		if err != nil {
+			return removedRows, err
+		}
+		if !progressed {
+			if err := s.truncateToTarget(ctx, target); err != nil {
+				return removedRows, err
+			}
+			size, err := s.fileSize()
+			if err != nil || size <= s.maxBytes {
+				return removedRows, err
+			}
+			return removedRows, fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
+		}
+		if err := s.incrementalVacuum(ctx); err != nil {
+			return removedRows, err
+		}
+	}
+}
+
+// capStep makes one size-cap deletion and reports the positions it removed
+// and whether it deleted anything at all (a finding counts).
+//
+// Unflagged history goes first, but flagged history may only be
+// flaggedCapRatio times older than the oldest unflagged position. Past that
+// horizon the step first drops findings, lowest severity and oldest first,
+// so their tracks lose protection; when no finding is that old it drops the
+// flagged positions older than the horizon.
+func (s *Store) capStep(ctx context.Context, now time.Time) (int64, bool, error) {
+	bal, err := s.historyBalance(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	if !bal.unflaggedOldest.IsZero() && !bal.flaggedOldest.IsZero() {
+		uAge := max(now.Sub(bal.unflaggedOldest), 0)
+		horizon := now.Add(-flaggedCapRatio * uAge).UnixMilli()
+		if bal.flaggedOldest.UnixMilli() < horizon {
+			res, err := s.db.ExecContext(ctx, `
+DELETE FROM anomaly WHERE id IN (
+  SELECT id FROM anomaly WHERE started_at < ?
+  ORDER BY severity, started_at
+  LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)
+)`, horizon)
+			if err != nil {
+				return 0, false, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.addCounts(0, -int(n))
+				return 0, true, nil
+			}
+			s.countMu.Lock()
+			s.capCutoffFlagged = max(s.capCutoffFlagged, horizon)
+			s.countMu.Unlock()
+			res, err = s.db.ExecContext(ctx, `
+DELETE FROM position WHERE mmsi IN (`+flaggedMMSI+`) AND event_ts < ?`, horizon)
+			if err != nil {
+				return 0, false, err
+			}
+			n, _ := res.RowsAffected()
+			return n, n > 0, nil
+		}
+	}
+	// Prefer unflagged history when the hard cap forces an early deletion.
+	s.noteCapCutoff(ctx, false)
+	res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position
   WHERE mmsi NOT IN (`+flaggedMMSI+`)
   ORDER BY event_ts LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
-		if err != nil {
-			return int(removedRows), err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			// Only flagged history is left. The cap still wins, but drop the
-			// oldest findings first so the track loses its protected status in
-			// a predictable order.
-			s.noteCapCutoff(ctx, true)
-			res, err = s.db.ExecContext(ctx, `
+	if err != nil {
+		return 0, false, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return n, true, nil
+	}
+	// Only flagged history is left. The cap still wins, oldest rows first.
+	s.noteCapCutoff(ctx, true)
+	res, err = s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position ORDER BY event_ts
   LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
-			if err != nil {
-				return int(removedRows), err
-			}
-			n, _ = res.RowsAffected()
-		}
-		s.addCounts(-int(n), 0)
-		removedRows += n
-		if n == 0 {
-			if err := s.truncateToTarget(ctx, target); err != nil {
-				return int(removedRows), err
-			}
-			size, err := s.fileSize()
-			if err != nil || size <= s.maxBytes {
-				return int(removedRows), err
-			}
-			return int(removedRows), fmt.Errorf("database %d bytes exceeds cap %d but no rows remain", size, s.maxBytes)
-		}
-		if err := s.incrementalVacuum(ctx); err != nil {
-			return int(removedRows), err
-		}
+	if err != nil {
+		return 0, false, err
 	}
+	n, _ := res.RowsAffected()
+	return n, n > 0, nil
+}
+
+// historyBalance is how the stored history splits between flagged and
+// unflagged tracks. It scans the position table, so Prune caches it for
+// Stats rather than /health running it per request.
+type historyBalance struct {
+	flaggedPositions int
+	flaggedOldest    time.Time
+	unflaggedOldest  time.Time
+}
+
+func (s *Store) historyBalance(ctx context.Context) (historyBalance, error) {
+	var bal historyBalance
+	var fOldest, uOldest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+SELECT
+  (SELECT COUNT(*) FROM position WHERE mmsi IN (`+flaggedMMSI+`)),
+  (SELECT MIN(event_ts) FROM position WHERE mmsi IN (`+flaggedMMSI+`)),
+  (SELECT MIN(event_ts) FROM position WHERE mmsi NOT IN (`+flaggedMMSI+`))`).Scan(
+		&bal.flaggedPositions, &fOldest, &uOldest)
+	if err != nil {
+		return bal, err
+	}
+	if fOldest.Valid {
+		bal.flaggedOldest = time.UnixMilli(fOldest.Int64).UTC()
+	}
+	if uOldest.Valid {
+		bal.unflaggedOldest = time.UnixMilli(uOldest.Int64).UTC()
+	}
+	return bal, nil
+}
+
+// balanceRefresh is how often Prune recounts the flagged share for /health
+// when the size cap did not force a deletion.
+const balanceRefresh = 10 * time.Minute
+
+// refreshBalance updates the cached history balance after a prune: always
+// when the cap deleted rows, otherwise at most every balanceRefresh. A failed
+// count keeps the previous values.
+func (s *Store) refreshBalance(ctx context.Context, now time.Time, force bool) {
+	s.countMu.Lock()
+	due := force || s.balanceAt.IsZero() || now.Sub(s.balanceAt) >= balanceRefresh
+	s.countMu.Unlock()
+	if !due {
+		return
+	}
+	bal, err := s.historyBalance(ctx)
+	if err != nil {
+		return
+	}
+	s.countMu.Lock()
+	s.balance = bal
+	s.balanceAt = now
+	s.countMu.Unlock()
 }
 
 // noteCapCutoff records the newest event time the next size-cap deletion
@@ -1164,7 +1299,7 @@ func (s *Store) PruneCutoffs(now time.Time) (unflagged, flagged time.Time) {
 	f := now.Add(-DefaultFlaggedRetention).UnixMilli()
 	s.countMu.Lock()
 	u = max(u, s.capCutoffUnflagged, s.capCutoffAll)
-	f = max(f, s.capCutoffAll)
+	f = max(f, s.capCutoffAll, s.capCutoffFlagged)
 	s.countMu.Unlock()
 	return time.UnixMilli(u).UTC(), time.UnixMilli(f).UTC()
 }
@@ -1225,6 +1360,10 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	stats.Positions = s.positions
 	stats.Anomalies = s.anomalies
 	stats.Vessels = len(s.vesselIDs)
+	stats.FlaggedPositions = s.balance.flaggedPositions
+	if !s.balance.unflaggedOldest.IsZero() {
+		stats.UnflaggedHorizonH = s.balanceAt.Sub(s.balance.unflaggedOldest).Hours()
+	}
 	s.countMu.Unlock()
 	read := s.readDB()
 	// Two scalar subqueries let SQLite use the index for both ends; a

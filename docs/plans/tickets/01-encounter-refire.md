@@ -1,5 +1,7 @@
 # 01 — Live ENCOUNTER re-fires every poll
 
+**Status: done** — `encounter-v0.3` dedupes per pair on interval overlap; fixture `priority-rendezvous-long` (45 live findings before, 1 after); cleanup SQL in REMAINING "Known small issues".
+
 **Evidence (Pi, 2026-12-12):** 508 `ENCOUNTER` rows from 23 vessel pairs and 43
 incidents in one day. One pair (230035440 / 230109170) has a new row about
 every 70 s: `started_at` 16:04:58, 16:06:11, 16:07:28 …, and each

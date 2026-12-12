@@ -303,3 +303,32 @@ func TestInvalidRequests(t *testing.T) {
 func urlQuery(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
+
+// /health shows how much of the stored history flagged tracks take and how
+// far back unflagged traffic reaches, so cap pressure is visible.
+func TestHealthReportsFlaggedShare(t *testing.T) {
+	s, now := testServer(t)
+	if _, err := s.store.Prune(ctx(), now); err != nil {
+		t.Fatal(err)
+	}
+	_, body := get(t, s, "/api/v1/health")
+	storeData := body["store"].(map[string]any)
+	// One of the three positions belongs to the flagged vessel.
+	if storeData["flagged_positions"] != float64(1) {
+		t.Fatalf("flagged_positions = %v", storeData["flagged_positions"])
+	}
+	share, _ := storeData["flagged_position_share"].(float64)
+	if share < 0.33 || share > 0.34 {
+		t.Fatalf("flagged_position_share = %v", storeData["flagged_position_share"])
+	}
+	dbBytes, _ := storeData["db_bytes"].(float64)
+	est, _ := storeData["flagged_db_bytes_est"].(float64)
+	if est <= 0 || est > dbBytes/2 {
+		t.Fatalf("flagged_db_bytes_est = %v of %v", est, dbBytes)
+	}
+	// The oldest unflagged fix is one minute old.
+	horizon, _ := storeData["unflagged_horizon_hours"].(float64)
+	if horizon < 0.016 || horizon > 0.017 {
+		t.Fatalf("unflagged_horizon_hours = %v", storeData["unflagged_horizon_hours"])
+	}
+}
