@@ -11,7 +11,8 @@ counts (429 = rate limited).
 asked for when the playhead comes within PREFETCH_AHEAD batches, plus
 /api/v1/replay/vessels for MMSIs the boot-time /vessels snapshot did not
 cover, plus the UI's /health poll every 5 s. It reports requests, latency,
-status codes, and stalls (a batch that arrived after the playhead needed it).
+status codes, and stalls (a batch that arrived after the playhead needed it),
+and exits non-zero if any request was rate limited (429).
 
 Usage: python3 scripts/analysis/playback-bench.py [BASE_URL] [--no-pace] [--steps N] [--frames]
 Run against a server started on a COPY of the database with -poll 0.
@@ -104,6 +105,9 @@ def frames_mode():
           f"(frames={len(allf)} vessels={len(stats['vessels'])} health={len(stats['health'])}) status={codes} "
           f"stalls={stalls} frames p50={pct(allf,.5):.1f}ms p95={pct(allf,.95):.1f}ms max={allf[-1]:.1f}ms "
           f"avg_frames_gzip_bytes={nbytes // max(1, len(allf))}")
+    if codes.get(429):
+        # Plan gate (docs/TESTING.md): batched playback is never rate limited.
+        raise SystemExit(f"FAIL: {codes[429]} rate-limited (429) responses during frames playback")
 
 
 if args.frames:

@@ -78,7 +78,8 @@ The current release gate checks:
 The live full-load pass uses the real local Baltic DB rather than a synthetic
 fixture. The measured baseline had 254,790 stored positions, roughly 950 vessels
 in the default viewport, 96 flagged MMSIs, 231 anomalies and 25,099 flagged
-track points after the per-vessel cap.
+track points after the per-vessel cap. `/map/flags` now simplifies those tracks
+outside incident windows, so the same DB sends 5,134 points (see 1.3).
 
 ### 1.2 Playback performance regressions
 
@@ -114,6 +115,22 @@ series. In `internal/store`, `TestHistoricalLookupBudgetAndReadOnly` keeps the
 read-only fallback query under 20 ms on 5,000 fixes. `make bench` runs the
 playback benchmarks; set `AIS_SCOPE_BENCH_DB` to a database file to include
 `BenchmarkPlaybackReferenceDB`, which copies the file before opening it.
+
+### 1.3 Performance budgets (Raspberry Pi playback gate)
+
+These are the gate for `docs/plans/perf-pi-playback.md`. Each budget names the
+test that enforces it; budgets without one are checked by hand before a
+release, on a copy of the reference DB with `serve -poll 0`.
+
+| Budget | Enforced by |
+|---|---|
+| Distinct replay bucket ≤ 2 ms average on x86 (200 buckets, never warm; 50 ms under `-race`) | `TestPlaybackDistinctBucketsBudget` (`internal/traffic`) |
+| No SQLite writes during playback (WAL size unchanged) | `TestPlaybackDistinctBucketsBudget`; `TestHistoricalLookupBudgetAndReadOnly` for the store fallback |
+| Read-only historical fallback ≤ 20 ms per lookup on 5,000 fixes | `TestHistoricalLookupBudgetAndReadOnly` (`internal/store`) |
+| Zero 429s in batched frames playback: page boot, then a full 200-frame playback in 20-frame batches with metadata lookups and health polls, unpaced, played twice | `TestFramesPlaybackHasNo429` (`internal/api`); on a real server, `scripts/analysis/playback-bench.py --frames` exits non-zero on any 429 |
+| `/map/flags` ≤ 8 KB raw JSON per flagged vessel (500-fix track, one finding; unsimplified ≈ 18 KB), with every fix within ±1 h of a finding sent | `TestMapFlagsPayloadBudget`, `TestSimplifyFlagTrackKeepsIncidentWindows` (`internal/api`) |
+| `/map/flags?limit=100` on the reference DB ≤ 700 KB raw and ≤ 160 KB gzip (measured 622 KB / 138 KB, was 1,332 KB / 426 KB) | by hand: `curl -s -o /dev/null -w '%{size_download}'`, with and without `Accept-Encoding: gzip` |
+| Playback on the Pi 3B+ (armv7) and RSS against the memory budget | by hand, see the plan's Acceptance section |
 
 The Playwright/Vitest stack below remains the longer-term automated target; the
 checks above are the automated headless/Go gate used for the no-build frontend.

@@ -124,6 +124,19 @@ per encoding):
   queries, not encoding. Not addressed here; `?since=version` deltas also not
   done.
 
+### Step 10 notes (gate)
+
+- Budgets are listed with the test that enforces each in `docs/TESTING.md`
+  section 1.3. New: `TestFramesPlaybackHasNo429` (boot plus two full unpaced
+  200-frame playbacks through one server; 19 of 60 burst tokens charged) and
+  `TestMapFlagsPayloadBudget` (100 vessels × 500 fixes: 5.4 KB/vessel against
+  an 8 KB budget; it fails at 17.7 KB/vessel with simplification off).
+  `playback-bench.py --frames` now exits non-zero on any 429.
+- Re-run on the reference DB copy after step 7: `--frames` paced 18×200,
+  0×429, 0 stalls, frames p50 60 ms / p95 73 ms; `--frames --no-pace` 10×200.
+  WAL size and mtime unchanged across playback (it grows once at startup).
+- Still by hand: reference-DB flags size, and everything on the Pi.
+
 ### Step 8 notes (memory)
 
 Reference DB copy on x86, `serve -poll 0`, VmRSS from `/proc/<pid>/status`
