@@ -185,26 +185,26 @@ ferries leaving coverage) must rank low.
 
 | Fixture | Requirement | live | full |
 |---|---|---|---|
-| priority-rendezvous | one ENCOUNTER | S step 4 (+2) | S step 4 |
+| priority-rendezvous | one ENCOUNTER | S step 4 | S step 4 |
 | | kind = rendezvous | S step 4 | S step 4 |
 | | no SUSPECTED_COLLISION | P | P |
-| priority-interdiction | one ENCOUNTER | S step 4 (+2) | S step 4 |
+| priority-interdiction | one ENCOUNTER | S step 4 | S step 4 |
 | | kind = interdiction | S step 4 | S step 4 |
 | | no SUSPECTED_COLLISION | S step 4 | S step 4 (failed once step 3 fixed A7) |
 | priority-anchor-drop | one SPEED_DROP/ANCHOR_DROP | S step 4 | S step 4 |
 | | no SIDESLIP at anchor | P | P |
 | priority-anchor-drag | SIDESLIP fires | P | P |
-| | one finding per drag | S step 4 (5 now) | S step 4 (7 now) |
-| priority-blackout-cover | one GAP finding | S step 2 (A6) | P |
+| | one finding per drag | S step 4 (7 now) | S step 4 (7 now) |
+| priority-blackout-cover | one GAP finding | P (step 2) | P |
 | | no teleport | P | P |
-| noise-spoof-sink | no priority code | S step 6 (SPEED_SPIKE) | S step 6 (+GAP) |
+| noise-spoof-sink | no priority code | S step 6 (SPEED_SPIKE, +GAP since step 2) | S step 6 (+GAP) |
 | | one jump/episode per vessel | P | P |
 | | one zone finding | S step 6 | S step 6 |
 | noise-vyborg-toggling | no priority code | P | P |
 | | one jump/episode per vessel | S step 6 (3 now) | S step 6 (3 now) |
-| noise-ferry-leaves-coverage | no priority code | P (only because of A6) | S step 5 |
-| noise-gap-bad-sog | no priority code | P (only because of A6) | S step 5 |
-| noise-stationary-gap | no priority code | P (only because of A6) | S step 5 |
+| noise-ferry-leaves-coverage | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
+| noise-gap-bad-sog | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
+| noise-stationary-gap | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
 
 The rendezvous and interdiction fixtures are detected in full mode if the
 encounter rule's 5 kn limit is lifted for the departure, so the geometry is
@@ -255,12 +255,72 @@ Sinks: 57.68N 32.53E (54 jump ends, 36 vessels), 60.05N 28.59E (3, 3),
 60.16N 28.07E (3, 3). Zero ENCOUNTER, SIDESLIP and SUSPECTED_COLLISION.
 Stored fix spacing: 2,885 intervals under 2 min, 70,315 of 9–11 min.
 
-## Step 3 status: additive `reevaluate` and whole-history pair detectors (partly done 2026-12-12)
+## Step 2 status: high-resolution live window (done 2026-12-12)
 
-Done: A3 (additive reevaluate) and A7 (pair detectors over the whole
-history). Not done: persisting live evidence windows. That needs the
-`internal/traffic` ring buffer from step 2, which is being rewritten on
-another branch. Step 8 (bound `Batch.seen`, B9) is also done.
+Also fixed on the way: `ais.ParseVessels` divided the AIS reference points
+by 10, but they are whole metres (only draught is 1/10 m), so every
+length/beam was 10x too small. Stored rows heal on the next metadata poll.
+
+- **Shared type.** `internal/traffic/compact.go` (+ test) is a byte-for-byte
+  copy from `perf/pi-playback` 0a78c41. Never edit it on this branch.
+- **Ring** (`internal/traffic/hires.go`). Every raw fix, the newest
+  `detector.LiveWindowFixes` = 180 per vessel (count-bounded, so the
+  pre-gap fixes of a long blackout stay), in a `Series` plus 6 B/fix for
+  ROT, nav status, message type, RAIM and a "persisted" bit. Capacity is
+  held at 200, so a full ring is 6.5 KB with its heading statistic:
+  **31 MiB at 5,000 vessels** (`TestHiresMemoryAt5000Vessels`). It counts
+  towards `MaxRAMBytes` (history is evicted first; rings never are) and
+  `Stats.RAMBytes`.
+- **Per-vessel detectors** (`Set.EvaluateLive`): speed change and sideslip
+  get the whole ring; teleport, dark gap, motion, identity and land the
+  newest `LiveShortFixes` = 32 (enough for them, and cheaper on the Pi).
+  Custom `traffic.Detector`s still get 32 fixes.
+- **Batch stage**: every vessel's newest 32 fixes; vessels that
+  `detector.PairCandidates` finds within ~1 km of another at a common
+  5-min sample get the last `LivePairSpan` = 2 h 15 min, which the
+  encounter rule needs. With the 5 kn encounter limit lifted, the
+  rendezvous fixture is detected live, so A1's live half is fixed and only
+  step 4 remains.
+- **A4**: `detector.HeadingStats`, 24 hourly buckets of the signed crab
+  angle, one sample per 5 min while straight at >= 4 kn, ~400 B per vessel.
+  When >= 6 h of coverage show a spread < 5 deg, live sideslip measures crab
+  from that offset (evidence `baseline_offset_deg`). A drag widens the
+  spread, so it does not hide itself. Sideslip now also judges "underway"
+  per 10-min window instead of over the whole track.
+- **A6**: `detector.DecidedLate` (dark gap) findings are accepted on the
+  fix that completes them, once (per-vessel key set, pruned by window).
+  `Load` seeds the rings from the store and primes the per-vessel late keys
+  and the batch's `seen`/encounter state, so a restart does not re-emit
+  findings whose fixes are now stored as evidence.
+- **Evidence windows** (step 3, `internal/traffic/evidence.go`): a live
+  finding with a `replay.PriorityCodes` or `replay.KeptCodes` code writes
+  the raw fixes from 30 min before its start to 30 min after its end, for
+  both vessels of a pair. Ring copies already stored are skipped so flag
+  codes are not overwritten. `store.Prune` now protects `related_mmsi` too.
+- **Harness**: `scenario.RunLive` mirrors all of this by hand (plain
+  `[]core.Fix` ring; it reuses `EvaluateLive`, `PairCandidates`,
+  `HeadingStats`, `DecidedLate`). `traffic` has an end-to-end test on the
+  blackout fixture, including the restart.
+- **Reference DB**: `reevaluate --dry-run` is identical to the step-3
+  report (step 2 only changes the live path; the sideslip per-window change
+  alters nothing there).
+
+Not measured: per-poll CPU on the Pi. A synthetic Buffer benchmark here
+was dominated by per-poll SQLite work (Prune, ingest state) on both this
+branch and its base, so the 24 h soak in "Targets" is still the real check.
+
+Merge notes for `perf/pi-playback`: `traffic.go` conflicts are expected
+but small: the `recent` field (now `hires`), `New`/`Load` (seed call),
+`Stats.RAMBytes`, and `applyFix` (where perf adds `b.replay.add`). Evidence
+writes go through `writeFixesLocked` and are not added to perf's replay
+index, which is fine at its 10-min resolution. `store.go`: only the two
+`Prune` SQL statements changed (perf changed the `defer` above them).
+
+## Step 3 status: additive `reevaluate` and whole-history pair detectors (done 2026-12-12)
+
+Done: A3 (additive reevaluate), A7 (pair detectors over the whole
+history) and, after step 2, live evidence windows (see "Step 2 status").
+Step 8 (bound `Batch.seen`, B9) is also done.
 
 - **Kept codes.** `replay.KeptCodes` lists the codes whose detectors need
   denser fixes than are stored, so `reevaluate` cannot reproduce them:
