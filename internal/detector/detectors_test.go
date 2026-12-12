@@ -618,6 +618,22 @@ func TestBatchPortInjectionSuppressesCollision(t *testing.T) {
 	wantCode(t, NewDefaultBatch().Evaluate(tracks, nil), "SUSPECTED_COLLISION")
 }
 
+func TestBatchExcludesServiceCraftCollisionInHarbourApproach(t *testing.T) {
+	a, b := closePair()
+	tracks := map[int64][]core.Fix{a[0].MMSI: a, b[0].MMSI: b}
+	approach := func(lat, lon float64, at time.Time) float64 { return 10000 }
+	pilot := map[int64]core.Vessel{b[0].MMSI: {MMSI: b[0].MMSI, ShipType: core.Ptr(50)}}
+	for _, got := range NewDefaultBatch().WithHarbour(approach).Evaluate(tracks, pilot) {
+		if got.Code == "SUSPECTED_COLLISION" {
+			t.Fatalf("pilot boat in harbour approach produced %v", got)
+		}
+	}
+	cargo := map[int64]core.Vessel{b[0].MMSI: {MMSI: b[0].MMSI, ShipType: core.Ptr(70)}}
+	wantCode(t, NewDefaultBatch().WithHarbour(approach).Evaluate(tracks, cargo), "SUSPECTED_COLLISION")
+	offshore := func(lat, lon float64, at time.Time) float64 { return 30000 }
+	wantCode(t, NewDefaultBatch().WithHarbour(offshore).Evaluate(tracks, pilot), "SUSPECTED_COLLISION")
+}
+
 func TestCollisionNeedsThreeKnotsBeforeEvent(t *testing.T) {
 	a, b := closePair()
 	for i := range a {

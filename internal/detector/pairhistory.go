@@ -81,7 +81,7 @@ func fixesIn(track []core.Fix, start, end time.Time) []core.Fix {
 // a finding. One finding is kept per close approach: once a pair has a
 // finding, later windows whose CPA is within PairWindow of it are the same
 // event seen again as the window slides.
-func (d *SuspectedCollision) EvaluateHistory(tracks map[int64][]core.Fix) []core.Anomaly {
+func (d *SuspectedCollision) EvaluateHistory(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
 	port := d.port
 	if port == nil {
 		port = NoPort
@@ -89,12 +89,12 @@ func (d *SuspectedCollision) EvaluateHistory(tracks map[int64][]core.Fix) []core
 	out := []core.Anomaly{}
 	for _, pair := range nearbyPairs(tracks, pairCellM) {
 		a, b := sortedFixes(tracks[pair[0]]), sortedFixes(tracks[pair[1]])
-		out = append(out, d.evaluatePairHistory(a, b, Covered, port, d.harbour)...)
+		out = append(out, d.evaluatePairHistory(a, b, Covered, port, d.harbour, serviceCraftPair(vessels, pair))...)
 	}
 	return out
 }
 
-func (d *SuspectedCollision) evaluatePairHistory(a, b []core.Fix, coverage CoverageFunc, port PortFunc, harbour HarbourFunc) []core.Anomaly {
+func (d *SuspectedCollision) evaluatePairHistory(a, b []core.Fix, coverage CoverageFunc, port PortFunc, harbour HarbourFunc, service bool) []core.Anomaly {
 	spans := closeSpans(a, b, d.cfg.MaxInterpolationS, d.cfg.HardCPA)
 	if len(spans) == 0 {
 		return nil
@@ -126,7 +126,7 @@ func (d *SuspectedCollision) evaluatePairHistory(a, b []core.Fix, coverage Cover
 		if len(wa) == 0 || len(wb) == 0 {
 			continue
 		}
-		for _, finding := range d.evaluatePair(wa, wb, coverage, port, harbour, end) {
+		for _, finding := range d.evaluatePair(wa, wb, coverage, port, harbour, end, service) {
 			if !last.IsZero() && finding.StartedAt.Sub(last) < d.cfg.PairWindow {
 				continue
 			}
@@ -140,7 +140,7 @@ func (d *SuspectedCollision) evaluatePairHistory(a, b []core.Fix, coverage Cover
 // EvaluateHistory runs the encounter rule over every candidate pair's whole
 // overlapping history and returns every encounter found, not just the newest.
 // Collisions are recorded first so they still suppress encounters.
-func (e *Encounter) EvaluateHistory(tracks map[int64][]core.Fix, port PortFunc, harbour HarbourFunc, collisions []core.Anomaly) []core.Anomaly {
+func (e *Encounter) EvaluateHistory(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, port PortFunc, harbour HarbourFunc, collisions []core.Anomaly) []core.Anomaly {
 	if harbour == nil {
 		harbour = HarbourDistanceM
 	}
@@ -155,7 +155,7 @@ func (e *Encounter) EvaluateHistory(tracks map[int64][]core.Fix, port PortFunc, 
 		if len(closeSpans(a, b, e.cfg.MaxFixGap, e.cfg.CloseDistanceM)) == 0 {
 			continue
 		}
-		out = append(out, e.evaluatePair(a, b, port, harbour, true)...)
+		out = append(out, e.evaluatePair(a, b, port, harbour, true, serviceCraftPair(vessels, pair))...)
 	}
 	return out
 }

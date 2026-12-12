@@ -185,11 +185,11 @@ ferries leaving coverage) must rank low.
 
 | Fixture | Requirement | live | full |
 |---|---|---|---|
-| priority-rendezvous | one ENCOUNTER | S step 4 | S step 4 |
-| | kind = rendezvous | S step 4 | S step 4 |
+| priority-rendezvous | one ENCOUNTER | P (step 4) | P (step 4) |
+| | kind = rendezvous | P (step 4) | P (step 4) |
 | | no SUSPECTED_COLLISION | P | P |
-| priority-interdiction | one ENCOUNTER | S step 4 | S step 4 |
-| | kind = interdiction | S step 4 | S step 4 |
+| priority-interdiction | one ENCOUNTER | P (step 4) | P (step 4) |
+| | kind = interdiction | P (step 4) | P (step 4) |
 | | no SUSPECTED_COLLISION | P (step 4) | P (step 4) |
 | priority-anchor-drop | one ANCHOR_DROP (step 4), no SPEED_DROP | P | P |
 | | no SIDESLIP at anchor | P | P |
@@ -415,7 +415,27 @@ reference DB is about 9 s.
   depart, closing 0.1 kn) is gone in both modes. On the reference DB all 13
   collisions are "unknown" (stored fixes too sparse), so this rule alone
   removes none of them.
-- Rendezvous vs interdiction: not started.
+- **Rendezvous vs interdiction: done.** `encounter-v0.2`. Only the close
+  phase (≤ 100 m, both < 5 kn, ≥ 15 min) must be slow; the departure
+  before the 500 m / 45 min separation may be at any speed (v0.1's
+  "below 5 kn until 500 m apart" was the blocker for both fixtures).
+  Evidence `kind`: `interdiction` when, in the 20 min before the close
+  phase, one vessel's top SOG is ≥ 15 kn and ≥ 1.5× the other's, the
+  other was under way (≥ 3 kn) and its median SOG while close is ≤ 1 kn;
+  otherwise `rendezvous`. Severity 0.5 / 0.35. Live evaluates the 2 h pair
+  window plus the 20 min approach (the 180-fix ring covers it).
+  Service craft (AIS types 50–55) within 15 km of a harbour
+  (`ServiceCraftHarbourM`) are excluded from both ENCOUNTER and
+  SUSPECTED_COLLISION; the pair detectors now take the vessel metadata the
+  batch stage already had. The built-in harbour list gains 16 Gulf of
+  Finland ports (Hanko, Inkoo, Vuosaari, Sköldvik, Loviisa Valko, Kotka
+  Mussalo, Hamina, Paldiski, Muuga, Kunda, Sillamäe, Ust-Luga, Primorsk,
+  Vysotsk, Vyborg, St Petersburg), so the type-50 pair at 59.81 N 22.91 E
+  (3.6 km from Hanko) is excluded. This also moves anchor drop's 5 km
+  harbour gate for those ports. The rendezvous and interdiction fixtures
+  pass in both modes; all their step-4 pending markers are gone. Whether
+  SUSPECTED_COLLISION may fire for an interdiction is settled: it does not
+  when the approach was controlled.
 
 ## Targets
 

@@ -50,7 +50,7 @@ func TestCollisionHistoryFindsEveryCloseApproach(t *testing.T) {
 	a = append(sparseTail(a, 4*time.Hour, 0.0005), a2...)
 	b = append(sparseTail(b, 4*time.Hour, -0.05), b2...)
 	found := NewSuspectedCollision(DefaultCollisionConfig()).EvaluateHistory(
-		map[int64][]core.Fix{a[0].MMSI: a, b[0].MMSI: b})
+		map[int64][]core.Fix{a[0].MMSI: a, b[0].MMSI: b}, nil)
 	if len(found) != 2 {
 		t.Fatalf("found %d collisions, want one per close approach: %+v", len(found), found)
 	}
@@ -92,7 +92,7 @@ func TestEncounterHistoryFindsEveryEncounter(t *testing.T) {
 	a = append(a, shiftFixes(a2, 6*time.Hour)...)
 	b = append(b, shiftFixes(b2, 6*time.Hour)...)
 	found := NewEncounter(DefaultEncounterConfig()).EvaluateHistory(
-		map[int64][]core.Fix{230000001: a, 230000002: b}, NoPort, NoHarbours, nil)
+		map[int64][]core.Fix{230000001: a, 230000002: b}, nil, NoPort, NoHarbours, nil)
 	if len(found) != 2 {
 		t.Fatalf("found %d encounters, want 2: %+v", len(found), found)
 	}

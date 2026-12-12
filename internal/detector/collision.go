@@ -185,10 +185,13 @@ func (d *SuspectedCollision) WithEvalTime(at time.Time) *SuspectedCollision {
 // other vessel. EvaluateCandidates supplies the snapshot clock; a direct call
 // falls back to the newest fix in the pair.
 func (d *SuspectedCollision) EvaluatePair(a, b []core.Fix, coverage CoverageFunc, port PortFunc) []core.Anomaly {
-	return d.evaluatePair(a, b, coverage, port, d.harbour, d.evalTime)
+	return d.evaluatePair(a, b, coverage, port, d.harbour, d.evalTime, false)
 }
 
-func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc, port PortFunc, harbour HarbourFunc, evalTime time.Time) []core.Anomaly {
+// evaluatePair is EvaluatePair with the snapshot clock and a service-craft
+// flag: service marks a pair with a pilot, SAR, tug, port tender,
+// anti-pollution or law-enforcement vessel (AIS types 50-55).
+func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc, port PortFunc, harbour HarbourFunc, evalTime time.Time, service bool) []core.Anomaly {
 	aTrack, bTrack := sortedFixes(a), sortedFixes(b)
 	if len(aTrack) < d.cfg.MinFixes || len(bTrack) < d.cfg.MinFixes {
 		return nil
@@ -246,6 +249,11 @@ func (d *SuspectedCollision) evaluatePair(a, b []core.Fix, coverage CoverageFunc
 	if harbour != nil {
 		if distance := harbour(cpa.lat, cpa.lon, cpa.at); !math.IsInf(distance, 1) {
 			portDistanceM = round(distance, 1)
+			// Service craft alongside another vessel in a harbour approach
+			// (pilot boarding, towing, berthing assistance) is routine.
+			if service && distance < ServiceCraftHarbourM {
+				return nil
+			}
 		}
 	}
 	// At least one vessel has to be genuinely under way before the event. Use a

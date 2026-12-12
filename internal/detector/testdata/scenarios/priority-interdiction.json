@@ -27,11 +27,9 @@
   ],
   "expect": [
     {"id": "encounter", "codes": ["ENCOUNTER"], "min": 1, "max": 1,
-     "why": "one vessel stopping another away from harbour must produce exactly one pair finding",
-     "pending": {"*": "step 4: the encounter rule requires both vessels below 5 kn until they are 500 m apart, so a meeting that ends with a normal departure at 10 kn is never reported (step 2's ring buffer gives live the 2 h window; with the limit lifted the SUSPECTED_COLLISION below still suppresses the encounter in both modes)"}},
+     "why": "one vessel stopping another away from harbour must produce exactly one pair finding"},
     {"id": "kind-interdiction", "codes": ["ENCOUNTER"], "evidence": {"kind": "interdiction"}, "min": 1,
-     "why": "the finding must say interdiction (fast approach, other vessel stops), not rendezvous",
-     "pending": {"*": "step 4: ENCOUNTER evidence has no kind; step 4 adds rendezvous vs interdiction"}},
+     "why": "the finding must say interdiction (fast approach, other vessel stops), not rendezvous"},
     {"id": "not-collision", "codes": ["SUSPECTED_COLLISION"], "max": 0,
      "why": "a controlled stop alongside is not a collision"}
   ]

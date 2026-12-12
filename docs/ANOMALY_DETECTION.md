@@ -743,8 +743,12 @@ it is now a required gate.
 - A majority of at-anchor/moored/aground reports on either vessel: suppress.
 - Either vessel's newest fix more than 120 min older than the snapshot: suppress,
   while keeping replay relative to the newest fix in the historic snapshot.
-- One vessel is a tug/pilot/towing vessel in a normal operation: downweight and
-  require the stronger kinematic trigger; do not suppress automatically.
+- One vessel is service craft (AIS type 50–55: pilot, SAR, tug, port tender,
+  anti-pollution, law enforcement) and the CPA is within 15 km of a harbour
+  (`ServiceCraftHarbourM`, the harbour approach where pilots board and tugs
+  make fast): suppress. Farther out the normal rule applies.
+- The range closed at < 3 kn over the last minute before CPA (controlled
+  alongside approach, see above): suppress.
 - Routine ferry berthing, close passing in a narrow channel, or a race: suppress
   when the kinematic trigger is absent.
 - A single position outlier that creates a false close approach: remove via the
@@ -763,6 +767,57 @@ or "accident" in the primary label.
 
 ---
 
+### 5.9a `encounter` — rendezvous or interdiction at sea
+
+**Question:** did two vessels meet alongside, away from harbour, and what kind of
+meeting was it?
+
+**Stage:** cross-vessel, same candidate pairs as `suspected_collision`. Live, it
+runs on the high-resolution ring (step 2) over the 2 h pair window plus the
+20 min approach window before it; re-evaluation covers each pair's whole history.
+Both tracks are resampled every 30 s; a fix gap over 5 min makes a sample unusable.
+
+**Rule (`encounter-v0.2`):**
+
+```
+close phase:  ≤ 100 m apart and both SOG < 5 kn, for ≥ 15 min
+separation:   > 500 m apart for ≥ 45 min after the close phase (any speed)
+every sample from close start to separation start usable, not in port,
+  and ≥ 5 km from a harbour
+no SUSPECTED_COLLISION for the pair within the encounter (±5 min)
+service craft (AIS 50–55) within 15 km of a harbour: excluded
+```
+
+v0.1 also required both vessels below 5 kn until they were 500 m apart, so a
+meeting that ended with a normal departure at 10 kn was never reported. Only the
+close phase must be slow now.
+
+**Kind** (evidence `kind`), read from the 20 min before the close phase:
+
+```
+interdiction: one vessel's top SOG ≥ 15 kn and ≥ 1.5 × the other's top SOG,
+              the other's top SOG ≥ 3 kn (it was under way),
+              and the other's median SOG while close ≤ 1 kn (it stopped)
+rendezvous:   everything else: both slow and alongside
+```
+
+Interdiction needs positive evidence; a meeting whose approach is not in the
+window (fix gaps, the pair first seen alongside) is a rendezvous. Evidence has
+`approach_max_sog_kn` (per vessel, `"unknown"` without approach samples),
+`close_median_sog_kn`, and for an interdiction `approaching_mmsi` and
+`stopped_mmsi`.
+
+**Severity / confidence:** rendezvous 0.35, interdiction 0.5; confidence 0.6.
+The finding is emitted once the separation is complete, 45 min after it starts.
+
+**Exclusions:** the harbour distance uses the injected port mask and harbour
+function; the built-in fallback list now includes the Gulf of Finland ports
+(Hanko, Inkoo, Vuosaari, Sköldvik, Loviisa, Kotka Mussalo, Hamina, Paldiski,
+Muuga, Kunda, Sillamäe, Ust-Luga, Primorsk, Vysotsk, Vyborg, St Petersburg), so
+pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
+
+---
+
 ### 5.10 Detector summary table
 
 | ID | Code(s) | Primary input | Key threshold | Typical severity |
@@ -776,6 +831,7 @@ or "accident" in the primary label.
 | `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
 | `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
+| `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
 | `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
@@ -870,7 +926,7 @@ buffer and persisted on graceful shutdown.
 | Berthing / lock / narrow channel | `suspected_collision` | Hard 500 m port exclusion, CPA + kinematic requirement, routine-close-pass suppression |
 | Anchored vessels swinging | `suspected_collision` | 3 kn median pre-speed, majority at-anchor/moored status suppression |
 | Stale stored track | `suspected_collision` | 120 min snapshot-relative age gate; no fallback to the whole track |
-| Tug / pilot / towing operation | `suspected_collision` | Downweight and require stronger kinematics; never treat proximity alone as a flag |
+| Tug / pilot / towing operation | `suspected_collision`, `encounter` | AIS types 50–55 within 15 km of a harbour excluded; farther out, never treat proximity alone as a flag |
 | Vessel brought alongside under control (pilot boarding, interdiction, rendezvous) | `suspected_collision` | Range closing < 3 kn over the minute before CPA suppresses |
 | Single position glitch creating a pair | `suspected_collision` | Clean and outlier-filter tracks before pairing |
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
@@ -986,6 +1042,24 @@ suspected_collision:
   max_interpolation_s: 60
   approach_lookback_s: 60       # range closing rate measured over this
   min_approach_closing_kn: 3    # below: controlled alongside approach, suppress
+  service_craft_harbour_km: 15  # types 50-55 this close to a harbour: suppress
+
+encounter:
+  pair_window_min: 120
+  sample_step_s: 30
+  max_fix_gap_min: 5
+  min_harbour_distance_m: 5000
+  close_distance_m: 100
+  min_close_min: 15
+  max_close_sog_kn: 5           # close phase only
+  end_distance_m: 500
+  min_end_min: 45
+  approach_window_min: 20
+  fast_approach_kn: 15          # interdiction: approacher top SOG
+  fast_approach_ratio: 1.5      #   and at least this times the other's
+  underway_kn: 3                #   the other was under way
+  stop_sog_kn: 1                #   and stopped (median while close)
+  service_craft_harbour_km: 15
 
 scoring:
   weights:
@@ -1128,7 +1202,6 @@ not a determination of wrongdoing."
 | Detector | Idea | Why later |
 |---|---|---|
 | Route deviation | Learn common routes (density/HMM/map-matching); flag large deviations | Needs route baselines and labels |
-| Rendezvous / at-sea transfer | Two vessels < 500 m for > 2 h, SOG < 1, away from ports | High false-positive rate without tuning |
 | Dark rendezvous | A gap starts/ends near another vessel's track | Requires correlating gaps and tracks |
 | Unusual loitering | Stop in an area with no anchorage and no port | Needs good anchorage polygons |
 | Draft inconsistency | Draft changes without a port call | Requires reliable static messages |
