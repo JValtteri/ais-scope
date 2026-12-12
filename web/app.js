@@ -124,6 +124,7 @@ import {
     timeLabel: document.getElementById("time-label"),
     timeTicks: document.getElementById("time-ticks"),
     play: document.getElementById("play"),
+    playSpeed: document.getElementById("play-speed"),
     latest: document.getElementById("live"),
     zoomIn: document.getElementById("zoom-in"),
     zoomOut: document.getElementById("zoom-out"),
@@ -2393,12 +2394,14 @@ import {
     saveState();
   }
 
-  // Playback speed for a future speed selector (0.25x-8x). It keeps the
-  // playhead where it is and changes the pace from now on.
+  // Playback speed (the clock allows 0.25x-8x). It keeps the playhead where
+  // it is and changes the pace from now on.
   function setPlaybackSpeed(speed) {
     return playbackClock.setSpeed(speed, performance.now());
   }
-  // Not wired to a control yet; the debugging console can reach it here.
+  el.playSpeed.addEventListener("change", () => {
+    el.playSpeed.value = String(setPlaybackSpeed(Number(el.playSpeed.value)));
+  });
   window.aisScopePlayback = { setSpeed: setPlaybackSpeed, get speed() { return playbackClock.speed; } };
 
   function playbackStep(now) {

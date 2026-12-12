@@ -146,6 +146,10 @@ button {
   border-radius: 6px; padding: .35rem .7rem; cursor: pointer;
 }
 button:hover { border-color: var(--accent); }
+.play-speed {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: .35rem .3rem; font: inherit;
+}
 button:focus-visible, input:focus-visible, select:focus-visible, li:focus-visible, #map:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
@@ -504,8 +508,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .map-stage { min-height: 0; }
   /* Slider on its own row, buttons and the playhead time on the second. */
   .map-toolbar {
-    display: grid; grid-template-columns: auto auto auto minmax(0, 1fr);
-    grid-template-areas: "slider slider slider slider" "filters play latest time";
+    display: grid; grid-template-columns: auto auto auto auto minmax(0, 1fr);
+    grid-template-areas: "slider slider slider slider slider" "filters play speed latest time";
     align-items: center; gap: .1rem .4rem; margin-bottom: .4rem;
   }
   .playhead-label {
@@ -514,6 +518,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .slider-wrap { grid-area: slider; min-width: 0; }
   #filter-toggle { grid-area: filters; }
   #play { grid-area: play; }
+  .play-speed { grid-area: speed; }
   #live { grid-area: latest; }
   .time-label {
     grid-area: time; min-width: 0; font-size: .74rem; text-align: right;
