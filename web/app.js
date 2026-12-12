@@ -2433,6 +2433,8 @@ import {
       to: new Date(req.to).toISOString(),
       step: String(req.step),
       limit: "1000",
+      // Changed vessels only after each batch's first frame (decodeFrames).
+      delta: "1",
     });
     return api(`/api/v1/replay/frames?${query}`, { signal });
   }, (index, data) => {
