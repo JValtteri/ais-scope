@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"ais-scope/internal/core"
+	"ais-scope/internal/traffic"
 )
 
 const (
@@ -44,6 +44,14 @@ var maxFrameEntries = 40_000
 // for more than maxReplayFrames frames or maxFrameEntries entries, the
 // response is cut after a whole frame, "truncated" is true and "next" is the
 // time of the first frame left out.
+//
+// With delta=1 ("delta": true in the response) the first frame is whole and
+// every later frame lists only vessels that are new or whose fix changed
+// since the previous frame, plus "drop": the MMSIs of the previous frame that
+// are gone. A vessel not listed keeps its previous values and its age grows
+// with the frame time. "entries" counts the entries sent. Most vessels keep
+// the same recorded fix for several frames, so this sends a fraction of the
+// entries (ticket 09).
 func (s *Server) replayFrames(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	bbox, err := parseBBox(q.Get("bbox"))
@@ -80,24 +88,36 @@ func (s *Server) replayFrames(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	delta := q.Get("delta") == "1"
+
 	times, next := frameTimes(from.UnixMilli(), to.UnixMilli(), step)
 	ats := make([]time.Time, len(times))
 	for i, ms := range times {
 		ats[i] = time.UnixMilli(ms).UTC()
 	}
-	frames, err := s.frameFixes(r.Context(), bbox, ats, limit)
+	frames, err := s.frameEntries(r.Context(), bbox, ats, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// What each frame sends: everything, or in delta mode the changes
+	// against the previous frame.
+	sent := make([][]traffic.FrameEntry, len(frames))
+	drops := make([][]int64, len(frames))
+	for i, entries := range frames {
+		sent[i] = entries
+		if delta && i > 0 {
+			sent[i], drops[i] = frameDelta(frames[i-1], entries)
+		}
+	}
 	entries := 0
-	for i, fixes := range frames {
-		if i > 0 && entries+len(fixes) > maxFrameEntries {
+	for i := range frames {
+		if i > 0 && entries+len(sent[i]) > maxFrameEntries {
 			next = times[i]
 			frames, times = frames[:i], times[:i]
 			break
 		}
-		entries += len(fixes)
+		entries += len(sent[i])
 	}
 
 	var buf bytes.Buffer
@@ -106,18 +126,18 @@ func (s *Server) replayFrames(w http.ResponseWriter, r *http.Request) {
 	writeMS(&buf, from.UnixMilli())
 	buf.WriteString(`,"to":`)
 	writeMS(&buf, to.UnixMilli())
-	fmt.Fprintf(&buf, `,"step_ms":%d,"count":%d,"entries":%d,"truncated":%t,"next":`, step, len(frames), entries, next != 0)
+	fmt.Fprintf(&buf, `,"step_ms":%d,"count":%d,"entries":%d,"truncated":%t,"delta":%t,"next":`, step, len(frames), entries, next != 0, delta)
 	if next != 0 {
 		writeMS(&buf, next)
 	} else {
 		buf.WriteString("null")
 	}
 	buf.WriteString(`,"columns":["mmsi","lon","lat","cog","sog","heading","age"],"frames":[`)
-	for i, fixes := range frames {
+	for i := range frames {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		writeFrame(&buf, times[i], fixes)
+		writeFrame(&buf, times[i], sent[i], drops[i], delta && i > 0)
 	}
 	buf.WriteString(`],"attribution":`)
 	buf.WriteString(strconv.Quote(Attribution))
@@ -126,6 +146,30 @@ func (s *Server) replayFrames(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
+}
+
+// frameDelta compares two frames sorted by MMSI: the entries of cur that are
+// new or changed, and the MMSIs of prev that cur no longer holds.
+func frameDelta(prev, cur []traffic.FrameEntry) (changed []traffic.FrameEntry, dropped []int64) {
+	changed = make([]traffic.FrameEntry, 0, len(cur)/2)
+	i, j := 0, 0
+	for i < len(prev) || j < len(cur) {
+		switch {
+		case j == len(cur) || (i < len(prev) && prev[i].MMSI < cur[j].MMSI):
+			dropped = append(dropped, prev[i].MMSI)
+			i++
+		case i == len(prev) || cur[j].MMSI < prev[i].MMSI:
+			changed = append(changed, cur[j])
+			j++
+		default:
+			if prev[i] != cur[j] {
+				changed = append(changed, cur[j])
+			}
+			i++
+			j++
+		}
+	}
+	return changed, dropped
 }
 
 // frameTimes lists the frame times for [from, to] at step, capped at
@@ -165,53 +209,99 @@ func writeMS(buf *bytes.Buffer, ms int64) {
 	buf.WriteByte('"')
 }
 
-// writeFrame encodes one frame's fixes as column arrays sorted by MMSI, which
-// keeps consecutive frames similar and lets gzip remove most of the repetition.
-func writeFrame(buf *bytes.Buffer, at int64, fixes []core.Fix) {
-	sorted := make([]core.Fix, len(fixes))
-	copy(sorted, fixes)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].MMSI < sorted[j].MMSI })
+// writeFrame encodes one frame's entries as column arrays sorted by MMSI,
+// which keeps consecutive frames similar and lets gzip remove most of the
+// repetition. Values are written from the index's fixed-point integers:
+// coordinates rounded to 5 decimals, motion to tenths. A delta frame also
+// carries "drop".
+func writeFrame(buf *bytes.Buffer, at int64, entries []traffic.FrameEntry, drops []int64, delta bool) {
 	b := buf.AvailableBuffer()
 	b = append(b, `{"t":`...)
 	b = strconv.AppendInt(b, at, 10)
-	column := func(name string, fn func([]byte, core.Fix) []byte) {
+	column := func(name string, fn func([]byte, traffic.FrameEntry) []byte) {
 		b = append(b, `,"`...)
 		b = append(b, name...)
 		b = append(b, `":[`...)
-		for i, f := range sorted {
+		for i, e := range entries {
 			if i > 0 {
 				b = append(b, ',')
 			}
-			b = fn(b, f)
+			b = fn(b, e)
 		}
 		b = append(b, ']')
 	}
-	column("mmsi", func(b []byte, f core.Fix) []byte { return strconv.AppendInt(b, f.MMSI, 10) })
-	column("lon", func(b []byte, f core.Fix) []byte { return appendRounded(b, f.Lon, 1e5) })
-	column("lat", func(b []byte, f core.Fix) []byte { return appendRounded(b, f.Lat, 1e5) })
-	column("cog", func(b []byte, f core.Fix) []byte { return appendTenths(b, f.COG) })
-	column("sog", func(b []byte, f core.Fix) []byte { return appendTenths(b, f.SOG) })
-	column("heading", func(b []byte, f core.Fix) []byte { return appendTenths(b, f.Heading) })
-	column("age", func(b []byte, f core.Fix) []byte {
-		age := (at - f.EventTS.UnixMilli()) / 1000
+	column("mmsi", func(b []byte, e traffic.FrameEntry) []byte { return strconv.AppendInt(b, e.MMSI, 10) })
+	column("lon", func(b []byte, e traffic.FrameEntry) []byte { return appendCoord5(b, e.Lon) })
+	column("lat", func(b []byte, e traffic.FrameEntry) []byte { return appendCoord5(b, e.Lat) })
+	column("cog", func(b []byte, e traffic.FrameEntry) []byte { return appendTenths(b, e.COG) })
+	column("sog", func(b []byte, e traffic.FrameEntry) []byte { return appendTenths(b, e.SOG) })
+	column("heading", func(b []byte, e traffic.FrameEntry) []byte { return appendTenths(b, e.Heading) })
+	column("age", func(b []byte, e traffic.FrameEntry) []byte {
+		age := (at - e.TS) / 1000
 		if age < 0 {
 			age = 0
 		}
 		return strconv.AppendInt(b, age, 10)
 	})
+	if delta {
+		b = append(b, `,"drop":[`...)
+		for i, m := range drops {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = strconv.AppendInt(b, m, 10)
+		}
+		b = append(b, ']')
+	}
 	b = append(b, '}')
 	buf.Write(b)
 }
 
-func appendRounded(b []byte, v, scale float64) []byte {
-	return strconv.AppendFloat(b, math.Round(v*scale)/scale, 'f', -1, 64)
+// appendCoord5 writes a 1e-7 degree coordinate rounded to 5 decimals,
+// without trailing zeros ("60.1", "-0.00001", "24").
+func appendCoord5(b []byte, v int32) []byte {
+	n := int64(v)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	q := (n + 50) / 100 // 1e-5 units, half away from zero
+	if neg && q != 0 {
+		b = append(b, '-')
+	}
+	b = strconv.AppendInt(b, q/100000, 10)
+	frac := q % 100000
+	if frac == 0 {
+		return b
+	}
+	var d [5]byte
+	for i := 4; i >= 0; i-- {
+		d[i] = byte('0' + frac%10)
+		frac /= 10
+	}
+	end := 5
+	for d[end-1] == '0' {
+		end--
+	}
+	b = append(b, '.')
+	return append(b, d[:end]...)
 }
 
-func appendTenths(b []byte, v *float64) []byte {
-	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+// appendTenths writes a value in tenths ("12.3", "-0.5", "7"), or null.
+func appendTenths(b []byte, v int16) []byte {
+	if v == traffic.CompactUnknown {
 		return append(b, "null"...)
 	}
-	return appendRounded(b, *v, 10)
+	n := int(v)
+	if n < 0 {
+		b = append(b, '-')
+		n = -n
+	}
+	b = strconv.AppendInt(b, int64(n/10), 10)
+	if n%10 != 0 {
+		b = append(b, '.', byte('0'+n%10))
+	}
+	return b
 }
 
 // replayVessels returns playback metadata for a list of vessels:
@@ -274,20 +364,24 @@ func (s *Server) replayVessels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"count": len(items), "items": items, "attribution": Attribution})
 }
 
-func (s *Server) frameFixes(ctx context.Context, bbox core.BBox, ats []time.Time, limit int) ([][]core.Fix, error) {
+func (s *Server) frameEntries(ctx context.Context, bbox core.BBox, ats []time.Time, limit int) ([][]traffic.FrameEntry, error) {
 	if s.traffic != nil {
-		return s.traffic.Frames(ctx, bbox, ats, limit)
+		return s.traffic.FrameEntries(ctx, bbox, ats, limit)
 	}
-	out := make([][]core.Fix, len(ats))
+	out := make([][]traffic.FrameEntry, len(ats))
 	for i, at := range ats {
 		rows, err := s.store.Latest(ctx, bbox, at, limit)
 		if err != nil {
 			return nil, err
 		}
-		out[i] = make([]core.Fix, len(rows))
+		entries := make([]traffic.FrameEntry, len(rows))
 		for j, row := range rows {
-			out[i][j] = row.Fix
+			c := traffic.CompactFromFix(row.Fix)
+			entries[j] = traffic.FrameEntry{MMSI: row.Fix.MMSI, TS: c.TS, Lat: c.Lat, Lon: c.Lon,
+				SOG: c.SOG, COG: c.COG, Heading: c.Heading}
 		}
+		sort.Slice(entries, func(a, b int) bool { return entries[a].MMSI < entries[b].MMSI })
+		out[i] = entries
 	}
 	return out, nil
 }

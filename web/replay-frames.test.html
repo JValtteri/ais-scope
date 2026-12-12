@@ -56,6 +56,34 @@
     const decode = (...frames) => decodeFrames({ frames });
     const byMMSI = (list) => new Map(list.map((v) => [v.mmsi, v]));
 
+    await check("delta frames decode to the same frames as whole ones", () => {
+      const t0 = 1_000_000_000;
+      const whole = {
+        frames: [
+          { t: t0, mmsi: [1, 2, 3], lon: [10, 20, 30], lat: [60, 61, 62], cog: [1, 2, null], sog: [5, 6, 7], heading: [9, null, 9], age: [5, 0, 30] },
+          { t: t0 + 60000, mmsi: [1, 3, 4], lon: [10, 31, 40], lat: [60, 62, 63], cog: [1, 3, 4], sog: [5, 7, 8], heading: [9, 9, 9], age: [65, 10, 2] },
+          { t: t0 + 120000, mmsi: [1, 3, 4], lon: [10, 31, 40], lat: [60, 62, 63], cog: [1, 3, 4], sog: [5, 7, 8], heading: [9, 9, 9], age: [125, 70, 62] },
+        ],
+      };
+      const delta = {
+        delta: true,
+        frames: [
+          whole.frames[0],
+          { t: t0 + 60000, mmsi: [3, 4], lon: [31, 40], lat: [62, 63], cog: [3, 4], sog: [7, 8], heading: [9, 9], age: [10, 2], drop: [2] },
+          { t: t0 + 120000, mmsi: [], lon: [], lat: [], cog: [], sog: [], heading: [], age: [], drop: [] },
+        ],
+      };
+      const a = decodeFrames(whole);
+      const b = decodeFrames(delta);
+      assert(a.length === b.length, `frames ${b.length}`);
+      for (let k = 0; k < a.length; k++) {
+        for (const col of ["mmsi", "lon", "lat", "cog", "sog", "heading", "fix"]) {
+          assert(JSON.stringify(a[k][col]) === JSON.stringify(b[k][col]), `frame ${k} ${col}: ${b[k][col]} vs ${a[k][col]}`);
+        }
+        assert(b[k].index.get(4) === a[k].index.get(4), `frame ${k} index`);
+      }
+    });
+
     await check("the frame grid matches the snapshot buckets and batches cover it", () => {
       const first = Date.UTC(2026, 10, 21, 13, 37, 5, 137);
       const last = first + 252_153_703;

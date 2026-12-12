@@ -351,6 +351,12 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	// Indexes the flagged-vessel set reads without touching anomaly rows
+	// (findings carry kilobytes of evidence each). It needs related_mmsi, so
+	// it is created here rather than in the schema.
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS anomaly_related_mmsi_idx ON anomaly(related_mmsi)"); err != nil {
+		return fmt.Errorf("create anomaly_related_mmsi_idx: %w", err)
+	}
 	// Older versions materialised replay buckets in SQLite. Replay now reads
 	// the in-memory index in the traffic package, so the tables are dead
 	// weight; dropping a table also drops its index.
@@ -1255,14 +1261,17 @@ type historyBalance struct {
 	unflaggedOldest  time.Time
 }
 
+const historyBalanceQuery = `
+WITH f(mmsi) AS MATERIALIZED (` + flaggedMMSI + `)
+SELECT
+  (SELECT COUNT(*) FROM position WHERE mmsi IN (SELECT mmsi FROM f)),
+  (SELECT MIN((SELECT event_ts FROM position p WHERE p.mmsi = f.mmsi ORDER BY event_ts LIMIT 1)) FROM f),
+  (SELECT event_ts FROM position WHERE mmsi NOT IN (SELECT mmsi FROM f) ORDER BY event_ts LIMIT 1)`
+
 func (s *Store) historyBalance(ctx context.Context) (historyBalance, error) {
 	var bal historyBalance
 	var fOldest, uOldest sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `
-SELECT
-  (SELECT COUNT(*) FROM position WHERE mmsi IN (`+flaggedMMSI+`)),
-  (SELECT MIN(event_ts) FROM position WHERE mmsi IN (`+flaggedMMSI+`)),
-  (SELECT MIN(event_ts) FROM position WHERE mmsi NOT IN (`+flaggedMMSI+`))`).Scan(
+	err := s.db.QueryRowContext(ctx, historyBalanceQuery).Scan(
 		&bal.flaggedPositions, &fOldest, &uOldest)
 	if err != nil {
 		return bal, err

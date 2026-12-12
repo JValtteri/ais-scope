@@ -19,7 +19,7 @@ import {
   interpolateFrames, interpolationGapMs,
 } from "./replay-frames.js";
 import { cachedProjection } from "./geometry-cache.js";
-import { projectZones } from "./map-clarity.js";
+import { projectZones, zonesAt } from "./map-clarity.js";
 import { formatHash, parseHash } from "./url-state.js";
 import {
   createLoadTracker, describeThrottle, formatLoadingText,
@@ -1421,6 +1421,19 @@ import {
         return { flaggedTracks: tracks, incidents: markers };
       });
 
+    // One projected array per response, so the renderer's jump layout is
+    // only rebuilt when the zones change. Every zone hides the jump markers
+    // stacked on it; only zones active at the replay time (padded by the
+    // incident window) are drawn. The live view draws them all.
+    const zones = cachedProjection(state.regional, "zones", () =>
+      projectZones(state.regional, project));
+    const replayT = state.playback || Number(el.slider.value) < 1000 ? Date.parse(selectedTime()) : null;
+    const active = zonesAt(zones, replayT, INCIDENT_WINDOW_MS);
+    // Same array while the active set is unchanged, so playback frames do
+    // not rebuild the renderer's pick index for it.
+    const visibleZones = active === zones ? zones : cachedProjection(zones,
+      `zones-at:${active.map((z) => zones.indexOf(z)).join(",")}`, () => active);
+
     let highlight = null;
     const highlightPts = state.highlighted ? anomalyPoints(state.highlighted) : null;
     if (highlightPts) {
@@ -1439,10 +1452,8 @@ import {
       vessels,
       flaggedTracks,
       incidents,
-      // One projected array per response, so the renderer's jump layout is
-      // only rebuilt when the zones change.
-      zones: cachedProjection(state.regional, "zones", () =>
-        projectZones(state.regional, project)),
+      zones,
+      visibleZones,
       track,
       current: track.length ? track[track.length - 1] : null,
       trackStale: selectedTrackStale(),
@@ -2480,6 +2491,8 @@ import {
       to: new Date(req.to).toISOString(),
       step: String(req.step),
       limit: "1000",
+      // Changed vessels only after each batch's first frame (decodeFrames).
+      delta: "1",
     });
     return api(`/api/v1/replay/frames?${query}`, { signal });
   }, (index, data) => {

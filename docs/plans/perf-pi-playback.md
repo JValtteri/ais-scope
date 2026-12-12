@@ -98,6 +98,55 @@ because the rate limiter is step 4.
 74 ms max before steps 4–6**; after, 0.5 ms p50 / 1.0 ms max for cached hits
 and 0.7–1.3 ms when the cache has expired and the body is rebuilt.
 
+### Ticket 09 notes (Pi latency: flags, frames, flagged share)
+
+x86 (Ryzen 3 4450U), server on a copy of the reference DB with `-poll 0
+-retention 96h`, ticket probe (median cache miss minus cache hit, 3 samples).
+Pi estimate: x86 times 7 for `/map/flags` (CPU-bound now) and 12 for frames.
+"Pi-shaped" rebuilds `/map/flags` from the Pi's own `/map/flags` response
+(3,487 findings, 1.22 MB gzip; `BenchmarkPiShapedFlags`).
+
+| Request | Before | After | Pi estimate after |
+|---|---|---|---|
+| `/map/flags` (reference DB, 259 KB gzip) | 179–207 ms | 47 ms | ~0.3 s |
+| `/map/flags` Pi-shaped (1.22 MB gzip) | 264 ms (Pi measured 4.4 s) | 114 ms | ~0.8–1.9 s (7–17×) |
+| `/replay/frames` 20 × 60 s, full | 66–68 ms, 394 KB | 20 ms, 394 KB | ~240 ms |
+| `/replay/frames` 20 × 60 s, `delta=1` (the UI's request) | — | 6 ms, 59 KB | **~70 ms** (target 150 ms) |
+| flagged-share recount (`historyBalance`, 13k findings) | 33 ms | 8.7 ms | ~0.1 s |
+
+- `/map/flags`: tracks come from the replay index (`Buffer.MapTrack`), not
+  one SQLite query per vessel. Vessel and related-vessel names come from the
+  metadata cache in one batch. Each finding's JSON is reused from the last
+  build when none of its inputs changed (`internal/api/flagjson.go`), and
+  the payload is assembled by hand in sorted key order. The bytes are
+  identical to before on the reference DB. Incidents are now fully ordered,
+  so an unchanged data set keeps its ETag. ETags use CRC-64 instead of
+  SHA-256, which has no assembly on 32-bit ARM.
+- Remaining `/map/flags` cost on the Pi is gzip of the ~8.4 MB raw payload,
+  and the anomaly query. About 37 % of the raw bytes is the per-item
+  `incidents` array, which the UI rebuilds from `anomalies` (`loadFlags`).
+  Dropping it is the next lever, but it changes the API contract, so it was
+  not done here. Ticket 02's prune of stale findings also shrinks the payload.
+- `/replay/frames`: `Buffer.FrameEntries` walks an MMSI-sorted track list,
+  looks up the live overlay once per batch, cuts to `limit` by quickselect,
+  and writes numbers from the fixed-point integers. With `delta=1`
+  (`web/replay-frames.js` `decodeFrames`), every frame after a batch's
+  first sends only new or changed vessels plus `drop`. On the reference DB,
+  85 % of entries repeat at a 60 s step, because history keeps one fix per
+  5–10 min.
+- `/health` flagged share: the recount used to read the anomaly table (and
+  its evidence) three times. It now uses a materialised flagged-MMSI set
+  over the new `anomaly_related_mmsi_idx` index, one primary-key seek per
+  flagged vessel for the oldest fix, and an early-exit walk of the event-time
+  index for the oldest unflagged fix. The Prune deletes use the same index.
+- Not done: the newest frame (`t` at or after the newest recorded fix) still
+  uses the SQLite `Latest` path, and the persist queue is still not counted
+  in RAM accounting (its constants are amd64).
+- UI: regional zones are drawn and picked only when the replay time is
+  inside their span, padded by `INCIDENT_WINDOW_MS`. The live view shows all
+  zones. Every zone still hides the jump markers stacked on it
+  (`zonesAt`, `scene.visibleZones`).
+
 ### Step 7 notes (flags payload)
 
 Reference DB copy on x86, `serve -poll 0`, first request of each encoding

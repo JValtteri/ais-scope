@@ -27,6 +27,7 @@ type replayFrameJSON struct {
 	SOG     []*float64 `json:"sog"`
 	Heading []*float64 `json:"heading"`
 	Age     []int64    `json:"age"`
+	Drop    []int64    `json:"drop"`
 }
 
 type replayFramesJSON struct {
@@ -35,6 +36,7 @@ type replayFramesJSON struct {
 	Truncated bool              `json:"truncated"`
 	Next      *string           `json:"next"`
 	StepMS    int64             `json:"step_ms"`
+	Delta     bool              `json:"delta"`
 	Frames    []replayFrameJSON `json:"frames"`
 }
 

@@ -54,21 +54,60 @@ export function batchRequest(grid, b, size = FRAME_BATCH) {
 }
 
 // Decodes one /replay/frames response into frames with a per-MMSI index and
-// absolute fix times.
+// absolute fix times. With delta=1 (data.delta) the first frame is whole and
+// each later frame holds only new or changed vessels plus "drop", the MMSIs
+// that left; every other vessel keeps the previous frame's values and fix
+// time. Columns stay sorted by MMSI.
 export function decodeFrames(data) {
-  return (data?.frames || []).map((f) => {
-    const n = f.mmsi.length;
-    const fix = new Array(n);
-    const index = new Map();
-    for (let i = 0; i < n; i++) {
-      fix[i] = f.t - f.age[i] * 1000;
-      index.set(f.mmsi[i], i);
+  const out = [];
+  let prev = null;
+  for (const f of data?.frames || []) {
+    let frame = wholeFrame(f);
+    if (data?.delta && prev) frame = applyDelta(prev, frame, f.drop || []);
+    out.push(frame);
+    prev = frame;
+  }
+  return out;
+}
+
+function wholeFrame(f) {
+  const n = f.mmsi.length;
+  const fix = new Array(n);
+  const index = new Map();
+  for (let i = 0; i < n; i++) {
+    fix[i] = f.t - f.age[i] * 1000;
+    index.set(f.mmsi[i], i);
+  }
+  return {
+    t: f.t, mmsi: f.mmsi, lon: f.lon, lat: f.lat,
+    cog: f.cog, sog: f.sog, heading: f.heading, fix, index,
+  };
+}
+
+// Merges a delta frame's changes into the previous whole frame.
+function applyDelta(prev, changes, drop) {
+  const dropped = new Set(drop);
+  const cols = ["mmsi", "lon", "lat", "cog", "sog", "heading", "fix"];
+  const next = { t: changes.t, index: new Map() };
+  for (const c of cols) next[c] = [];
+  const push = (src, i) => {
+    next.index.set(src.mmsi[i], next.mmsi.length);
+    for (const c of cols) next[c].push(src[c][i]);
+  };
+  let i = 0;
+  let j = 0;
+  while (i < prev.mmsi.length || j < changes.mmsi.length) {
+    const a = i < prev.mmsi.length ? prev.mmsi[i] : Infinity;
+    const b = j < changes.mmsi.length ? changes.mmsi[j] : Infinity;
+    if (b <= a) {
+      push(changes, j++);
+      if (a === b) i++;
+    } else {
+      if (!dropped.has(a)) push(prev, i);
+      i++;
     }
-    return {
-      t: f.t, mmsi: f.mmsi, lon: f.lon, lat: f.lat,
-      cog: f.cog, sog: f.sog, heading: f.heading, fix, index,
-    };
-  });
+  }
+  return next;
 }
 
 // Signed shortest turn from a to b in degrees, in [-180, 180).

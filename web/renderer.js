@@ -81,7 +81,9 @@ function clamp(value, min, max) {
 function emptyScene() {
   return {
     land: [], water: [], waterways: [], cities: [], waterLabels: [],
-    vessels: [], flaggedTracks: [], incidents: [], zones: [],
+    // zones hide the jump markers stacked on them; visibleZones (default:
+    // zones) are the ones drawn and picked at the replay time.
+    vessels: [], flaggedTracks: [], incidents: [], zones: [], visibleZones: null,
     track: [], current: null, trackStale: false, selected: null,
     selectedPoint: null, highlight: null,
     grid: null,
@@ -327,7 +329,7 @@ export class MapRenderer {
     }
     if (staticChanged) this.baseKey = null;
     const pickingChanged = !previous ||
-      ["vessels", "incidents", "track", "flaggedTracks", "selected", "zones"].some(
+      ["vessels", "incidents", "track", "flaggedTracks", "selected", "zones", "visibleZones"].some(
         (key) => this.scene[key] !== previous[key]);
     if (pickingChanged) this.buildPickIndex();
     this.render();
@@ -567,7 +569,7 @@ export class MapRenderer {
     for (const hit of MapRenderer.queryGrid(this.pointGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
       consider(hit, 7, 2);
     }
-    for (const zone of this.scene.zones || []) {
+    for (const zone of this.visibleZones()) {
       consider(zone, Math.max(zone.r * t.scale, ZONE_MIN_PX) + 4, 0);
     }
     const incidentGrid = this.incidentItems(t).grid;
@@ -952,10 +954,14 @@ export class MapRenderer {
     ctx.restore();
   }
 
+  visibleZones() {
+    return this.scene.visibleZones || this.scene.zones || [];
+  }
+
   // Regional interference zones: a translucent circle with its label (vessel
   // count and time span), under the tracks that jump into it.
   drawZones(ctx, t) {
-    const zones = this.scene.zones;
+    const zones = this.visibleZones();
     if (!zones || !zones.length) return;
     const p = this.scratch[0];
     ctx.save();

@@ -144,7 +144,7 @@ API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/anomalies`, `/api/v1/map/flags` (flagged tracks and event
 geometry for the map, in one bounded response), and for replay playback
 `/api/v1/replay/frames?from=&to=&step=` (up to 32 time frames per request as
-column arrays) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
+column arrays; `&delta=1` sends only the vessels whose fix changed since the previous frame) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
 vessel). The API is read-only: a client
 cannot modify the database, so no auth layer is needed in this offline, read-only app.
 API requests are limited per client IP (60-request burst, then 2/s) and
