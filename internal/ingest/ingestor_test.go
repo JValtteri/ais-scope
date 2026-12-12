@@ -20,10 +20,14 @@ func TestIngestStoresFixesVesselsAnomaliesAndState(t *testing.T) {
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	ingestor := New(nil, st, WithClock(func() time.Time { return now }))
 
+	// A 28 km jump in 10 s, then the real position again 70 min later: one
+	// interference episode, decided on the last fix.
 	fixes := []core.Fix{
-		{MMSI: 230000001, EventTS: now.Add(-10 * time.Second), ReceivedAt: now, Lat: 60, Lon: 24,
+		{MMSI: 230000001, EventTS: now.Add(-70 * time.Minute), ReceivedAt: now, Lat: 60, Lon: 24,
 			PosAccuracy: true, MsgType: 1, Source: ais.SourceName},
-		{MMSI: 230000001, EventTS: now, ReceivedAt: now, Lat: 60, Lon: 24.5,
+		{MMSI: 230000001, EventTS: now.Add(-70*time.Minute + 10*time.Second), ReceivedAt: now, Lat: 60, Lon: 24.5,
+			PosAccuracy: true, MsgType: 1, Source: ais.SourceName},
+		{MMSI: 230000001, EventTS: now, ReceivedAt: now, Lat: 60, Lon: 24.01,
 			PosAccuracy: true, MsgType: 1, Source: ais.SourceName},
 	}
 	vessels := []core.Vessel{{MMSI: 230000001, Name: "TEST", Flag: "FI", UpdatedAt: now, Source: ais.SourceName}}
@@ -32,7 +36,7 @@ func TestIngestStoresFixesVesselsAnomaliesAndState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Fixes != 2 || result.Vessels != 1 || result.Anomalies < 1 || result.AffectedMMSI != 1 {
+	if result.Fixes != 3 || result.Vessels != 1 || result.Anomalies < 1 || result.AffectedMMSI != 1 {
 		t.Fatalf("result = %+v", result)
 	}
 
@@ -41,7 +45,7 @@ func TestIngestStoresFixesVesselsAnomaliesAndState(t *testing.T) {
 		t.Fatalf("stats = %+v, err = %v", stats, err)
 	}
 	state, err := st.IngestState(context.Background(), ais.SourceName)
-	if err != nil || state.Snapshots != 1 || state.RowsTotal != 2 || !state.LastSuccessAt.Equal(now) {
+	if err != nil || state.Snapshots != 1 || state.RowsTotal != 3 || !state.LastSuccessAt.Equal(now) {
 		t.Fatalf("state = %+v, err = %v", state, err)
 	}
 

@@ -19,7 +19,7 @@ func TestHiresRingIsBoundedAndKeepsDetectorFields(t *testing.T) {
 		f := testFix(60+float64(i)*1e-4, testStart.Add(time.Duration(i)*time.Minute))
 		f.SOG, f.COG, f.Heading = core.Ptr(10.0), core.Ptr(90.0), core.Ptr(85.0)
 		f.ROT, f.NavStatus, f.RAIM = core.Ptr(-3.5), core.Ptr(1), true
-		h.add(f)
+		h.add(f, true)
 	}
 	tr := h.tracks[230000001]
 	if n := tr.fixes.Len(); n < detector.LiveWindowFixes || n > detector.LiveWindowFixes+hiresSlack {
@@ -45,10 +45,10 @@ func TestHiresRingIsBoundedAndKeepsDetectorFields(t *testing.T) {
 	// Out of order and duplicate timestamps keep the columns aligned.
 	old := testFix(59, testStart.Add(990*time.Minute+30*time.Second))
 	old.NavStatus = core.Ptr(5)
-	h.add(old)
+	h.add(old, true)
 	dup := testFix(58, testStart.Add(999*time.Minute))
 	dup.NavStatus = core.Ptr(7)
-	h.add(dup)
+	h.add(dup, true)
 	w = h.window(next, "test")
 	seen := map[int]bool{}
 	for _, f := range w[:len(w)-1] {
@@ -78,7 +78,7 @@ func TestHiresMemoryAt5000Vessels(t *testing.T) {
 			f := testFix(60, testStart.Add(time.Duration(i)*time.Minute))
 			f.MMSI = 230000000 + v
 			f.SOG, f.COG, f.Heading = core.Ptr(10.0), core.Ptr(90.0), core.Ptr(91.0)
-			h.add(f)
+			h.add(f, true)
 		}
 	}
 	mb := float64(h.bytes) / (1 << 20)

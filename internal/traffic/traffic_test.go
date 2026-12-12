@@ -365,7 +365,7 @@ func TestAnomalyCooldownIsSharedBetweenFamilies(t *testing.T) {
 	}
 }
 
-func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
+func TestSimultaneousJumpsAreOneInterferenceZone(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "traffic.db"), 100<<20, 24*time.Hour)
 	if err != nil {
@@ -396,8 +396,12 @@ func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 	for _, a := range anomalies {
 		codes[a.Code] = true
 	}
-	if !codes["TELEPORT"] || !codes["CORRELATED_POSITION_JUMPS"] {
-		t.Fatalf("detector codes = %v, want teleport and correlated jumps", codes)
+	// Three vessels jumping to one point at once is GNSS interference: the
+	// jumps' far ends are spoofed, so neither the teleport rule nor the
+	// batch's correlated-jump rule sees them, and the point becomes one
+	// regional zone finding (plan step 6).
+	if !codes["INTERFERENCE_ZONE"] || codes["TELEPORT"] || codes["CORRELATED_POSITION_JUMPS"] {
+		t.Fatalf("detector codes = %v, want only the interference zone", codes)
 	}
 }
 
@@ -414,7 +418,7 @@ func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	// so the budget leaves room for it on top.
 	ring := newHires()
 	for _, f := range fixes {
-		ring.add(f)
+		ring.add(f, true)
 	}
 	cfg := Config{MaxRAMBytes: 48<<10 + ring.bytes, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
 	b, _ := newTestBuffer(t, cfg, &stubDetector{})

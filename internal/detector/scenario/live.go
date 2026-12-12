@@ -20,9 +20,9 @@ import (
 // or, if detector.DecidedLate, the first time it appears. replay.Finalise
 // applies the cooldown.
 //
-// It deliberately mirrors traffic.Buffer (Ingest, runBatch, applyFix and
-// hires.go) instead of calling it, so this harness does not depend on
-// traffic internals that another branch is changing. Keep the two in step.
+// It deliberately mirrors traffic.Buffer (Ingest, observeInterference,
+// runBatch, applyFix and hires.go) instead of calling it, so this harness
+// does not depend on traffic internals that another branch is changing. Keep the two in step.
 // The ring here is a plain []core.Fix; traffic stores it compactly, which
 // rounds speeds and angles to 0.1.
 func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window int, poll time.Duration) []core.Anomaly {

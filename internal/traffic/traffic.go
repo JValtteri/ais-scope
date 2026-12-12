@@ -133,7 +133,8 @@ type Result struct {
 
 // Stats describes the RAM side of the live view. RAMBytes is the total the
 // budget counts: HistoryBytes (RAM-only history and pending flags),
-// LiveBytes (newest fixes and the high-resolution detector rings), ReplayBytes and
+// LiveBytes (newest fixes, the high-resolution detector rings and the
+// interference tracker), ReplayBytes and
 // VesselCacheBytes.
 type Stats struct {
 	RAMBytes         int64
@@ -234,6 +235,11 @@ type Buffer struct {
 	// time seen, so Stats (polled by /health) never walks the maps.
 	ramFixes   int
 	newestLive time.Time
+	// interference is the GNSS interference tracker shared by the default
+	// detectors (live.go); nil with a custom detector. interferenceBytes is
+	// its size, refreshed once per snapshot.
+	interference      *detector.Interference
+	interferenceBytes int64
 
 	// version changes once per applied ingest snapshot. API handlers use it to
 	// generate ETags and to share cached responses until the next snapshot.
@@ -274,6 +280,7 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 	if set, ok := b.detector.(*detector.Set); ok && b.landMask != nil {
 		set.WithLandMask(b.landMask)
 	}
+	b.newInterferenceLocked()
 	b.replay = newReplayIndex(b.cfg.ReplayIndexBytes)
 	b.vessels = newVesselCache()
 	return b
@@ -322,6 +329,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.ramBytes = 0
 	b.ramFixes = 0
 	b.newestLive = time.Time{}
+	b.newInterferenceLocked()
 	b.resetPersistLocked()
 
 	legacy := map[legacyKey]int64{}
@@ -338,6 +346,10 @@ func (b *Buffer) Load(ctx context.Context) error {
 		}
 		if a.IncidentID > b.incidentSeq {
 			b.incidentSeq = a.IncidentID
+		}
+		if a.MMSI == 0 {
+			// A regional finding (INTERFERENCE_ZONE) has no track to flag.
+			continue
 		}
 		b.flagged[a.MMSI] = true
 		if a.RelatedMMSI != 0 {
@@ -428,9 +440,13 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		result.Vessels = n
 	}
 	b.recordClasses(fixes, vessels)
-	batchFindings := b.runBatch(fixes, vessels)
-	byMMSI := map[int64][]core.Anomaly{}
-	for _, a := range batchFindings {
+	byMMSI, zones := b.observeInterference(fixes)
+	result.Anomalies += zones
+	result.PersistedAnomalies += zones
+	if byMMSI == nil {
+		byMMSI = map[int64][]core.Anomaly{}
+	}
+	for _, a := range b.runBatch(fixes, vessels) {
 		byMMSI[a.MMSI] = append(byMMSI[a.MMSI], a)
 	}
 
@@ -761,10 +777,10 @@ func (b *Buffer) ramTotalLocked() int64 {
 	return b.ramBytes + b.liveBytesLocked() + b.replay.bytes + b.vessels.bytes()
 }
 
-// liveBytesLocked approximates the newest fixes and the high-resolution
-// detector rings.
+// liveBytesLocked approximates the newest fixes, the high-resolution
+// detector rings and the interference tracker.
 func (b *Buffer) liveBytesLocked() int64 {
-	return int64(len(b.latest))*approxLatestBytes + b.hires.bytes
+	return int64(len(b.latest))*approxLatestBytes + b.hires.bytes + b.interferenceBytes
 }
 
 // enforceLimitLocked drops the oldest RAM-only normal fixes, then pending

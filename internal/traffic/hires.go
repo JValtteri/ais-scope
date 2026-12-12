@@ -130,8 +130,10 @@ func (h *hiresStore) track(mmsi int64) *hiresTrack {
 }
 
 // add records one raw fix in time order. A fix with the timestamp of one
-// already in the ring replaces it.
-func (h *hiresStore) add(f core.Fix) {
+// already in the ring replaces it. A fix the interference tracker marked
+// spoofed (heading false) stays out of the heading statistic, as its SOG and
+// COG do from the other rules.
+func (h *hiresStore) add(f core.Fix, heading bool) {
 	t := h.track(f.MMSI)
 	before := t.fixes.Len()
 	if before == seriesCap(t.fixes) {
@@ -160,7 +162,9 @@ func (h *hiresStore) add(f core.Fix) {
 	if t.heading == nil {
 		t.heading = &detector.HeadingStats{}
 	}
-	t.heading.Add(f)
+	if heading {
+		t.heading.Add(f)
+	}
 	h.update(t, before)
 }
 
@@ -187,7 +191,7 @@ func (h *hiresStore) seed(mmsi int64, fixes []core.Fix) {
 		start = 0
 	}
 	for _, f := range fixes[start:] {
-		h.add(f)
+		h.add(f, true)
 	}
 	if t := h.tracks[mmsi]; t != nil {
 		// Everything seeded came from the store.

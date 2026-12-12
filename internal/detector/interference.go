@@ -605,10 +605,43 @@ func (t *Interference) prune() {
 		if i := sort.Search(len(v.sunk), func(i int) bool { return v.sunk[i] >= marks }); i > 0 {
 			v.sunk = append(v.sunk[:0], v.sunk[i:]...)
 		}
-		if v.ep == nil && len(v.spoofed) == 0 && v.last.Before(cut) {
+		// Live memory is bounded by time: a vessel silent for the whole
+		// window is forgotten, even with an episode still open. Only an
+		// episode under DecideAfter old when the vessel fell silent is still
+		// undecided then; reevaluate (KeepAll) would decide it on the
+		// vessel's next fix a day later, live drops it.
+		if v.last.Before(cut) {
 			delete(t.vessels, mmsi)
 		}
 	}
+}
+
+// Approximate sizes for Bytes.
+const (
+	ifVesselBytes  = 280 // ifVessel, its map entry and pointer
+	ifEpisodeBytes = 240
+	ifPointBytes   = 48
+	zoneEndBytes   = 48
+	ifZoneBytes    = 160
+)
+
+// Bytes approximates the tracker's memory, for the live RAM budget. It
+// walks every vessel, so callers should cache it per snapshot.
+func (t *Interference) Bytes() int64 {
+	if t == nil {
+		return 0
+	}
+	n := int64(len(t.ends))*zoneEndBytes + int64(cap(t.ends)-len(t.ends))*zoneEndBytes/2
+	for _, z := range t.zones {
+		n += ifZoneBytes + int64(len(z.mmsis))*16
+	}
+	for _, v := range t.vessels {
+		n += ifVesselBytes + int64(cap(v.chain))*ifPointBytes + int64(cap(v.spoofed)+cap(v.sunk))*8
+		if v.ep != nil {
+			n += ifEpisodeBytes + int64(cap(v.ep.origins))*16
+		}
+	}
+	return n
 }
 
 // Spoofed reports whether the vessel's fix at ts was marked spoofed.
