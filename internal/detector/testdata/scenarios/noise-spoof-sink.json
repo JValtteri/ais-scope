@@ -2,7 +2,7 @@
   "name": "noise-spoof-sink",
   "kind": "noise",
   "plan": "Noise: GNSS spoofing sink at 57.68N 32.53E. Findings B1, B3.",
-  "description": "Three ships eastbound in the eastern Gulf of Finland, 40 min apart (too sparse for CORRELATED_POSITION_JUMPS), each have their reported position captured by the inland spoofing sink for an hour with a spoofed 75 kn SOG; fixes at the sink thin out to one every 25 min. Then their real positions return.",
+  "description": "Three ships eastbound in the eastern Gulf of Finland, 40 min apart (too sparse for the retired 30-min CORRELATED_POSITION_JUMPS rule), each have their reported position captured by the inland spoofing sink for an hour with a spoofed 75 kn SOG; fixes at the sink thin out to one every 25 min. Then their real positions return.",
   "start": "2026-03-01T08:00:00Z",
   "vessels": [
     {"mmsi": 273000201, "name": "SINK ONE", "ship_type": 70, "length_m": 140,

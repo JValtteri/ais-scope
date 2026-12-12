@@ -92,7 +92,7 @@ review list under vessel details shows only the first flag of each incident.
 All detector families in the catalog are implemented. Per-vessel detectors
 (teleport, dark gap, speed change, sideslip, motion mismatch, identity, and
 land) run on each incoming fix; cross-vessel detectors (fleet identity
-conflicts, correlated jumps, suspected collisions, and encounters) run on a
+conflicts, suspected collisions, and encounters) run on a
 fleet-wide window during ingest. The land detector needs a validated coastline
 mask and stays silent until one is supplied, because the bundled shoreline is
 only a rendering layer. The encounter detector uses a small offline list of
@@ -363,7 +363,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.1 for the detailed model.
   after 7 days and aggregated after 90 days.
 - **Detectors**: teleport/position jump, dark gap with projection deviation,
   sharp speed change, sustained sideslip, land crossing, identity conflict,
-  correlated position anomalies across vessels, and suspected collision
+  GNSS interference episodes and zones, and suspected collision
   (unconfirmed).
 - **Users**: anonymous, read-only triage UI; no accounts in the MVP. Review
   feedback is stored with a local anonymous identity and rate limits.

@@ -112,7 +112,7 @@ type Detector interface {
 }
 
 // BatchDetector covers findings that need a fleet-wide window, such as
-// correlated jumps, identity conflicts, and suspected collisions.
+// identity conflicts, suspected collisions and encounters.
 type BatchDetector interface {
 	Evaluate(map[int64][]core.Fix, map[int64]core.Vessel) []core.Anomaly
 }
