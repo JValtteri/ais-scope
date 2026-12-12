@@ -280,9 +280,21 @@ network access and stay far below the fixture budget.
 | Data | File | License / attribution | Processing |
 |---|---|---|---|
 | Baltic land polygons | `web/data/baltic_land.geojson` | Natural Earth 1:50m land, public domain | Clipped to the Baltic bbox from `ne_50m_land.geojson`, coordinates rounded to 4 decimals; 32 kB |
+| Receiver coverage mask | `web/data/coverage.geojson` | Derived from our own Digitraffic fixes | `scripts/analysis/coverage-mask.py`: 0.05° × 0.1° cells with fixes from ≥ 2 vessels in ≥ 2 distinct hours, position spikes and wholly inland cells dropped, closed by one cell; written as row-run rectangles; 64 kB. Loaded by `detector.LoadCoverageMaskFile` |
 | MID → flag state | `internal/core/mid.go` | ITU-R M.585 assignments via [mids.json](https://github.com/michaeljfazio/MIDs), Apache-2.0 | Generated Go map with ISO 3166-1 alpha-2 code and country name; rendered as Unicode flag emoji |
 | AIS ship type labels | `internal/core/shiptype.go` | ITU-R M.1371 / USCG AIS code tables | Hand-written range table; the code is operator-entered and unverified |
 
 The shoreline is a coarse basemap only. It must not be used for navigation or
 for judging land-crossing anomalies; a production detector needs a dedicated,
 validated coastline source.
+
+Regenerate the coverage mask from a copy of the reference DB (never the DB
+itself), then run `make test`, which checks a few named points:
+
+```sh
+mkdir -p /tmp/x && cp data/ais-scope.db* /tmp/x/
+python3 -I scripts/analysis/coverage-mask.py /tmp/x/ais-scope.db > web/data/coverage.geojson
+```
+
+The mask only knows where traffic was seen, so open water with no traffic
+reads as uncovered. Regenerate it after collecting a longer or wider span.
