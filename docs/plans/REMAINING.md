@@ -19,6 +19,10 @@ what is left, in the recommended order.
   you do.
 - Keep each agent or session to one item below. Each item touches a
   separate area.
+- **The work is split into tickets in `tickets/`** (see `tickets/README.md`),
+  including two new high-priority bugs found on the Pi on 2026-12-12: live
+  `ENCOUNTER` re-fires every poll (ticket 01), and stale findings pin the
+  DB at its size cap, so the Pi keeps only about 11 h of traffic (ticket 02).
 
 ## Detection plan: left to do
 
@@ -93,7 +97,9 @@ what is left, in the recommended order.
 
 ## Not yet done anywhere: measure on the Pi
 
-Nothing has been measured on the Raspberry Pi 3B+ yet.
+HTTP latency was measured remotely on 2026-12-12 (`tickets/README.md`):
+the Pi is 6–8× slower than x86 on CPU-bound handlers, and 10–12× on
+SQLite-heavy ones. Still missing: RSS, the soak test, and I/O (ticket 12).
 1. Run `make build-pi` and copy `bin/ais-scope-linux-armv7` plus `web/` to
    the Pi (see README "Deploying on a Raspberry Pi").
 2. From a laptop, run

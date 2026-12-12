@@ -88,7 +88,7 @@ Distinct-bucket playback is measured at two levels:
 | Step 2 (replay index), 2026-12-12 | x86 (Ryzen 3 4450U) | 0.40–0.45 ms/bucket, worst 2.4 ms | 0.90 ms/bucket, worst 8.6 ms | 138×200, 62×429; p50 27 ms, p90 35 ms, p99 44 ms; WAL unchanged | 61×200, 139×429; p50 0.8 ms (429s), p90 26 ms, max 30 ms; WAL unchanged |
 | Step 3 (batched frames), 2026-12-12 | x86 (Ryzen 3 4450U) | — | — | `--frames`: 18 requests (10 frames + 8 health), 0×429, 0 stalls; frames p50 52 ms, p95 84 ms; 308 KB gzip per 20-frame batch | `--frames --no-pace`: 10×200; p50 62 ms, max 80 ms |
 | Steps 4–6, 2026-12-12 | x86 (Ryzen 3 4450U) | — | — | before → after: `--frames` 18 requests, 0×429, frames p50 60→61 ms, p95 80→86 ms (unchanged, noise); legacy paced 138×200 / 62×429 both before and after (200 distinct buckets are all cache misses, so all are still charged) | — |
-| Steps 1–6 | Pi 3B+ | not measured yet | | | |
+| Steps 1–6, 2026-12-12 (remote, live DB) | Pi 3B+ | — | — | `--frames`: 20 requests, 0×429, 0 stalls; frames p50 841 ms, p95 1,099 ms; 402 KB gzip per batch (fails the 150 ms target). See `tickets/README.md` for per-endpoint ratios (6–12× x86) | — |
 
 After step 2 the HTTP time is mostly JSON encoding and gzip of the
 ~1,000-vessel, 18-field payload (P9, step 3). The 429 share is unchanged

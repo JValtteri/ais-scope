@@ -1,0 +1,7 @@
+# 08 — Rarity-based significance (step 7; B7)
+
+- Compute `significance = rarity × (1 − P(false positive))` for each finding
+  and expose it in the API. `web/incident-priority.js` already ranks by a
+  numeric `significance` field when present.
+- Document the formula in `ANOMALY_DETECTION.md`. Best done after 07, so
+  that rarity isn't fitted to gap noise.
