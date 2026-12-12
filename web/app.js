@@ -19,6 +19,7 @@ import {
   interpolateFrames, interpolationGapMs,
 } from "./replay-frames.js";
 import { cachedProjection } from "./geometry-cache.js";
+import { projectZones } from "./map-clarity.js";
 import { formatHash, parseHash } from "./url-state.js";
 import {
   createLoadTracker, describeThrottle, formatLoadingText,
@@ -189,6 +190,8 @@ import {
     detail: { vessel: null, fix: null, anomalies: [] },
     anomalies: [],
     flagged: [],
+    // MMSI-0 INTERFERENCE_ZONE findings from /map/flags "regional".
+    regional: [],
     catalog: null,
     // Bumped by the server on each ingest snapshot; unchanged data needs no
     // re-fetch of the expensive map endpoints.
@@ -1019,6 +1022,7 @@ import {
         if (item.anomalies && item.anomalies.length) item.incidents = groupIncidents(item.anomalies);
       }
       state.flagged = applyReviewStateToFlags(data).items || [];
+      state.regional = Array.isArray(data.regional) ? data.regional : [];
       await withMapStatus("Rendering flagged tracks…", () => {
         renderFlagged();
         renderFlaggedList();
@@ -1377,6 +1381,10 @@ import {
       vessels,
       flaggedTracks,
       incidents,
+      // One projected array per response, so the renderer's jump layout is
+      // only rebuilt when the zones change.
+      zones: cachedProjection(state.regional, "zones", () =>
+        projectZones(state.regional, project)),
       track,
       current: track.length ? track[track.length - 1] : null,
       trackStale: selectedTrackStale(),
@@ -2137,6 +2145,11 @@ import {
       const b = pick.bounds;
       const spread = Math.max(b.maxX - b.minX, (b.maxY - b.minY) * W / H) * 1.6;
       focusProjected(pick, Math.min(state.view.w / 2.5, Math.max(spread, MIN_VIEW_W)));
+      return;
+    }
+    if (pick.kind === "zone") {
+      // A zone has no vessel to select; zoom in on it instead.
+      focusProjected(pick, INCIDENT_MIN_VIEW_W);
       return;
     }
     if (pick.kind === "incident") {

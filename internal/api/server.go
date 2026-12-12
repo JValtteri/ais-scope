@@ -351,7 +351,12 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 	relatedNames := s.relatedNames(ctx, anomalies)
 	byMMSI := make(map[int64][]core.Anomaly)
 	order := make([]int64, 0)
+	regional := make([]map[string]any, 0)
 	for _, a := range anomalies {
+		if isRegionalZone(a) {
+			regional = append(regional, regionalJSON(a))
+			continue
+		}
 		if _, ok := byMMSI[a.MMSI]; !ok {
 			order = append(order, a.MMSI)
 		}
@@ -428,9 +433,40 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count": len(items),
-		"items": items, "attribution": Attribution,
+		"items": items, "regional": regional, "attribution": Attribution,
 		"caveat": "Review flags are evidence for human review, not a determination of wrongdoing or contact.",
 	})
+}
+
+// isRegionalZone reports a finding about an area rather than a vessel: an
+// INTERFERENCE_ZONE stored under MMSI 0. It has no track, so /map/flags sends
+// it in "regional" instead of as a vessel item.
+func isRegionalZone(a core.Anomaly) bool {
+	return a.MMSI == 0 && a.Code == "INTERFERENCE_ZONE"
+}
+
+// regionalJSON flattens a zone finding for the map: centre, radius, vessel
+// count and time span, plus the evidence for the detail view.
+func regionalJSON(a core.Anomaly) map[string]any {
+	var ev struct {
+		ZoneID      int64   `json:"zone_id"`
+		Lat         float64 `json:"lat"`
+		Lon         float64 `json:"lon"`
+		RadiusM     float64 `json:"radius_m"`
+		VesselCount int     `json:"vessel_count"`
+		JumpEnds    int     `json:"jump_ends"`
+		Inland      bool    `json:"inland"`
+	}
+	_ = json.Unmarshal(a.Evidence, &ev)
+	return map[string]any{
+		"code": a.Code, "detector_version": a.DetectorVersion,
+		"zone_id": ev.ZoneID, "lat": ev.Lat, "lon": ev.Lon, "radius_m": ev.RadiusM,
+		"vessel_count": ev.VesselCount, "jump_ends": ev.JumpEnds, "inland": ev.Inland,
+		"started_at": a.StartedAt, "ended_at": a.EndedAt,
+		"severity": a.Severity, "confidence": a.Confidence, "summary": a.Summary,
+		"evidence": json.RawMessage(a.Evidence),
+		"caveat":   "Possible GNSS interference or spoofing area; not a determination about any individual ship.",
+	}
 }
 
 // --- live view helpers ------------------------------------------------------

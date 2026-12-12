@@ -149,3 +149,74 @@ export function clusterMarkers(markers = [], radius = 0, kindOf = () => "pending
   }
   return items;
 }
+
+// --- regional interference zones -------------------------------------------
+
+// A zone groups jump ends that landed within this distance of each other
+// (InterferenceConfig.ZoneRadiusM), so it is the catchment for hiding the
+// jump markers stacked on it, whatever the zone's own measured radius.
+const ZONE_CATCHMENT_M = 2000;
+const M_PER_DEG_LAT = 111320;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function radiusUnits(project, lon, lat, metres) {
+  const a = project(lon, lat);
+  const b = project(lon, lat + metres / M_PER_DEG_LAT);
+  return Math.abs(b.y - a.y);
+}
+
+// Project the /map/flags "regional" zones into map units: { kind: "zone", x,
+// y, r (the zone radius), catchR (its catchment), count, zone, label }.
+export function projectZones(regional = [], project) {
+  const zones = [];
+  for (const zone of regional || []) {
+    const lat = Number(zone?.lat);
+    const lon = Number(zone?.lon);
+    if (zone?.lat == null || zone?.lon == null || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const centre = project(lon, lat);
+    const radius = Math.max(Number(zone.radius_m) || 0, 0);
+    zones.push({
+      kind: "zone", x: centre.x, y: centre.y,
+      r: radiusUnits(project, lon, lat, radius),
+      catchR: radiusUnits(project, lon, lat, Math.max(radius, ZONE_CATCHMENT_M)),
+      count: Number(zone.vessel_count) || 0, zone, label: zoneLabel(zone),
+    });
+  }
+  return zones;
+}
+
+function utcStamp(value) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    day: `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`,
+    time: `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`,
+  };
+}
+
+// "Interference zone · 36 vessels · 1 Mar 09:00–11:30 UTC".
+export function zoneLabel(zone) {
+  const count = Number(zone?.vessel_count) || 0;
+  const parts = ["Interference zone", `${count} vessel${count === 1 ? "" : "s"}`];
+  const start = utcStamp(zone?.started_at);
+  const end = utcStamp(zone?.ended_at);
+  if (start && end) {
+    parts.push(start.day === end.day
+      ? `${start.day} ${start.time}–${end.time} UTC`
+      : `${start.day} ${start.time} – ${end.day} ${end.time} UTC`);
+  } else if (start) {
+    parts.push(`${start.day} ${start.time} UTC`);
+  }
+  return parts.join(" · ");
+}
+
+// True when a projected point lies in any zone's catchment.
+export function inZone(zones, point) {
+  for (const zone of zones || []) {
+    const dx = point.x - zone.x;
+    const dy = point.y - zone.y;
+    if (dx * dx + dy * dy <= zone.catchR * zone.catchR) return true;
+  }
+  return false;
+}
