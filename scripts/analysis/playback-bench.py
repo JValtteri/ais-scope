@@ -83,7 +83,7 @@ def frames_mode():
         wanted_at = max(0.0, play_at(frame_t(max(0, k0 - AHEAD * BATCH))))
         wait_until(wanted_at)
         url = (f"{args.base}/api/v1/replay/frames?bbox={BBOX}&from={iso(frame_t(k0))}"
-               f"&to={iso(to)}&step={step}&limit=1000")
+               f"&to={iso(to)}&step={step}&limit=1000&delta=1")
         code, body, el = fetch(url)
         record("frames", code, body, el)
         if not args.no_pace and time.time() - t0 > play_at(frame_t(k0)) + 0.05 and b > 0:
