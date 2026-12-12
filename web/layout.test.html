@@ -138,6 +138,42 @@
       };
     }
 
+    // WCAG relative luminance contrast of two #rrggbb colours.
+    function contrast(a, b) {
+      const lum = (hex) => {
+        const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+          .map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const [lo, hi] = [lum(a), lum(b)].sort((x, y) => x - y);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    // Edits the frame's hash by hand, as a user would in the address bar, and
+    // waits for the page to follow it without a reload. The srcdoc frame
+    // cannot rewrite its own hash (replaceState is refused there), so the
+    // saved state shows what the page took.
+    async function checkHashChange(win, tag) {
+      const doc = win.document;
+      const speed = doc.getElementById("play-speed");
+      const savedState = () => {
+        try { return JSON.parse(win.localStorage.getItem("ais-scope.view.v1") || "null"); } catch { return null; }
+      };
+      const before = savedState();
+      win.location.hash = "#speed=2&lat=60.0000&lon=24.9000&z=4.00";
+      const followed = await waitFor(() => speed.value === "2", 500);
+      check(`${tag}: hand-edited hash applies the playback speed without a reload`, followed,
+        `speed=${speed.value}`);
+      speed.value = "4";
+      speed.dispatchEvent(new win.Event("change"));
+      const after = savedState();
+      check(`${tag}: playback speed is saved`, after && after.speed === 4, JSON.stringify(after));
+      // The fixture starts on the whole map (z=1); z=4 is a quarter as wide.
+      const zoomed = before && after && Math.abs(after.view[2] - before.view[2] / 4) < 1e-6;
+      check(`${tag}: hand-edited hash applies the map view`, zoomed,
+        `before=${JSON.stringify(before && before.view)} after=${JSON.stringify(after && after.view)}`);
+    }
+
     function loadFrame(html, vp) {
       return new Promise((resolve, reject) => {
         const frame = document.createElement("iframe");
@@ -182,6 +218,15 @@
         await new Promise((r) => setTimeout(r, 200));
         const m = measure(win, vp);
         const tag = `${vp.name} ${vp.width}x${vp.height}`;
+        if (!vp.phone) {
+          const css = win.getComputedStyle(win.document.documentElement);
+          const gap = css.getPropertyValue("--gap-line").trim();
+          const water = css.getPropertyValue("--water-fill").trim();
+          const ratio = contrast(gap, water);
+          check(`${tag}: gap line has >= 3:1 contrast against water`, ratio >= 3,
+            `${gap} on ${water}: ${ratio.toFixed(2)}:1`);
+          await checkHashChange(win, tag);
+        }
         frame.remove();
         check(`${tag}: fixture data loaded`, loaded, `vessels=${m.vesselCount} high=${m.flaggedCount}`);
         check(`${tag}: frame is the requested viewport`,

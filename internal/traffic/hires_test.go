@@ -316,3 +316,50 @@ func TestAnchorDropUsesVesselClassLive(t *testing.T) {
 		t.Fatalf("class after restart = %+v, want 120 m", c)
 	}
 }
+
+// TestLateAnchorStatusGivesOneStopFindingLive runs the
+// priority-anchor-drop-late-nav fixture through the real buffer: the
+// SPEED_DROP decided 5 min after the stop is kept, and the ANCHOR_DROP that
+// nav status 1 would decide 10 min later is not emitted as well.
+func TestLateAnchorStatusGivesOneStopFindingLive(t *testing.T) {
+	fixtures, err := scenario.Load("../detector/testdata/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tracks map[int64][]core.Fix
+	var vessels map[int64]core.Vessel
+	for _, f := range fixtures {
+		if f.Name == "priority-anchor-drop-late-nav" {
+			tracks, vessels = f.Tracks()
+		}
+	}
+	if tracks == nil {
+		t.Fatal("fixture priority-anchor-drop-late-nav not found")
+	}
+	fixes := []core.Fix{}
+	meta := []core.Vessel{}
+	for mmsi, track := range tracks {
+		fixes = append(fixes, track...)
+		meta = append(meta, vessels[mmsi])
+	}
+	sortFixes(fixes)
+	ctx := context.Background()
+	b := New(openTestStore(t), DefaultConfig())
+	if _, err := b.Ingest(ctx, fixes[:1], meta, fixes[0].EventTS); err != nil {
+		t.Fatal(err)
+	}
+	ingestByPoll(t, b, fixes[1:])
+	all, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := []string{}
+	for _, a := range all {
+		if a.Code == "SPEED_DROP" || a.Code == detector.AnchorDropCode {
+			codes = append(codes, a.Code)
+		}
+	}
+	if len(codes) != 1 || codes[0] != "SPEED_DROP" {
+		t.Fatalf("stop findings = %v, want [SPEED_DROP]", codes)
+	}
+}
