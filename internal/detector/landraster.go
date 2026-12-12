@@ -30,6 +30,13 @@ const RasterCellDeg = 0.005
 // may be nil). A cell is land when its centre is inside a land polygon and
 // not inside a water polygon.
 func RasterLandMask(land, water PolygonMask) *RasterMask {
+	return rasterPolygons(land, water, RasterCellDeg, 2*RasterCellDeg)
+}
+
+// rasterPolygons rasterises fill minus cut (cut may be nil) onto a grid of
+// dLat x dLon cells whose origin is the south-west corner of land's bounding
+// box.
+func rasterPolygons(land, water PolygonMask, dLat, dLon float64) *RasterMask {
 	minLat, minLon := math.Inf(1), math.Inf(1)
 	maxLat, maxLon := math.Inf(-1), math.Inf(-1)
 	for _, p := range land {
@@ -38,7 +45,7 @@ func RasterLandMask(land, water PolygonMask) *RasterMask {
 			minLat, maxLat = math.Min(minLat, pt[1]), math.Max(maxLat, pt[1])
 		}
 	}
-	r := &RasterMask{dLat: RasterCellDeg, dLon: 2 * RasterCellDeg}
+	r := &RasterMask{dLat: dLat, dLon: dLon}
 	if math.IsInf(minLat, 1) {
 		return r
 	}
