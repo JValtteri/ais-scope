@@ -18,6 +18,11 @@ type Batch struct {
 	Encounter  *Encounter
 	Teleport   Teleport
 
+	// Interference, when set, has already observed every fix in the
+	// tracks; its spoofed fixes are kept from every rule (identity loses
+	// only those in a zone or far inland).
+	Interference *Interference
+
 	// Port and Harbour can be supplied by deployments with an authoritative
 	// port/anchorage dataset. The built-in harbour points remain the fallback.
 	Port    PortFunc
@@ -90,9 +95,11 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		harbour = HarbourDistanceM
 	}
 	out := []core.Anomaly{}
-	for _, a := range b.Identity.EvaluateFleet(tracks, vessels) {
+	raw := tracks
+	for _, a := range b.Identity.EvaluateFleet(b.Interference.FilterTracks(tracks, true), vessels) {
 		out = append(out, a)
 	}
+	tracks = b.Interference.FilterTracks(tracks, false)
 
 	teleports := []core.Anomaly{}
 	for mmsi, fixes := range tracks {
@@ -119,7 +126,7 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		}
 	}
 
-	now := latestFixTime(tracks)
+	now := latestFixTime(raw)
 	if b.seen == nil {
 		b.seen = map[seenKey]time.Time{}
 	}

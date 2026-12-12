@@ -16,6 +16,12 @@ type Set struct {
 	Motion      *MotionInconsistent
 	Identity    *Identity
 	Land        *Land
+
+	// Interference, when set, has already observed every fix the set is
+	// given. Its spoofed fixes are removed before every rule (identity
+	// loses only those in a zone or far inland), and a gap it saw spoofed
+	// reports in is no blackout (plan step 6).
+	Interference *Interference
 }
 
 func NewDefaultSet() *Set {
@@ -45,14 +51,31 @@ func (s *Set) Evaluate(fixes []core.Fix) []core.Anomaly {
 // EvaluateClass is Evaluate for a vessel whose type and length are known;
 // speed change and anchor drop scale their limits with them.
 func (s *Set) EvaluateClass(fixes []core.Fix, class VesselClass) []core.Anomaly {
+	raw := s.Interference.FilterSunk(fixes)
+	fixes = s.Interference.Filter(fixes)
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(fixes)...)
-	out = append(out, s.DarkGap.Evaluate(fixes)...)
+	out = append(out, s.darkGap(fixes)...)
 	out = append(out, s.SpeedChange.EvaluateClass(fixes, class)...)
 	out = append(out, s.AnchorDrop.EvaluateClass(fixes, class)...)
 	out = append(out, s.Sideslip.Evaluate(fixes)...)
 	out = append(out, s.Motion.Evaluate(fixes)...)
-	out = append(out, s.Identity.Evaluate(fixes)...)
+	out = append(out, s.Identity.Evaluate(raw)...)
 	out = append(out, s.Land.Evaluate(fixes)...)
 	return out
+}
+
+// WithInterference shares an interference tracker with the set.
+func (s *Set) WithInterference(t *Interference) *Set {
+	s.Interference = t
+	return s
+}
+
+func (s *Set) darkGap(fixes []core.Fix) []core.Anomaly {
+	if s.Interference == nil {
+		return s.DarkGap.Evaluate(fixes)
+	}
+	return s.DarkGap.EvaluateReporting(fixes, func(a, b core.Fix) bool {
+		return s.Interference.SpoofedBetween(b.MMSI, a.EventTS, b.EventTS)
+	})
 }

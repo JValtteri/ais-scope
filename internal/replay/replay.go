@@ -170,11 +170,14 @@ func EvaluateMask(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, ma
 func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.Vessel,
 	mask detector.LandMask, report Reporter, totalFixes int) []core.Anomaly {
 	start := time.Now()
-	set := detector.NewDefaultSet()
+	// Interference sees every fix first, in time order, as live does; the
+	// other rules then skip the fixes it marked spoofed (plan step 6).
+	interference := detector.NewInterference(detector.DefaultInterferenceConfig(), mask).KeepAll()
+	findings := interference.Scan(tracks)
+	set := detector.NewDefaultSet().WithInterference(interference)
 	if mask != nil {
 		set.WithLandMask(mask)
 	}
-	findings := []core.Anomaly{}
 	for i, mmsi := range ids {
 		findings = append(findings, set.EvaluateClass(tracks[mmsi], detector.ClassOf(vessels[mmsi]))...)
 		if report != nil {
@@ -188,6 +191,7 @@ func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.V
 	// detectors must cover every pair's whole overlap (finding A7).
 	batch := detector.NewDefaultBatch()
 	batch.History = true
+	batch.Interference = interference
 	findings = append(findings, batch.Evaluate(tracks, vessels)...)
 	return Finalise(tracks, findings)
 }
@@ -214,6 +218,11 @@ type anomalyKey struct {
 func alignAndDeduplicate(tracks map[int64][]core.Fix, findings []core.Anomaly) []core.Anomaly {
 	aligned := make([]core.Anomaly, 0, len(findings))
 	for _, a := range findings {
+		if a.MMSI == 0 {
+			// A regional finding (INTERFERENCE_ZONE) has no carrying fix.
+			aligned = append(aligned, a)
+			continue
+		}
 		fixes := tracks[a.MMSI]
 		if len(fixes) == 0 {
 			continue

@@ -77,8 +77,10 @@ func TestRunRebuildsIncidentsAndFlagCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored[1].FlagCode == "" {
-		t.Fatalf("flag code not restored: %+v", stored[1].FlagCode)
+	// The interference episode (step 6) is carried by the fix it is
+	// decided on: here the last one, at the end of the history.
+	if stored[2].FlagCode == "" {
+		t.Fatalf("flag code not restored: %+v", stored)
 	}
 }
 

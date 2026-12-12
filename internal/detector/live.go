@@ -36,19 +36,27 @@ const (
 // the vessel's long heading-offset statistic, which sideslip uses to
 // suppress a constant compass or installation offset (finding A4). class is the
 // vessel's type and length, which speed change and anchor drop scale with.
+//
+// With an Interference tracker, spoofed fixes are removed from the window
+// first (plan step 6); identity loses only those in a zone or far inland.
 func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class VesselClass) []core.Anomaly {
-	short := window
-	if len(short) > LiveShortFixes {
-		short = short[len(short)-LiveShortFixes:]
+	tail := func(w []core.Fix) []core.Fix {
+		if len(w) > LiveShortFixes {
+			return w[len(w)-LiveShortFixes:]
+		}
+		return w
 	}
+	rawShort := tail(s.Interference.FilterSunk(window))
+	window = s.Interference.Filter(window)
+	short := tail(window)
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(short)...)
-	out = append(out, s.DarkGap.Evaluate(short)...)
+	out = append(out, s.darkGap(short)...)
 	out = append(out, s.SpeedChange.EvaluateClass(window, class)...)
 	out = append(out, s.AnchorDrop.EvaluateClass(window, class)...)
 	out = append(out, s.Sideslip.EvaluateWithBaseline(window, base)...)
 	out = append(out, s.Motion.Evaluate(short)...)
-	out = append(out, s.Identity.Evaluate(short)...)
+	out = append(out, s.Identity.Evaluate(rawShort)...)
 	out = append(out, s.Land.Evaluate(short)...)
 	return out
 }

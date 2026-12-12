@@ -40,11 +40,13 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 		return nil
 	}
 
-	set := detector.NewDefaultSet()
+	interference := detector.NewInterference(detector.DefaultInterferenceConfig(), LandMask())
+	set := detector.NewDefaultSet().WithInterference(interference)
 	if mask := LandMask(); mask != nil {
 		set.WithLandMask(mask)
 	}
 	batch := detector.NewDefaultBatch()
+	batch.Interference = interference
 	ring := map[int64][]core.Fix{}
 	heading := map[int64]*detector.HeadingStats{}
 	late := map[int64]map[[3]int64]map[string]bool{}
@@ -61,6 +63,27 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 		pollEnd = pollEnd.Add(poll)
 		if len(snapshot) == 0 {
 			continue
+		}
+
+		// observeInterference: every snapshot fix, in time order, before
+		// any detector; regional findings are kept as they come.
+		spoofed := map[int64]map[int64]bool{}
+		carried := map[int64][]core.Anomaly{}
+		for _, f := range snapshot {
+			s, out := interference.Observe(f)
+			if s {
+				if spoofed[f.MMSI] == nil {
+					spoofed[f.MMSI] = map[int64]bool{}
+				}
+				spoofed[f.MMSI][f.EventTS.UnixMilli()] = true
+			}
+			for _, a := range out {
+				if a.MMSI == 0 {
+					found = append(found, a)
+				} else {
+					carried[a.MMSI] = append(carried[a.MMSI], a)
+				}
+			}
 		}
 
 		// runBatch: each ring's short tail, or its pair span for pair
@@ -124,9 +147,17 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 			if heading[f.MMSI] == nil {
 				heading[f.MMSI] = &detector.HeadingStats{}
 			}
-			heading[f.MMSI].Add(f)
+			if !spoofed[f.MMSI][f.EventTS.UnixMilli()] {
+				heading[f.MMSI].Add(f)
+			}
 			base := heading[f.MMSI].Baseline(f.EventTS)
-			for _, a := range append(set.EvaluateLive(w, base, detector.ClassOf(vessels[f.MMSI])), byMMSI[f.MMSI]...) {
+			own := []core.Anomaly{}
+			for _, a := range carried[f.MMSI] {
+				if a.EndedAt.Equal(f.EventTS) {
+					own = append(own, a)
+				}
+			}
+			for _, a := range append(append(set.EvaluateLive(w, base, detector.ClassOf(vessels[f.MMSI])), byMMSI[f.MMSI]...), own...) {
 				keep := a.EndedAt.Equal(f.EventTS)
 				if detector.DecidedLate(a) {
 					key := [3]int64{a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), 0}

@@ -32,13 +32,11 @@
   ],
   "expect": [
     {"id": "no-priority", "codes": ["@priority"], "max": 0,
-     "why": "spoofed positions and SOG must not produce gap, speed or other priority findings",
-     "pending": {"*": "step 6: fixes inside an interference episode still feed speed change (SPEED_SPIKE from the spoofed 74 kn) and, in full mode, the gap detector (GAP_PROJECTION_DEVIATION between sparse sink fixes)"}},
+     "why": "spoofed positions and SOG must not produce gap, speed or other priority findings"},
     {"id": "noted-once-per-vessel", "codes": ["TELEPORT", "POSITION_OUTLIER", "INTERFERENCE_EPISODE"],
      "per_vessel": true, "min": 1, "max": 1,
      "why": "each vessel's visit to the sink is one interference episode"},
     {"id": "zone", "codes": ["INTERFERENCE_ZONE"], "min": 1, "max": 1,
-     "why": "three MMSIs jumping to the same point within 24 h make one known-sink zone finding (code name provisional)",
-     "pending": {"*": "step 6: there is no sink/interference-zone detector; CORRELATED_POSITION_JUMPS needs 3 vessels within 30 min"}}
+     "why": "three MMSIs jumping to the same point within 24 h make one known-sink zone finding (code name provisional)"}
   ]
 }

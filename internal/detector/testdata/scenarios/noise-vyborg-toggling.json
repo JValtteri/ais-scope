@@ -43,7 +43,6 @@
      "why": "circle spoofing must not produce gap, speed or other priority findings"},
     {"id": "noted-once-per-vessel", "codes": ["TELEPORT", "POSITION_OUTLIER", "INTERFERENCE_EPISODE"],
      "per_vessel": true, "min": 1, "max": 1,
-     "why": "a vessel that stays inside one interference area gets one episode finding, not one per jump",
-     "pending": {"*": "step 6: the 60 min teleport cooldown reopens after every quiet hour, so each spoofing spell 3 h apart is a new TELEPORT (3 per vessel here; RATNIK has 11 in the reference DB)"}}
+     "why": "a vessel that stays inside one interference area gets one episode finding, not one per jump"}
   ]
 }
