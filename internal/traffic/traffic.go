@@ -112,7 +112,7 @@ type Detector interface {
 }
 
 // BatchDetector covers findings that need a fleet-wide window, such as
-// correlated jumps, identity conflicts, and suspected collisions.
+// identity conflicts, suspected collisions and encounters.
 type BatchDetector interface {
 	Evaluate(map[int64][]core.Fix, map[int64]core.Vessel) []core.Anomaly
 }
@@ -173,6 +173,12 @@ func WithLandMask(mask detector.LandMask) Option {
 	return func(b *Buffer) { b.landMask = mask }
 }
 
+// WithCoverage gives the default detector set's dark-gap rule the receiver
+// coverage mask (finding B4). It has no effect on a custom detector.
+func WithCoverage(fn detector.CoverageFunc) Option {
+	return func(b *Buffer) { b.coverage = fn }
+}
+
 func WithClock(fn func() time.Time) Option { return func(b *Buffer) { b.now = fn } }
 func WithLogger(l *log.Logger) Option      { return func(b *Buffer) { b.log = l } }
 
@@ -183,6 +189,7 @@ type Buffer struct {
 	detector      Detector
 	batchDetector BatchDetector
 	landMask      detector.LandMask
+	coverage      detector.CoverageFunc
 	log           *log.Logger
 	now           func() time.Time
 
@@ -240,6 +247,12 @@ type Buffer struct {
 	// its size, refreshed once per snapshot.
 	interference      *detector.Interference
 	interferenceBytes int64
+	// outages are the ingest outages the dark-gap rule ignores gaps over
+	// (finding B8): two successful polls more than detector.OutageMinGap
+	// apart, a restart included. lastPoll is the newest successful poll,
+	// restored from the store's ingest state by Load.
+	outages  *detector.IngestOutages
+	lastPoll time.Time
 
 	// version changes once per applied ingest snapshot. API handlers use it to
 	// generate ETags and to share cached responses until the next snapshot.
@@ -277,8 +290,12 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 	for _, opt := range opts {
 		opt(b)
 	}
-	if set, ok := b.detector.(*detector.Set); ok && b.landMask != nil {
-		set.WithLandMask(b.landMask)
+	b.outages = detector.NewIngestOutages()
+	if set, ok := b.detector.(*detector.Set); ok {
+		if b.landMask != nil {
+			set.WithLandMask(b.landMask)
+		}
+		set.WithCoverage(b.coverage).WithOutages(b.outages.Func())
 	}
 	b.newInterferenceLocked()
 	b.replay = newReplayIndex(b.cfg.ReplayIndexBytes)
@@ -303,6 +320,10 @@ func (b *Buffer) Load(ctx context.Context) error {
 	anomalies, err := b.store.Anomalies(ctx, time.Time{}, time.Time{}, loadLimit)
 	if err != nil {
 		return fmt.Errorf("load anomalies: %w", err)
+	}
+	ingest, err := b.store.IngestState(ctx, b.cfg.Source)
+	if err != nil {
+		return fmt.Errorf("load ingest state: %w", err)
 	}
 
 	// The tracks are streamed under the write lock: nothing may observe a
@@ -331,6 +352,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.newestLive = time.Time{}
 	b.newInterferenceLocked()
 	b.resetPersistLocked()
+	b.lastPoll = ingest.LastSuccessAt
 
 	legacy := map[legacyKey]int64{}
 	for _, a := range anomalies {
@@ -440,6 +462,7 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		result.Vessels = n
 	}
 	b.recordClasses(fixes, vessels)
+	b.recordPoll(now)
 	byMMSI, zones := b.observeInterference(fixes)
 	result.Anomalies += zones
 	result.PersistedAnomalies += zones
@@ -512,6 +535,19 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	}
 	b.version.Add(1)
 	return result, nil
+}
+
+// recordPoll notes a successful poll at now, and an ingest outage if the
+// previous one was more than detector.OutageMinGap earlier.
+func (b *Buffer) recordPoll(now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.lastPoll.IsZero() && now.Sub(b.lastPoll) > detector.OutageMinGap {
+		b.outages.Add(b.lastPoll, now)
+	}
+	if now.After(b.lastPoll) {
+		b.lastPoll = now
+	}
 }
 
 // recordClasses keeps the type and length of every vessel that is tracked
@@ -1151,6 +1187,7 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	// RAM first, as in Fixes, so a queued anomaly is never missed.
 	b.mu.RLock()
 	pending := append(b.unsavedAnomaliesLocked(), b.anomalies...)
+	retracting := b.retractingLocked()
 	b.mu.RUnlock()
 	stored, err := b.store.Anomalies(ctx, from, to, fetch)
 	if err != nil {
@@ -1162,16 +1199,12 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	if len(pending) > fetch {
 		pending = pending[len(pending)-fetch:]
 	}
-	type anomalyKey struct {
-		mmsi    int64
-		code    string
-		version string
-		start   int64
-		end     int64
-	}
 	byKey := map[anomalyKey]core.Anomaly{}
 	for _, a := range append(stored, pending...) {
-		key := anomalyKey{a.MMSI, a.Code, a.DetectorVersion, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+		key := anomalyKeyOf(a)
+		if retracting[key] {
+			continue // superseded; its delete is still queued
+		}
 		if _, ok := byKey[key]; !ok {
 			byKey[key] = a
 		}

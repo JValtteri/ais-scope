@@ -9,12 +9,14 @@
 //     SPEED_DROP, ANCHOR_DROP          sudden stop underway (anchor drop)
 //     SIDESLIP, HEADING_OFFSET_PERSISTENT
 //                                      sideslip underway (anchor drag)
+//     GAP_DEVIATION                    AIS blackout as cover: the ship
+//                                      reappears outside its route corridor,
+//                                      or much later than the route needs
 //     GAP_PROJECTION_DEVIATION, GAP_COURSE_CHANGE
-//                                      AIS blackout as cover: the ship
-//                                      reappears far off its projected track
+//                                      the same, as stored by dark_gap-v0.2
 //   Lower priority (family)
-//     jumps     TELEPORT, POSITION_OUTLIER, CORRELATED_POSITION_JUMPS,
-//               LAND_CROSSING, GAP_IMPOSSIBLE_SPEED (interference episodes:
+//     jumps     TELEPORT, POSITION_OUTLIER, LAND_CROSSING,
+//               GAP_IMPOSSIBLE_SPEED (interference episodes:
 //               a jump that the receiver happened not to see is still a jump)
 //     gaps      GAP_UNCOVERED, GAP_AT_BERTH (coverage holes, port calls)
 //     speed     SPEED_SPIKE, SPEED_INCONSISTENT_WITH_TRACK,
@@ -29,12 +31,12 @@ export const HIGH_PRIORITY_CODES = new Set([
   "ENCOUNTER",
   "SPEED_DROP", "ANCHOR_DROP",
   "SIDESLIP", "HEADING_OFFSET_PERSISTENT",
-  "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE",
+  "GAP_DEVIATION", "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE",
 ]);
 
 export const LOW_PRIORITY_FAMILIES = [
   { id: "jumps", label: "Position jumps", codes: ["TELEPORT", "POSITION_OUTLIER",
-    "CORRELATED_POSITION_JUMPS", "LAND_CROSSING", "GAP_IMPOSSIBLE_SPEED"] },
+    "LAND_CROSSING", "GAP_IMPOSSIBLE_SPEED"] },
   { id: "gaps", label: "Reception gaps", codes: ["GAP_UNCOVERED", "GAP_AT_BERTH"] },
   { id: "speed", label: "Speed and motion", codes: ["SPEED_SPIKE",
     "SPEED_INCONSISTENT_WITH_TRACK", "MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH"] },

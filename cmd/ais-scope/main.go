@@ -33,6 +33,7 @@ const (
 	// The land mask is the bundled map coastline minus its lakes.
 	defaultLandMask  = "web/data/baltic_land.geojson"
 	defaultWaterMask = "web/data/inland_water.geojson"
+	defaultCoverage  = "web/data/coverage.geojson"
 	defaultAddr      = ":8080"
 	// The disk cap matches the RAM budget so a full graceful flush fits.
 	defaultMaxMB     = 100
@@ -109,10 +110,12 @@ func serve(args []string) error {
 	poll := fs.Duration("poll", defaultPoll, "Digitraffic polling interval; 0 disables polling")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window per poll")
 	landPath, waterPath := landFlags(fs)
+	coveragePath := coverageFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	mask := loadLandMask(*landPath, *waterPath)
+	coverage := loadCoverage(*coveragePath)
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
 		return err
@@ -122,7 +125,7 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	buf, err := openTraffic(ctx, st, *maxRAMMB, *maxTracks, mask)
+	buf, err := openTraffic(ctx, st, *maxRAMMB, *maxTracks, mask, coverage)
 	if err != nil {
 		return err
 	}
@@ -180,6 +183,7 @@ func ingestOnce(args []string) error {
 	fixtureLocations := fs.String("fixture-locations", "", "recorded Digitraffic locations JSON")
 	fixtureVessels := fs.String("fixture-vessels", "", "recorded Digitraffic vessels JSON")
 	landPath, waterPath := landFlags(fs)
+	coveragePath := coverageFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -189,7 +193,8 @@ func ingestOnce(args []string) error {
 	}
 	defer st.Close()
 
-	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks, loadLandMask(*landPath, *waterPath))
+	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks,
+		loadLandMask(*landPath, *waterPath), loadCoverage(*coveragePath))
 	if err != nil {
 		return err
 	}
@@ -272,6 +277,7 @@ func reevaluate(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "report what would change without writing")
 	reportFormat := fs.String("report", "", `print a per-code and per-pattern report to stdout; "json" is the only format`)
 	landPath, waterPath := landFlags(fs)
+	coveragePath := coverageFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -289,7 +295,7 @@ func reevaluate(args []string) error {
 
 	log.Printf("re-evaluating incidents in %s with current detector rules", *dbPath)
 	opts := replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun, Report: *reportFormat != "",
-		LandMask: loadLandMask(*landPath, *waterPath)}
+		LandMask: loadLandMask(*landPath, *waterPath), Coverage: loadCoverage(*coveragePath)}
 	result, err := replay.Run(ctx, st, opts, func(p replay.Progress) {
 		fmt.Fprintf(os.Stderr, "\r%s", formatProgress(p))
 	})
@@ -373,7 +379,28 @@ func loadLandMask(landPath, waterPath string) detector.LandMask {
 	return mask
 }
 
-func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int, mask detector.LandMask) (*traffic.Buffer, error) {
+// coverageFlag registers the receiver coverage mask flag of the dark-gap rule.
+func coverageFlag(fs *flag.FlagSet) *string {
+	return fs.String("coverage-mask", defaultCoverage,
+		`receiver coverage GeoJSON for the dark-gap rule; "" treats everywhere as covered`)
+}
+
+// loadCoverage returns nil, and logs why, when the mask cannot be loaded; the
+// dark-gap rule then treats everywhere as covered.
+func loadCoverage(path string) detector.CoverageFunc {
+	if path == "" {
+		return nil
+	}
+	mask, err := detector.LoadCoverageMaskFile(path)
+	if err != nil {
+		log.Printf("coverage mask disabled: %v", err)
+		return nil
+	}
+	log.Printf("coverage mask %s loaded (%d KiB)", path, mask.Bytes()>>10)
+	return mask.Func()
+}
+
+func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int, mask detector.LandMask, coverage detector.CoverageFunc) (*traffic.Buffer, error) {
 	if maxRAMMB <= 0 {
 		return nil, fmt.Errorf("max-ram-mb must be positive")
 	}
@@ -386,6 +413,9 @@ func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int, 
 	opts := []traffic.Option{}
 	if mask != nil {
 		opts = append(opts, traffic.WithLandMask(mask))
+	}
+	if coverage != nil {
+		opts = append(opts, traffic.WithCoverage(coverage))
 	}
 	return traffic.Open(ctx, st, cfg, opts...)
 }

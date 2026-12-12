@@ -51,14 +51,14 @@ func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class Vessel
 	short := tail(window)
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(short)...)
-	out = append(out, s.darkGap(short)...)
+	out = append(out, s.darkGap(short, class)...)
 	out = append(out, s.SpeedChange.EvaluateClass(window, class)...)
 	out = append(out, s.AnchorDrop.EvaluateClass(window, class)...)
 	out = append(out, s.Sideslip.EvaluateWithBaseline(window, base)...)
 	out = append(out, s.Motion.Evaluate(short)...)
 	out = append(out, s.Identity.Evaluate(rawShort)...)
 	out = append(out, s.Land.Evaluate(short)...)
-	return out
+	return oneFindingPerStop(out)
 }
 
 // DecidedLate reports whether a per-vessel finding can be decided only after
@@ -79,7 +79,7 @@ func DecidedLate(a core.Anomaly) bool {
 // vessel's whole ring for the batch stage would cost ~150 MB per poll at
 // 5,000 vessels on the Pi. Only vessels that came close to another get the
 // long window; everyone else gets the newest LiveShortFixes, which covers
-// the 10-minute collision window and the 30-minute correlated-jump window.
+// the 10-minute collision window.
 const (
 	pairCandidateCellM = 1000.0
 	pairSampleStep     = 5 * time.Minute

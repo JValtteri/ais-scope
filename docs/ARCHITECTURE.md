@@ -93,7 +93,7 @@ manifest → download (ZIP) → verify → CSV → Parquet → normalize → COP
 
 ```
 window → load tracks (DB + Parquet) → clean/segment → build context
-  → per-vessel detectors → cross-vessel stage (collision pairs, correlated jumps)
+  → per-vessel detectors → cross-vessel stage (collision pairs, encounters)
   → score → store anomaly events → API → triage UI
 ```
 
@@ -102,8 +102,8 @@ window → load tracks (DB + Parquet) → clean/segment → build context
   ended_at)` is unique; re-running replaces results for the same detector version.
 - Per-vessel parallelism with a bounded worker pool; progress + failures recorded
   in `job_run`.
-- Cross-vessel stage runs after per-vessel results and adds correlated events and
-  suspected-collision pairs.
+- Cross-vessel stage runs after per-vessel results and adds identity-conflict,
+  suspected-collision and encounter pairs.
 
 ## 4. Data model
 

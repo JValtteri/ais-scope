@@ -684,6 +684,43 @@ func upsertAnomaliesTx(ctx context.Context, tx *sql.Tx, anomalies []core.Anomaly
 	return inserted, nil
 }
 
+// DeleteAnomalies removes stored findings by their unique key (MMSI, code,
+// detector version, start and end) and returns how many rows went. Keys not
+// stored are ignored. The live buffer uses it to retract a finding that a
+// later, more specific one superseded.
+func (s *Store) DeleteAnomalies(ctx context.Context, anomalies []core.Anomaly) (int, error) {
+	if len(anomalies) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+DELETE FROM anomaly
+WHERE mmsi=? AND code=? AND detector_version=? AND started_at=? AND ended_at=?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	deleted := 0
+	for _, a := range anomalies {
+		res, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
+			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
+		if err != nil {
+			return 0, fmt.Errorf("delete anomaly %d: %w", a.MMSI, err)
+		}
+		n, _ := res.RowsAffected()
+		deleted += int(n)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.addCounts(0, -deleted)
+	return deleted, nil
+}
+
 // FlagCodeUpdate refreshes the flag signature stored alongside a position.
 // Keeping it in step with the anomaly table prevents the live buffer from
 // restoring stale incident state on the next restart.

@@ -199,6 +199,8 @@ import {
     highlighted: null,
     activeTab: "vessels",
     vesselSort: DEFAULT_VESSEL_SORT,
+    // Replay speed; one of the #play-speed options.
+    playSpeed: 1,
     incidentsExpanded: false,
     filters: {
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
@@ -308,19 +310,35 @@ import {
       if (Number.isFinite(saved.slider)) {
         el.slider.value = String(Math.max(0, Math.min(1000, saved.slider)));
       }
+      showPlaybackSpeed(saved.speed);
     } catch (err) {
       console.warn("could not restore map state", err);
     }
     // A shared link wins over the locally saved view.
     const shared = parseHash(location.hash);
-    if (shared.view) {
-      const w = Math.min(W * 2, W / shared.view.zoom);
-      const c = project(shared.view.lon, shared.view.lat);
-      state.view = { x: c.x - w / 2, y: c.y - w * (H / W) / 2, w, h: w * (H / W) };
-    }
+    if (shared.view) state.view = viewFromHash(shared.view);
     if (shared.mmsi !== null) state.selected = shared.mmsi;
+    if (shared.speed !== null) showPlaybackSpeed(shared.speed);
     state.sharedTime = shared.t;
     clampView();
+  }
+
+  // The map view a hash {lat, lon, zoom} centre describes.
+  function viewFromHash(view) {
+    const w = Math.min(W * 2, W / view.zoom);
+    const c = project(view.lon, view.lat);
+    return { x: c.x - w / 2, y: c.y - w * (H / W) / 2, w, h: w * (H / W) };
+  }
+
+  // Shows speed in the selector and remembers it, if it is one of the
+  // selector's options; other speeds are ignored. The playback clock takes
+  // state.playSpeed when it is created and on every change.
+  function showPlaybackSpeed(speed) {
+    const value = String(Number(speed));
+    if (![...el.playSpeed.options].some((o) => o.value === value)) return false;
+    el.playSpeed.value = value;
+    state.playSpeed = Number(value);
+    return true;
   }
 
   // --- shareable URL hash -----------------------------------------------------
@@ -340,6 +358,7 @@ import {
     return formatHash({
       t: Number.isFinite(t) ? t : null,
       mmsi: state.selected,
+      speed: state.playSpeed,
       view: {
         lon: BBOX.minLon + (cx / W) * (BBOX.maxLon - BBOX.minLon),
         lat: BBOX.maxLat - (cy / H) * (BBOX.maxLat - BBOX.minLat),
@@ -379,6 +398,35 @@ import {
     writeHash();
   }
 
+  // A hash edited by hand (or by back/forward) is applied in place, without
+  // a reload. writeHash uses replaceState, which fires no hashchange, so this
+  // only sees outside edits. A missing key means its default: no selection,
+  // the latest data, 1x speed; a missing view keeps the current one.
+  window.addEventListener("hashchange", () => {
+    if (!hashReady) return;
+    const shared = parseHash(location.hash);
+    if (shared.view) {
+      state.view = viewFromHash(shared.view);
+      applyView();
+    }
+    const speed = shared.speed ?? 1;
+    if (speed !== state.playSpeed && showPlaybackSpeed(speed)) setPlaybackSpeed(speed);
+    if (shared.mmsi === null) {
+      deselect();
+    } else if (shared.mmsi !== state.selected) {
+      selectVessel(shared.mmsi, false).catch((err) => console.warn("hash selection failed", err));
+    }
+    const { first, last } = state.range;
+    const value = shared.t === null ? 1000
+      : first && last && last > first ? ((shared.t - first) / (last - first)) * 1000 : null;
+    if (value !== null && Math.round(Math.max(0, Math.min(1000, value))) !== Number(el.slider.value)) {
+      stopPlayback();
+      setSliderValue(value);
+      loadVessels().catch(reportVesselError);
+    }
+    scheduleHash();
+  });
+
   function saveState() {
     scheduleHash();
     try {
@@ -387,6 +435,7 @@ import {
         selected: state.selected,
         slider: Number(el.slider.value),
         vesselSort: state.vesselSort,
+        speed: state.playSpeed,
       }));
     } catch (err) {
       console.warn("could not save map state", err);
@@ -1205,10 +1254,19 @@ import {
       if (a.code === "GAP_AT_BERTH") {
         return `${when} · gap ${gap} min · alongside · ${h(a.detector_version)}`;
       }
+      // dark_gap-v0.3 judges a reachability corridor; older findings carry
+      // the dead-reckoned projection error.
+      const judged = ev.deviation === "off_corridor"
+        ? `${fmtNum(ev.off_corridor_km, 1)} km off route corridor`
+        : ev.deviation === "late"
+          ? `late: route takes ${fmtNum(Number(ev.transit_s) / 60, 0)} min`
+          : ev.deviation === "unreachable"
+            ? `beyond ${fmtNum(ev.v_max_kn, 0)} kn limit`
+            : `${fmtNum(ev.projection_error_km, 1)} km off projection`;
       return `${when} · gap ${gap} min · ` +
         `Δcourse ${signed(d.course, 0)}° · ` +
         `Δspeed ${signed(d.speed, 1)} kn (${fmtNum(d.sog, 1)}→${fmtNum(d.implied, 1)} kn) · ` +
-        `${fmtNum(ev.projection_error_km, 1)} km off projection · ${h(a.detector_version)}`;
+        `${judged} · ${h(a.detector_version)}`;
     }
     return `${when} · ${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
       `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}`;
@@ -2371,7 +2429,7 @@ import {
   // of the playhead and interpolates between frames on every animation frame.
   // Vessel metadata is fetched once per MMSI and kept across playbacks. Seeks
   // while paused still use the single-snapshot loader above.
-  const playbackClock = createPlaybackClock();
+  const playbackClock = createPlaybackClock({ speed: state.playSpeed });
   const frameStore = new FrameStore();
   const vesselMeta = new Map();
   const metaPending = new Set();
@@ -2491,7 +2549,10 @@ import {
   // Playback speed (the clock allows 0.25x-8x). It keeps the playhead where
   // it is and changes the pace from now on.
   function setPlaybackSpeed(speed) {
-    return playbackClock.setSpeed(speed, performance.now());
+    const next = playbackClock.setSpeed(speed, performance.now());
+    state.playSpeed = next;
+    saveState();
+    return next;
   }
   el.playSpeed.addEventListener("change", () => {
     el.playSpeed.value = String(setPlaybackSpeed(Number(el.playSpeed.value)));

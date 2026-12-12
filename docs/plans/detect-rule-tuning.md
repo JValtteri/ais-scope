@@ -196,16 +196,16 @@ ferries leaving coverage) must rank low.
 | priority-anchor-drag | SIDESLIP fires | P | P |
 | | one finding per drag | P (step 4) | P (step 4) |
 | noise-compass-offset | no SIDESLIP | P (step 4) | P (step 4) |
-| priority-blackout-cover | one GAP finding | P (step 2) | P |
+| priority-blackout-cover | one GAP finding (`GAP_DEVIATION`, off corridor, since step 5) | P (step 2) | P |
 | | no teleport | P | P |
-| noise-spoof-sink | no priority code | S step 6 (SPEED_SPIKE, +GAP since step 2) | S step 6 (+GAP) |
+| noise-spoof-sink | no priority code | P (step 6) | P (step 6) |
 | | one jump/episode per vessel | P | P |
-| | one zone finding | S step 6 | S step 6 |
+| | one zone finding | P (step 6) | P (step 6) |
 | noise-vyborg-toggling | no priority code | P | P |
-| | one jump/episode per vessel | S step 6 (3 now) | S step 6 (3 now) |
-| noise-ferry-leaves-coverage | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
-| noise-gap-bad-sog | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
-| noise-stationary-gap | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
+| | one jump/episode per vessel | P (step 6) | P (step 6) |
+| noise-ferry-leaves-coverage | no priority code | P (step 5) | P (step 5) |
+| noise-gap-bad-sog | no priority code | P (step 5) | P (step 5) |
+| noise-stationary-gap | no priority code | P (step 5) | P (step 5) |
 
 The rendezvous and interdiction fixtures are detected in full mode if the
 encounter rule's 5 kn limit is lifted for the departure, so the geometry is
@@ -454,6 +454,174 @@ collision is the type-50 pilot-boat pair at 59.81 N 22.91 E (service craft
 sink, for step 6: every one has `approach_closing_kn: "unknown"`, because
 the sparse stored fixes give no bracket ≤ 180 s a minute before CPA, so the
 controlled-approach rule cannot judge them.
+
+## Step 6 status: interference once per transit (done 2026-12-12)
+
+- **Land mask: done** (`land-v0.2`, B6). `serve` and `reevaluate` load the
+  bundled coastline minus inland water as a raster
+  (`internal/detector/landraster.go`); only depth ≥ 20 km counts on it.
+- **Interference tracker: done** (`interference-v0.1`,
+  `internal/detector/interference.go`; B1, B2, B3). Episodes per vessel
+  (`INTERFERENCE_EPISODE`, one finding per episode) and regional zones
+  (`INTERFERENCE_ZONE`, MMSI 0, reported once). Spoofed fixes and their SOG
+  are excluded from every other rule, live (`internal/traffic/live.go`) and
+  in `reevaluate`. Rules: `ANOMALY_DETECTION.md` §5.1a. The spoof-sink and
+  Vyborg fixtures pass in both modes.
+- **Regional zones in `/map/flags` and the UI: done** (ticket 03). Top-level
+  `regional` array; the map draws a circle with count and time span.
+- **Correlated jumps: retired** (ticket 04, ADR-029); `INTERFERENCE_ZONE`
+  covers them. Reseeded hires rings skip spoofed headings (ticket 04).
+- **Docs and report: done** (ticket 05). `ANOMALY_DETECTION.md` §5.1a, the
+  summary table, pipeline and config; detector catalog category
+  `interference` (`/api/v1/detectors`, now 11). The report's `isJump` (and
+  `anomaly-audit.py`) now counts `INTERFERENCE_EPISODE` as a jump, so the
+  jump patterns and sinks count episodes, not single jumps.
+- **Bug fixed by the dry-run** (ticket 05): a vessel lying in a zone for
+  more than 24 h got one `INTERFERENCE_EPISODE` per fix after the 24 h
+  limit (one vessel: 12 rows with the same start). The reopened episode
+  took its start from the stale plausible fix, so it closed again on the
+  next fix. It now starts at the fix when the reference is older than the
+  12 h jump gap. Test: `TestInterferenceLongStayInZoneIsNotReportedPerFix`.
+
+### Reference DB after step 6 (dry-run, ticket 05)
+
+The reference DB has grown since the step-1 baseline: it is now 1,214
+vessels and 59,517 positions (the live server aged out unflagged history;
+see ticket 02), with 662 stored findings, 368 of them kept-code live rows.
+The step-1/3/4 tables above are therefore not comparable. The baseline here
+is the code just before step 6 (`da1a81d`, the step-4 docs commit) run on
+the same fresh copy; "after" is this branch. Both are `reevaluate -dry-run
+-report=json`; runtime about 9 s.
+
+| Code (findings / vessels) | before step 6 | after step 6 |
+|---|---|---|
+| TELEPORT | 91 / 49 | 5 / 5 |
+| POSITION_OUTLIER | 16 / 14 | 2 / 2 |
+| INTERFERENCE_EPISODE | — | 74 / 51 (119 jumps, 69 with a zone) |
+| INTERFERENCE_ZONE | — | 8 (7 near Vyborg Bay, 1 inland at the 57.67 N 32.52 E sink) |
+| SUSPECTED_COLLISION | 28 / 24 | 17 / 14 |
+| GAP_PROJECTION_DEVIATION | 125 / 59 | 89 / 48 |
+| GAP_IMPOSSIBLE_SPEED | 1 / 1 | 0 |
+| LAND_CROSSING | 0 | 27 / 20 (new: land mask) |
+| MOTION_SPEED / DIRECTION_MISMATCH | 41 / 13, 9 / 5 | 37 / 11, 6 / 3 |
+| SPEED_DROP / SPIKE / INCONSISTENT | 8 / 4, 5 / 4, 5 / 2 | 6 / 2, 3 / 2, 6 / 2 |
+| MMSI_SIMULTANEOUS_POSITIONS | 0 | 1 / 1 |
+| ANCHOR_DROP, ENCOUNTER, GAP_COURSE_CHANGE | 91, 9, 21 | unchanged |
+| **reevaluated** | **450** | **402** |
+| **written** (with 368 kept live rows) | **660** | **617** |
+
+| Pattern (findings / vessels) | before | after |
+|---|---|---|
+| priority_event | 288 / 119 | 236 / 103 |
+| jump_over_100km | 59 / 39 | 43 / 35 (episodes) |
+| jump_touches_sink | 54 / 36 | 40 / 32 (episodes) |
+| jump_repeat_same_vessel | 55 / 27 | 25 / 17 |
+| jump_vyborg_bay | 17 / 7 | 4 / 4 |
+| gap_touches_sink | 39 / 14 | 2 / 2 |
+| gap_pre_sog_over_30kn | 40 / 15 | 3 / 3 |
+| gap_moved_under_5km | 69 / 33 | 36 / 23 |
+| gap_fails_sanity | 122 / 62 | 86 / 52 |
+
+Sinks: before 57.68 N 32.53 E (54 ends, 36 vessels), 60.05 N 28.59 E (3, 3),
+60.16 N 28.07 E (3, 3); after 57.68 N 32.53 E (40, 32), 60.33 N 28.72 E
+(8, 5).
+
+Against the expectation:
+
+- **Sink collisions: all gone.** On this copy there were 11 reevaluated
+  `SUSPECTED_COLLISION` at the sink (the step-4 "12"; one fewer on the
+  grown DB); after step 6 there are 0. The 17 left are the 13 elsewhere plus
+  4 reproductions of the 20 live rows, none within 0.1° of the sink.
+- **Long jumps: partly collapsed.** The 107 per-jump findings (TELEPORT +
+  POSITION_OUTLIER) became 74 episodes + 7. Sink-touching jump findings went
+  from 54 on 36 vessels to 40 episodes on 32 vessels (1.25 per vessel); the
+  repeats are mostly on different days, i.e. separate transits. The
+  collapse is smaller than hoped because the stored history is sparse:
+  most vessels had only one or two stored jumps per transit to begin with.
+- **Gaps:** the spoofed-SOG gaps are gone (gap_touches_sink 39 → 2,
+  pre-gap SOG > 30 kn 40 → 3); the rest is step 5.
+
+Left for later (not step 6 scope):
+
+- **27 new `LAND_CROSSING`** from the land mask. About 16 are interference
+  the tracker missed: on sparse stored history the opening jump is often
+  slower than 200 kn (e.g. 330 km in 85 min = 125 kn to the sink), so it is
+  not a jump; the vessel then "adopts" the sink and the real position looks
+  like the jump. The other ~11 are straight lines across the Finnish coast
+  over long sparse gaps. Not a priority code (UI family "jumps"). A
+  sink-aware opening rule (a jump into a zone or far inland at any speed)
+  and a gap limit on the land path rule would remove most of them.
+- `INTERFERENCE_EPISODE` is not in a UI family yet, so it lists under
+  "Other" in the low-priority tab (`web/incident-priority.js`).
+
+## Step 5 status: blackout-as-cover (done 2026-12-12, ticket 07)
+
+`dark_gap-v0.3`; rule in `docs/ANOMALY_DETECTION.md` §5.2.
+
+- **Coverage (B4).** The ticket-06 mask is wired in: `-coverage-mask` (default
+  `web/data/coverage.geojson`, `""` disables) on `serve`, `ingest` and
+  `reevaluate`; `traffic.WithCoverage`, `replay.Options.Coverage`,
+  `Set.WithCoverage`; the scenario harness loads it in both modes. A gap
+  whose start is outside the mask, or whose expected route (the pre-gap
+  course line, as long as the distance covered) is under 60 % inside it, is
+  ignored. `GAP_UNCOVERED` is no longer emitted.
+- **Harbours (B4).** The default set gives DarkGap the built-in harbour list
+  (`HarbourPort`, 3 km). A berth stay is dropped silently;
+  `GAP_AT_BERTH` only with `ReportBerthStays` (with it on, the reference DB
+  got 149 berth rows, each a stored row and a flagged track).
+- **Corridor (B5).** No more dead reckoning. Explained: inside ±max(10 km,
+  along × tan 20°) of the course line (up to 10 km behind), or one turn onto
+  the course it reappeared on (first post-gap COG, so a port call in the
+  after-window does not set it) within v_max × Δt. Flagged: `off_corridor`,
+  `late` (> 3 × transit and ≥ 2 h extra, the course run for the whole gap in
+  coverage, not for loitering types 30–35 and 50–55), `unreachable`
+  (> v_max + 5 kn). Severity follows the excess, not the gap length.
+  Per-vessel v_max now comes from the vessel's type (`DarkGap.EvaluateClass`).
+- **Bad SOG (B5).** A reported SOG above v_max is replaced by the track speed;
+  the fixes on both sides of the gap must also be making way, and it must
+  move ≥ 2 km.
+- **Ingest outages (B8).** `detector.IngestOutages`. Live: two successful
+  polls > 10 min apart (restart included, from `ingest_state.last_success_at`).
+  `reevaluate`: fleet-wide quiet minutes (`IngestOutagesFromTimes`). Scenario
+  fixtures do not use outages (one vessel's blackout would be one).
+- **One code.** `GAP_DEVIATION` replaces `GAP_PROJECTION_DEVIATION`,
+  `GAP_COURSE_CHANGE` and `GAP_IMPOSSIBLE_SPEED` (still in
+  `replay.PriorityCodes` and the UI's code sets, for stored rows).
+- **Fixtures.** The three gap noise fixtures pass in both modes, markers
+  removed. `priority-blackout-cover` moved from 59.4 N 20.6 E (no observed
+  traffic there, so outside the mask) into the covered Gulf of Finland lane
+  off Paldiski, same geometry; it expects one `GAP_DEVIATION` with
+  `deviation: off_corridor`.
+
+### Reference DB after step 5 (dry-run on a fresh copy, against `integrate/remaining` b85e3b8, steps 1–4 and 6, on the same copy)
+
+The reference DB has changed since step 1 (now 1,214 vessels, 59,517
+positions, 662 stored rows, 368 kept), so the baseline here is the
+integrate tip, not the step-1 table.
+
+| | before | after |
+|---|---|---|
+| reevaluated findings | 402 | 293 |
+| written | 617 | 508 |
+| GAP_PROJECTION_DEVIATION / GAP_COURSE_CHANGE | 89 / 48 vessels, 21 / 21 | 0 |
+| GAP_DEVIATION | — | 1 / 1 |
+| priority_event pattern | 236 / 103 | 127 / 51 |
+| gap_fails_sanity | 86 / 52 | 1 / 1 |
+| gap_over_2h / gap_moved_under_5km | 75 / 45, 36 / 23 | 1 / 1, 0 |
+| gap_passenger_or_tug | 56 / 24 | 1 / 1 |
+| gap_no_coverage_mask | 110 / 62 | 0 |
+| gap_pre_sog_over_30kn / gap_touches_sink | 3 / 3, 2 / 2 | 0, 0 |
+
+Every other code, pattern and sink is unchanged. **Gap findings 110 → 1
+(−99 %)**; the target was −80 %. Why each of the 110 went (first rule that
+dropped it): ingest outage 28 (the data hole 11-24 11:20 → 12-12 08:25, and
+a real outage 12-12 13:58 → 15:52 that hit every vessel), reception hole 27
+(mostly ferries leaving for or coming from Stockholm), explained by the
+corridor 27, not making way 15, under 2 km 8, berth 4. None of the ferries in
+B4 (VIKING GRACE, VIKING GLORY, SILJA SYMPHONY, BIRKA GOTLAND, BALTIC
+PRINCESS/QUEEN) is flagged. The one left is SKRAKEN (a small Stockholm
+archipelago passenger ferry), `late`: 3.2 h for 5.7 km at 8 kn. Not tuned
+away, since a type-60 vessel loitering for 3 h is what `late` is for.
 
 ## Targets
 

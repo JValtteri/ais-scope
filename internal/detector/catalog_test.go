@@ -8,8 +8,8 @@ import (
 func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 	items := Catalog()
 	want := []string{
-		TeleportDetector, "dark_gap", "speed_change", AnchorDropDetector, "sideslip",
-		"motion_inconsistent", "land", "identity", "correlated_jumps",
+		TeleportDetector, InterferenceDetector, "dark_gap", "speed_change", AnchorDropDetector, "sideslip",
+		"motion_inconsistent", "land", "identity",
 		"suspected_collision", EncounterDetector,
 	}
 	got := make([]string, 0, len(items))
@@ -41,6 +41,20 @@ func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 			t.Errorf("category %s status = %s, want active", item.ID, item.Status)
 		}
 	}
+}
+
+func TestCatalogListsInterferenceCodes(t *testing.T) {
+	for _, item := range Catalog() {
+		if item.ID != InterferenceDetector {
+			continue
+		}
+		want := []string{"INTERFERENCE_EPISODE", "INTERFERENCE_ZONE"}
+		if !reflect.DeepEqual(item.Codes, want) {
+			t.Fatalf("interference codes = %v, want %v", item.Codes, want)
+		}
+		return
+	}
+	t.Fatal("no interference category")
 }
 
 func TestSeverityBands(t *testing.T) {

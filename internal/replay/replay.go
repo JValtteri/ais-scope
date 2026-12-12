@@ -41,6 +41,20 @@ type Options struct {
 	Report bool
 	// LandMask enables the land detector, as WithLandMask does live.
 	LandMask detector.LandMask
+	// Coverage is the receiver coverage mask for the dark-gap rule; nil
+	// treats everywhere as covered.
+	Coverage detector.CoverageFunc
+}
+
+// Env is the context the detectors run in besides the tracks.
+type Env struct {
+	Land     detector.LandMask
+	Coverage detector.CoverageFunc
+	// Outages, when set, are ingest outages a gap must not overlap. Run
+	// infers them from the stored fleet (detector.IngestOutagesFromTimes);
+	// scenario fixtures leave them nil, since one vessel's blackout would
+	// read as an outage.
+	Outages detector.OutageFunc
 }
 
 type Result struct {
@@ -119,7 +133,16 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	if err != nil {
 		return result, fmt.Errorf("load stored anomalies: %w", err)
 	}
-	findings := markReevaluated(evaluate(tracks, ids, vessels, opts.LandMask, report, totalFixes))
+	times := make([]time.Time, 0, totalFixes)
+	for _, fixes := range tracks {
+		for _, f := range fixes {
+			times = append(times, f.EventTS)
+		}
+	}
+	outages := detector.IngestOutagesFromTimes(times)
+	times = nil
+	env := Env{Land: opts.LandMask, Coverage: opts.Coverage, Outages: outages.Func()}
+	findings := markReevaluated(evaluate(tracks, ids, vessels, env, report, totalFixes))
 	kept := keptFindings(stored)
 	written, flagCodes := assignIncidents(tracks, mergeKept(findings, kept), nextID)
 
@@ -155,6 +178,11 @@ func Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core
 
 // EvaluateMask is Evaluate with a land mask (nil disables the land rules).
 func EvaluateMask(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, mask detector.LandMask) []core.Anomaly {
+	return EvaluateEnv(tracks, vessels, Env{Land: mask})
+}
+
+// EvaluateEnv is Evaluate with masks and outages.
+func EvaluateEnv(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, env Env) []core.Anomaly {
 	ids := make([]int64, 0, len(tracks))
 	for mmsi, fixes := range tracks {
 		if mmsi == 0 || len(fixes) == 0 {
@@ -164,17 +192,19 @@ func EvaluateMask(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, ma
 		ids = append(ids, mmsi)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return evaluate(tracks, ids, vessels, mask, nil, 0)
+	return evaluate(tracks, ids, vessels, env, nil, 0)
 }
 
 func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.Vessel,
-	mask detector.LandMask, report Reporter, totalFixes int) []core.Anomaly {
+	env Env, report Reporter, totalFixes int) []core.Anomaly {
+	mask := env.Land
 	start := time.Now()
 	// Interference sees every fix first, in time order, as live does; the
 	// other rules then skip the fixes it marked spoofed (plan step 6).
 	interference := detector.NewInterference(detector.DefaultInterferenceConfig(), mask).KeepAll()
 	findings := interference.Scan(tracks)
-	set := detector.NewDefaultSet().WithInterference(interference)
+	set := detector.NewDefaultSet().WithInterference(interference).
+		WithCoverage(env.Coverage).WithOutages(env.Outages)
 	if mask != nil {
 		set.WithLandMask(mask)
 	}
@@ -184,9 +214,7 @@ func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.V
 			report(Progress{Done: i + 1, Total: len(ids), Fixes: totalFixes, Elapsed: time.Since(start)})
 		}
 	}
-	// Cross-vessel findings need the whole fleet at once. They are deduplicated
-	// against the per-vessel findings below, since the batch stage also runs
-	// teleport detectors for its correlated-jump rule.
+	// Cross-vessel findings need the whole fleet at once.
 	// History mode: the whole stored history is one snapshot, so the pair
 	// detectors must cover every pair's whole overlap (finding A7).
 	batch := detector.NewDefaultBatch()

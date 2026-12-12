@@ -58,82 +58,6 @@ func trackMovingEast(count int, stepS float64, startS float64, lat, lon, sog, co
 	return out
 }
 
-func TestDarkGapProjectionDeviationIsFlagged(t *testing.T) {
-	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
-	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59.5, 20.2, 10, 0)...)
-	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
-	a := wantCode(t, dets, "GAP_PROJECTION_DEVIATION")
-	ev := evidence(t, a)
-	if ev["projection_error_km"].(float64) < 20 {
-		t.Fatalf("projection error too small: %v", ev)
-	}
-	if ev["coverage_ok"] != true || a.Confidence < 0.5 {
-		t.Fatalf("covered gap should keep confidence: %+v / %v", a, ev)
-	}
-	if a.Summary == "" {
-		t.Fatal("summary must be human readable")
-	}
-}
-
-func TestDarkGapInUncoveredAreaIsDowngraded(t *testing.T) {
-	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
-	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59.5, 20.2, 10, 0)...)
-	dets := NewDarkGap(DefaultDarkGapConfig()).EvaluateWith(tr, Uncovered, NoPort)
-	a := wantCode(t, dets, "GAP_UNCOVERED")
-	if a.Severity > 0.3 {
-		t.Fatalf("uncovered gap severity = %.2f, want <= 0.3", a.Severity)
-	}
-}
-
-func TestDarkGapAtBerthIsSuppressed(t *testing.T) {
-	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
-	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59, 20.2, 1, 90)...)
-	port := func(lat, lon float64, at time.Time) bool { return at.After(t0.Add(time.Hour)) }
-	dets := NewDarkGap(DefaultDarkGapConfig()).EvaluateWith(tr, Covered, port)
-	a := wantCode(t, dets, "GAP_AT_BERTH")
-	if a.Severity > 0.3 {
-		t.Fatalf("berth gap severity = %.2f, want low", a.Severity)
-	}
-}
-
-func TestDarkGapWithNormalIntervalIsNotFlagged(t *testing.T) {
-	tr := trackMovingEast(10, 30, 0, 59, 20, 12, 90)
-	if dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr); len(dets) != 0 {
-		t.Fatalf("ordinary reporting produced %v", codes(dets))
-	}
-}
-
-func TestDarkGapProjectionDeviationNeedsSpeedDelta(t *testing.T) {
-	// The reappearance is far from the eastbound projection, but the implied
-	// average speed is within 1.5 kn of the pre-gap median SOG.
-	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
-	tr = append(tr, trackMovingEast(5, 30, 4*3600, 58.2, 20.2, 12, 90)...)
-	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
-	if len(dets) != 0 {
-		t.Fatalf("small speed delta should not be flagged: %+v", dets)
-	}
-}
-
-func TestDarkGapImpliedTeleportSpeedBecomesTeleport(t *testing.T) {
-	tr := trackMovingEast(5, 30, 0, 59, 20, 12, 90)
-	tr = append(tr, trackMovingEast(5, 30, 4*3600, 59, 27, 12, 90)...)
-	dets := NewDarkGap(DefaultDarkGapConfig()).Evaluate(tr)
-	a := wantCode(t, dets, "TELEPORT")
-	ev := evidence(t, a)
-	if ev["implied_speed_kn"].(float64) <= 50 {
-		t.Fatalf("teleport should require > 50 kn: %v", ev)
-	}
-	if ev["teleport_from_gap"] != true || a.DetectorVersion != DarkGapVersion {
-		t.Fatalf("teleport provenance missing: %+v / %v", a, ev)
-	}
-	if math.Abs(ev["required_speed_delta_kn"].(float64)) <= 1.5 {
-		t.Fatalf("speed delta missing from evidence: %v", ev)
-	}
-	if a.Severity < 0.95 {
-		t.Fatalf("teleport severity = %.2f, want 0.95", a.Severity)
-	}
-}
-
 func TestSpeedDropIsFlagged(t *testing.T) {
 	tr := append(trackMovingEast(5, 30, 0, 59, 20, 16, 90),
 		trackMovingEast(5, 30, 150, 59, 20.022, 2, 90)...)
@@ -400,46 +324,6 @@ func TestIMOConflictAcrossVessels(t *testing.T) {
 	if a.RelatedMMSI != 230000002 || a.MMSI != 230000001 {
 		t.Fatalf("pair ordering = %d/%d", a.MMSI, a.RelatedMMSI)
 	}
-}
-
-func teleportEvent(mmsi int64, offsetS float64, fromLat, fromLon, toLat, toLon float64) TeleportEvent {
-	return TeleportEvent{
-		MMSI: mmsi, StartedAt: t0.Add(time.Duration(offsetS) * time.Second),
-		EndedAt: t0.Add(time.Duration(offsetS+10) * time.Second),
-		FromLat: fromLat, FromLon: fromLon, ToLat: toLat, ToLon: toLon, Severity: 0.8,
-	}
-}
-
-func TestCorrelatedJumpsNeedThreeVessels(t *testing.T) {
-	d := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig())
-	events := []TeleportEvent{
-		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
-		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
-		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
-	}
-	dets := d.Evaluate(events)
-	a := wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
-	if a.Severity < 0.85 || evidence(t, a)["vessel_count"] != float64(3) {
-		t.Fatalf("cluster finding = %+v", a)
-	}
-	if len(d.Evaluate(events[:2])) != 0 {
-		t.Fatal("two vessels must not form a cluster")
-	}
-}
-
-func TestCorrelatedJumpsFromTeleportAnomalies(t *testing.T) {
-	anomalies := []core.Anomaly{}
-	for i, mmsi := range []int64{1, 2, 3} {
-		tr := []core.Fix{
-			fix(0, 59, 24, withMMSI(mmsi)),
-			fix(10, 59.1, 24.001, withMMSI(mmsi)),
-		}
-		tr[0].EventTS = t0.Add(time.Duration(i) * time.Second)
-		tr[1].EventTS = t0.Add(time.Duration(i+10) * time.Second)
-		anomalies = append(anomalies, NewTeleport(DefaultTeleportConfig()).Evaluate(tr)...)
-	}
-	dets := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).EvaluateAnomalies(anomalies)
-	wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
 }
 
 func closePair() ([]core.Fix, []core.Fix) {
@@ -769,11 +653,6 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 		fix(60, 40, -3), fix(90, 40.001, -3.001),
 	}
 	a, b := closePair()
-	events := []TeleportEvent{
-		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
-		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
-		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
-	}
 	cases := []struct {
 		name  string
 		found []core.Anomaly
@@ -785,7 +664,6 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 		{"land", NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(landTrack), "LAND_CROSSING", ""},
 		{"identity", NewIdentity(DefaultIdentityConfig()).Evaluate(simultaneous), "MMSI_SIMULTANEOUS_POSITIONS", ""},
 		{"collision", NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION", "cpa_lat"},
-		{"correlated", NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).Evaluate(events), "CORRELATED_POSITION_JUMPS", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

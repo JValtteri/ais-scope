@@ -27,8 +27,9 @@ raw fixes
   → identity epochs / static changes
   → segment (split on gaps, identity changes, long port stays)
   → build context (fixes, segments, coverage, ports, land, config)
-  → per-vessel detectors
-  → optional cross-vessel stage (suspected collision pairs, correlated jumps)
+  → interference tracker (every fix, in time order; marks spoofed fixes, §5.1a)
+  → per-vessel detectors (spoofed fixes excluded)
+  → optional cross-vessel stage (suspected collision pairs, encounters)
   → score + confidence
   → store anomaly events
   → group per vessel/window for the list API
@@ -205,97 +206,194 @@ severity = min(0.95, 0.40 + 0.55 × max(0, log10(r)))  # 1×→0.40, 3×→0.66,
 
 ---
 
-### 5.2 `dark_gap` — not observed while en route, then far from projection
+### 5.1a `interference` — GNSS interference, once per transit
 
-**Question:** while the vessel was making way, we stopped hearing it; when it
-reappeared, was it somewhere the last reported motion could not explain?
+**Question:** is this vessel's position being spoofed or jammed, and where
+are vessels being sent to?
+
+GNSS spoofing in the eastern Gulf of Finland makes a vessel's reported
+position jump, often to a shared "sink" far inland (57.68 N 32.53 E), and
+back, many times in one passage. Reported per jump, it buried every other
+finding. `interference-v0.1` (`internal/detector/interference.go`) is a
+stateful, causal tracker. It sees every fix once, in time order (ties by
+MMSI), **before** the other detectors. Live (`traffic.Buffer`) and
+`reevaluate` (`replay`) feed it in the same order, so they agree.
+
+**Episode rule (per vessel):**
+
+```
+plausible = the vessel's last fix not marked spoofed
+open episode on a fix f if:
+    d(plausible, f) ≥ 1 km and Δt ≤ 12 h and implied speed ≥ 200 kn  (the teleport rule)
+    or f is inside a known zone and d ≥ 1 km
+  episode start = plausible.ts (f.ts if plausible is older than 12 h)
+while open, f is spoofed unless:
+    d(plausible, f) ≤ 500 m + (1.5 × min(SOG, 40) + 5 kn) × Δt   (30 kn without SOG)
+    and f is not in a zone and not ≥ 20 km inland
+close when:
+    ≥ 1 h of plausible fixes since the last spoofed one and ≥ 20 km from every
+    place the vessel was interfered with (it left the area),
+    or 6 h without fixes, or 24 h after the start
+adoption: 5 mutually plausible spoofed fixes over ≥ 30 min, outside zones and
+not far inland, become the plausible track (a vessel first seen while spoofed
+is not locked out)
+```
+
+A vessel moored or anchored inside the area stays in one episode (up to the
+24 h limit, then a new one).
+
+**Exclusion:** spoofed fixes and their SOG are removed from the gap, speed,
+anchor-drop, sideslip, motion, land, collision and encounter inputs
+(`Set.Interference`, `Batch.Interference`); identity loses only the zone and
+inland ones. A gap that spoofed reports fill is not a gap.
+
+**Finding:** one per episode, decided 1 h after it opened (or when it
+closes, if sooner), carried by the vessel's fix at that time. Later jumps of
+the same episode add nothing. The code depends on what the episode turned
+out to be:
+
+| Episode | Code | Severity | Confidence |
+|---|---|---|---|
+| in a zone, far inland, ≥ 2 jumps, or out and back with ≥ 2 spoofed fixes | `INTERFERENCE_EPISODE` | 0.4 | 0.85 |
+| one bad fix, then back | `POSITION_OUTLIER` | 0.3 | 0.6 |
+| a jump to a new track the vessel keeps (adopted) | `TELEPORT` | 0.5 + (v − 200) / 2000, ≤ 0.95 | 0.8 |
+
+**Evidence (episode):** `from_*`/`to_*` (first jump), `distance_m`,
+`implied_speed_kn` (highest), `jumps`, `spoofed_fixes`, `episode_start`,
+`last_spoofed_at`, `duration_s`, `ongoing`, `inland_km`,
+`max_reported_sog_kn`, `zone` (`id`, `lat`, `lon`, `radius_m`, `vessels`,
+`inland`) or null, and a caveat.
+
+**UI summary:** "Position interference: 4 jump(s), 23 spoofed fix(es) over
+2 h 10 min (zone 57.67 N 32.53 E); reported once per transit."
+
+**Zone rule (regional):** the far ends of jumps are kept for 24 h. Ends of
+≥ 3 distinct MMSIs within 2 km, or of ≥ 2 MMSIs ≥ 20 km inland on the coarse
+land mask (§5.6), make a zone. Its centre is the mean of those ends, its
+radius their spread (≤ 2 km). A zone is reported **once**, when it first
+qualifies, as `INTERFERENCE_ZONE` with **MMSI 0** (severity 0.6, confidence
+0.85), and lives while ends keep arriving. Evidence: `zone_id`, `lat`,
+`lon`, `radius_m`, `vessel_count`, `sample_mmsis`, `jump_ends`, `inland`,
+`window_s`, `regional: true`, and the caveat "possible GNSS interference or
+spoofing target; not a determination about any individual ship".
+`/api/v1/map/flags` returns these in its top-level `regional` array, not in
+`items`; the map draws each as a circle with its vessel count and time span.
+
+**Report (`reevaluate -report=json`):** the jump patterns
+(`jump_over_100km`, `jump_touches_sink`, `jump_repeat_same_vessel`,
+`jump_vyborg_bay`) and the sink clusters count findings that carry one
+jump's endpoints: `TELEPORT`, `POSITION_OUTLIER` and `INTERFERENCE_EPISODE`
+(its first jump). Since step 6 they count episodes rather than single
+jumps, so `jump_repeat_same_vessel` counts vessels with more than one
+episode, and the sinks stay visible. `scripts/analysis/anomaly-audit.py`
+uses the same set. `INTERFERENCE_ZONE` carries no jump and counts only per
+code.
+
+---
+
+### 5.2 `dark_gap` — blackout as cover (`dark_gap-v0.3`)
+
+**Question:** while the vessel was making way, we stopped hearing it, although
+we would have heard it on its route. When it reappeared, was it somewhere its
+route cannot take it, or much later than the route needs?
+
+v0.3 (plan step 5, findings B4, B5, B8) replaced whole-gap dead reckoning,
+which projected the pre-gap SOG over up to 52 h, with a reachability
+corridor, and merged `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE` and
+`GAP_IMPOSSIBLE_SPEED` into one code, `GAP_DEVIATION`. `GAP_UNCOVERED` is
+no longer emitted: an uncovered gap is ignored.
 
 **Definition of a gap:** `Δt` between consecutive fixes greater than
-`max(15 min, 5 × median_interval_6h)`. The median interval is computed per vessel
-from the surrounding 6 h, so a Class B vessel with sparse reporting is not flagged
-for a normal interval.
+`max(15 min, 5 × median interval)`, the median taken over the 25 intervals
+around it, so a sparse Class B reporter is not flagged for its normal interval.
 
-**En-route test:** median SOG over the last 5 fixes before the gap ≥ 3 kn, and
-median SOG over the first 5 fixes after ≥ 3 kn. Alternatively navigational status
-indicates "under way" and the vessel is outside a port polygon.
+**Ignored gaps**, in this order:
 
-**Projection:** from the last fix, using the last reliable COG and median SOG:
+1. **Spoofed reports in between.** Interference saw the vessel transmit
+   (spoofed positions removed from the track), so it was not dark.
+2. **Ingest outage** (B8). The gap overlaps an interval in which our ingest
+   was down. Live, `traffic.Buffer` records one whenever two successful polls
+   are more than 10 min apart, a restart included: `Load` restores the last
+   successful poll from `ingest_state`. `reevaluate` infers them from the
+   stored fleet: runs of ≥ 10 min in which every minute has under a tenth of
+   the fixes of the median non-empty minute.
+3. **Berth stay.** Either end within 3 km of a built-in harbour (the
+   `HarbourDistanceM` list, B4) with SOG < 2 kn. The gap is dropped silently;
+   `GAP_AT_BERTH` is emitted only with `ReportBerthStays`, so port calls do
+   not add rows and flagged tracks.
+4. **Not making way.** The median SOG of the 5 fixes before and of the 5
+   after, and the SOG of the fixes on each side of the gap, must all be
+   ≥ 3 kn. A reported SOG above the vessel's v_max is rejected (B5) and
+   replaced by the speed its positions show (`sog_before_source: "track"`).
+5. **No real displacement.** It reappears < 2 km from where it vanished.
+6. **Reception hole** (B4). The start of the gap is outside the receiver
+   coverage mask (`web/data/coverage.geojson`, `-coverage-mask`), or under
+   60 % of the expected route (the pre-gap course line from the last fix, as
+   long as the distance actually covered) is inside it. A teleport is
+   reported regardless.
 
-```
-d_pred_m = v_before_mps × Δt_s
-projected = destination(last_pos, cog_before, d_pred_m)
-```
-
-If COG is missing, use the bearing of the last 10 min of track. If SOG is missing,
-use the median of the last 10 min.
-
-**Errors:**
-
-```
-projection_error_m = haversine_m(projected, reappeared)
-along_m, cross_m   = components relative to cog_before
-implied_avg_kn     = haversine_m(last_pos, reappeared) / Δt_s × 1.943844
-required_speed_delta_kn   = implied_avg_kn - sog_before_kn
-required_course_delta_deg = wrap180(bearing(last_pos, reappeared) - cog_before)
-```
-
-**Flag if any:**
-
-```
-A) projection_error_km > max(20, 0.25 × d_pred_km)
-   and |required_speed_delta_kn| > 1.5
-B) |wrap180(cog_after - cog_before)| ≥ 45° and projection_error_km > 10
-C) implied_avg_kn > v_max_type_kn + 5          # physically impossible
-```
-
-A gap whose implied average speed exceeds 50 kn is emitted as `TELEPORT`
-instead of any `GAP_*` code. The gap evidence is retained, with teleport
-metadata keys added, so the reclassification remains explainable.
-
-**Coverage suppression (critical):**
-
-- Sample the great-circle path every 5 km plus both endpoints.
-- `coverage_fraction` = share of samples in cells/hours above the coverage
-  threshold (ADR-023).
-- If `coverage_fraction < 0.6`, set `coverage_ok=false` and:
-  - suppress the anomaly by default, or
-  - keep it with severity ≤ 0.3 and a visible "expected coverage gap" caveat.
-- If either endpoint is in a port/anchorage polygon and SOG < 2 kn, suppress as
-  `GAP_AT_BERTH`.
-
-**Severity:**
+**Corridor.** In a local plane at the last fix, with `along`/`cross` the
+reappearance relative to the pre-gap course:
 
 ```
-gap_score    = clamp(log10(gap_min / 30) / log10(24 * 60 / 30), 0, 1)
-error_score  = clamp(projection_error_km / 100, 0, 1)
-course_score = clamp(|Δcog| / 180, 0, 1)
-
-severity = min(0.95, 0.50 × error_score + 0.30 × gap_score + 0.20 × course_score)
-if implied_avg_kn > v_max_type_kn + 5: severity = max(severity, 0.90)
+half_width = max(10 km, along × tan 20°)
+off        = max(0, |cross| − half_width), or −along − 10 km if further behind
+explained  = off == 0
+          or one turn explains it: legs a → P on cog_before and P → b on the
+             course it reappeared on (the first fix's COG), P up to 10 km
+             behind a, both legs forward, total ≤ v_max × Δt
 ```
 
-**Confidence:** base 0.55; +0.15 if ≥ 3 fixes before and after; +0.10 if
-`coverage_ok`; +0.10 if both sources/positions accurate; −0.25 if coverage
-fraction < 0.6; −0.15 if the gap is mostly explained by a known port stay.
+v_max is per AIS type (`maxSpeedKn`: cargo 22, tanker 18, passenger 30,
+high-speed 50, tug/pilot 15, others 25).
+
+**Flag** (`deviation` in the evidence):
+
+```
+implied_avg_kn > 50                         → TELEPORT (teleport_from_gap)
+implied_avg_kn > v_max + 5                  → unreachable
+not explained                               → off_corridor
+Δt > 3 × transit and Δt − transit ≥ 2 h     → late
+   transit = route length / pre-gap speed; only when the course run for the
+   whole gap (capped at 500 km) stays ≥ 60 % in coverage, so a trip out of
+   coverage and back does not count, and not for types that loiter for a
+   living (30–35 fishing, towing, dredging, diving, military; 50–55 service
+   craft)
+```
+
+**Severity** no longer rises with gap length (B5):
+
+```
+off_corridor: 0.55 + 0.35 × clamp(off_km / 50, 0, 1)
+late:         0.45 + 0.30 × clamp((Δt − transit) / 12 h, 0, 1)
+unreachable:  0.90
+TELEPORT:     0.95
+```
+
+**Confidence:** 0.7; +0.1 with a coverage mask; +0.1 if both fixes have
+position accuracy; −0.1 if the reported SOG was rejected.
 
 **Codes:**
 
-- `GAP_PROJECTION_DEVIATION` — the main flag, requiring a speed delta over 1.5 kn.
-- `GAP_COURSE_CHANGE` — course change alone is the strongest signal.
-- `GAP_IMPOSSIBLE_SPEED` — reappearance implies impossible average speed.
-- `TELEPORT` — reappearance implies over 50 kn, overriding the gap codes above.
-- `GAP_AT_BERTH` — suppressed/low.
-- `GAP_UNCOVERED` — suppressed/low.
+- `GAP_DEVIATION`: the one blackout code, a priority event.
+- `TELEPORT`: reappearance implies over 50 kn.
+- `GAP_AT_BERTH`: suppressed, only with `ReportBerthStays`.
+- Stored by v0.2 and earlier, still recognised by the UI and the report:
+  `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`,
+  `GAP_UNCOVERED`.
 
-**Evidence:** gap start/end, duration, last fix, projected point, actual
-reappearance, projection/along/cross error, SOG/COG before/after, observed course
-change, required course/speed deltas, implied average speed, coverage fraction,
-port proximity.
+**Evidence:** `gap_s`, `from_*`/`to_*`, `deviation`, `along_km`, `cross_km`,
+`corridor_half_width_km`, `off_corridor_km`, `route_km`, `route_turn`,
+`transit_s`, `implied_avg_kn`, `required_speed_delta_kn`,
+`required_course_delta_deg`, `sog_before_kn`, `sog_before_source`,
+`sog_after_kn`, `cog_before_deg`, `cog_after_deg`, `course_change_deg`,
+`start_covered`, `coverage_fraction`, `coverage_mask`, `v_max_kn`.
 
-**UI summary:** "Not observed for 3 h 12 min while underway; reappeared 61 km from
-the projected position, course changed 78°."
+**UI summary:** "Not observed for 3 h 1 min while underway; reappeared 26.2 km
+outside the corridor of its route."
 
 **Wording:** "not observed", never "went dark" in the primary label. The evidence
+card may say "AIS gap" and explain coverage.
 card may say "AIS gap" and explain coverage.
 
 ---
@@ -617,29 +715,14 @@ trajectory model. The evidence includes both clusters and the alternating timest
 
 ---
 
-### 5.8 `correlated_jumps` — multiple vessels, same source and target
+### 5.8 `correlated_jumps` — retired
 
-**Question:** did several vessels appear to jump from the same area to the same
-target area at nearly the same time? This is characteristic of GNSS interference or
-a spoofing attack affecting many receivers, not of one rogue ship.
-
-**Stage 2 algorithm:**
-
-1. Collect `teleport` events in a 30-minute window (configurable).
-2. Cluster source points with DBSCAN `eps = 10 km`, `min_samples = 3`.
-3. Cluster target points with DBSCAN `eps = 100 m`.
-4. Require ≥ 3 distinct MMSIs sharing a source cluster and a target cluster.
-5. Emit one area-level event plus attach a corroborating reason to each vessel.
-
-**Severity:** `max(individual severity, 0.85)`; **confidence** 0.85.
-
-**Code:** `CORRELATED_POSITION_JUMPS`.
-
-**Evidence:** vessel count, source/target centroids, time span, radius, sample MMSIs.
-
-**Important:** AIS-only evidence cannot attribute the cause. The card says "possible
-GNSS interference or spoofing; affects multiple vessels; not a determination about
-any individual ship". This pattern has been documented in the Baltic and elsewhere.
+Retired on 2026-12-12 (ADR-029). It clustered TELEPORT findings of ≥ 3
+vessels with a shared source (10 km) and target (100 m) in 30 min, code
+`CORRELATED_POSITION_JUMPS`. The interference tracker now marks the far end
+of every such jump spoofed before any other rule sees it and reports the
+shared target as one `INTERFERENCE_ZONE`, so the rule could no longer fire.
+Stored rows with the code are legacy; `reevaluate` drops them.
 
 ---
 
@@ -839,7 +922,8 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | ID | Code(s) | Primary input | Key threshold | Typical severity |
 |---|---|---|---|---|
 | `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
-| `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `TELEPORT`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) with > 1.5 kn speed delta; > 50 kn becomes teleport | 0.3–0.95 |
+| `interference` | `INTERFERENCE_EPISODE`, `INTERFERENCE_ZONE` (MMSI 0, regional) | every fix in time order, land mask | episode: ≥ 1 km at ≥ 200 kn from the last plausible fix, one finding per episode; zone: jump ends of ≥ 3 MMSIs within 2 km in 24 h | 0.4 (episode), 0.6 (zone) |
+| `dark_gap` | `GAP_DEVIATION`, `TELEPORT`, `GAP_AT_BERTH` | gap + reachability corridor | outside a ±max(10 km, 20°) corridor or a one-turn route, or > 3× the transit time; covered start and route; no ingest outage; > 50 kn becomes teleport | 0.45–0.95 |
 | `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ min(12 kn, a_max × 5 min), a_max by length or type | 0.21–0.65 |
 | `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
 | `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading, 24 h offset baseline | ≥ 20° above baseline for ≥ 15 min, > 2 kn, ≥ 500 m sideways, after a normal-heading onset; one per episode | 0.35–0.95 |
@@ -848,7 +932,6 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
 | `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
 | `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
-| `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
 
@@ -858,7 +941,7 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 contribution_i = severity_i × confidence_i × weight_detector
 ```
 
-Default weights: `teleport 1.0`, `suspected_collision 1.0`, `correlated_jumps 1.0`,
+Default weights: `teleport 1.0`, `suspected_collision 1.0`,
 `dark_gap 0.9`, `land 0.8`, `sideslip 0.75`, `motion_inconsistent 0.7`,
 `speed_change 0.6`, `identity 0.5`, `position_outlier 0.2`.
 
@@ -924,11 +1007,19 @@ point, but the review list shows only the first flag of each incident.
 an incident. Normal positions are sampled at ten-minute resolution in the RAM
 buffer and persisted on graceful shutdown.
 
+### 6.5 Significance
+
+Each finding in the API carries `significance = rarity x (1 - P(false positive))`, in [0, 1]. The UI's priority lists rank by it (`web/incident-priority.js`).
+
+- **Rarity** = `-log10(rate) / 6`, clamped to [0, 1], where `rate` is the code's prior base rate in findings per vessel-hour (`internal/detector/significance.go`). Common patterns (`INTERFERENCE_ZONE` 1e-2, `INTERFERENCE_EPISODE` 3e-3) rank low; `SUSPECTED_COLLISION` (1e-6) and `ENCOUNTER` (5e-5) rank high. `GAP_DEVIATION` uses its `deviation` sub-kind: `late` 5e-4, `off_corridor` 1e-4, `unreachable` 2e-5. The rates are priors: the reference DB has too few events to fit them, so refit them from a Pi export once it has run for a while.
+- **P(false positive)** starts at `1 - confidence` (confidence already counts coverage mask and position accuracy), plus 0.2 when the gap start was not covered, plus 0.1 when the reported SOG was rejected (`sog_before_source = track`). Capped at 0.95.
+
 ## 7. False-positive controls
 
 | Cause | Detector affected | Control |
 |---|---|---|
-| No receiver coverage | `dark_gap` | Coverage mask, path sampling, `coverage_ok` suppression |
+| No receiver coverage | `dark_gap` | Coverage mask: gap start and expected route must be covered |
+| Ingest outage or restart | `dark_gap` | Poll gaps (live) or fleet-wide quiet minutes (`reevaluate`) |
 | Port/anchorage stay | `dark_gap`, `speed_change` | Port polygons, SOG < 2, suppression |
 | Normal manoeuvring | `speed_change`, `sideslip` | ROT/ΔCOG exclusion, type limits, persistence |
 | GPS multipath / glitch | `teleport`, `land` | Single-fix outlier handling, next-fix confirmation |
@@ -948,7 +1039,7 @@ buffer and persisted on graceful shutdown.
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
 | AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
 | Weather/ice avoidance | all | Route deviation is not a v1 detector; human review |
-| GNSS interference (many ships) | `teleport`, `land` | Correlated-jumps stage raises confidence and shifts wording to area-level |
+| GNSS interference (many ships) | `teleport`, `land` | The interference tracker reports one episode per vessel and one area-level zone |
 
 The coverage mask is the single most important control. It must be built and tested
 before the `dark_gap` detector ships.
@@ -984,14 +1075,16 @@ dark_gap:
   min_gap_min: 15
   interval_multiplier: 5
   enroute_min_sog_kn: 3
-  port_buffer_km: 5
-  min_projection_error_km: 20
-  projection_error_ratio: 0.25
-  min_speed_delta_kn: 1.5
+  harbour_berth_km: 3
+  min_displacement_km: 2
+  corridor_min_km: 10
+  corridor_half_angle_deg: 20
+  late_factor: 3
+  late_min_extra_h: 2
   teleport_speed_kn: 50
-  course_change_deg: 45
   impossible_speed_margin_kn: 5
-  suppress_uncovered: true
+  min_coverage_fraction: 0.6
+  outage_min_gap_min: 10
 
 speed_change:
   window_min: 5
@@ -1029,6 +1122,28 @@ land:              # CoarseLandConfig, for the bundled map coastline
   min_inland_km: 20
   min_inland_fixes: 3
   land_buffer_m: 20000
+
+interference:      # DefaultInterferenceConfig
+  jump_min_m: 1000
+  jump_min_kn: 200
+  jump_max_gap_h: 12
+  speed_factor: 1.5            # plausible: slack + (factor x min(SOG, max) + margin) x dt
+  max_sog_kn: 40
+  margin_kn: 5
+  no_sog_kn: 30
+  slack_m: 500
+  decide_after_min: 60
+  quiet_close_min: 60
+  leave_km: 20
+  silence_close_h: 6
+  max_episode_h: 24
+  adopt_fixes: 5
+  adopt_span_min: 30
+  zone_window_h: 24
+  zone_radius_m: 2000
+  zone_min_vessels: 3
+  zone_inland_vessels: 2
+  inland_km: 20
 
 identity:
   simultaneous_radius_km: 50
@@ -1081,7 +1196,6 @@ scoring:
   weights:
     teleport: 1.0
     suspected_collision: 1.0
-    correlated_jumps: 1.0
     dark_gap: 0.9
     land: 0.8
     sideslip: 0.75
@@ -1245,7 +1359,7 @@ not a determination of wrongdoing."
 | Constant 12° crab for 8 h | `HEADING_OFFSET_PERSISTENT` low |
 | Track crosses 3 km of land | `LAND_CROSSING` high |
 | Two clusters 300 km apart, alternating | `MMSI_SIMULTANEOUS_POSITIONS` high |
-| Five ships jump to same target in 10 min | `CORRELATED_POSITION_JUMPS` critical |
+| Five ships jump to same target in 10 min | `INTERFERENCE_ZONE` (one regional finding) |
 | Two cargo ships reach 80 m in open water; one drops 12 → 0 kn in 40 s, other turns 40° | `SUSPECTED_COLLISION` high severity, medium confidence |
 | Ferry berths at a terminal with a nearby moored vessel | Suppressed (within 500 m of port) |
 | Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag (CPA > 100 m) |

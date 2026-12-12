@@ -9,14 +9,13 @@ import (
 )
 
 // Batch is the cross-vessel stage. It runs after the per-vessel detectors and
-// needs a fleet-wide window: identity conflicts, correlated jumps, and
-// suspected collisions cannot be decided from one vessel's track alone.
+// needs a fleet-wide window: identity conflicts, suspected collisions and
+// encounters cannot be decided from one vessel's track alone. Jumps shared
+// by many vessels are the interference tracker's zones (Interference).
 type Batch struct {
-	Identity   *Identity
-	Correlated *CorrelatedJumps
-	Collision  *SuspectedCollision
-	Encounter  *Encounter
-	Teleport   Teleport
+	Identity  *Identity
+	Collision *SuspectedCollision
+	Encounter *Encounter
 
 	// Interference, when set, has already observed every fix in the
 	// tracks; its spoofed fixes are kept from every rule (identity loses
@@ -54,14 +53,12 @@ const seenRetention = 24 * time.Hour
 
 func NewDefaultBatch() *Batch {
 	return &Batch{
-		Identity:   NewIdentity(DefaultIdentityConfig()),
-		Correlated: NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()),
-		Collision:  NewSuspectedCollision(DefaultCollisionConfig()),
-		Encounter:  NewEncounter(DefaultEncounterConfig()),
-		Teleport:   NewTeleport(DefaultTeleportConfig()),
-		Port:       NoPort,
-		Harbour:    HarbourDistanceM,
-		seen:       map[seenKey]time.Time{},
+		Identity:  NewIdentity(DefaultIdentityConfig()),
+		Collision: NewSuspectedCollision(DefaultCollisionConfig()),
+		Encounter: NewEncounter(DefaultEncounterConfig()),
+		Port:      NoPort,
+		Harbour:   HarbourDistanceM,
+		seen:      map[seenKey]time.Time{},
 	}
 }
 
@@ -101,16 +98,6 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 	}
 	tracks = b.Interference.FilterTracks(tracks, false)
 
-	teleports := []core.Anomaly{}
-	for mmsi, fixes := range tracks {
-		for _, a := range b.Teleport.Evaluate(fixes) {
-			if a.MMSI == 0 {
-				a.MMSI = mmsi
-			}
-			teleports = append(teleports, a)
-		}
-	}
-	out = append(out, b.Correlated.EvaluateAnomalies(teleports)...)
 	var collisions []core.Anomaly
 	if b.History {
 		collisions = b.Collision.EvaluateHistory(tracks, vessels)

@@ -38,7 +38,7 @@
   <script type="module">
     import { MapRenderer } from "./renderer.js";
     import {
-      classifiedTrackRuns, incidentTrackWindows, sectionKindAt, sectionedTrackRuns,
+      classifiedTrackRuns, incidentSectionKind, incidentTrackWindows, sectionKindAt, sectionedTrackRuns,
     } from "./track-sections.js";
 
     const lines = [];
@@ -252,6 +252,12 @@
         `expected flag after the teleport window, got ${sectionKindAt(base + 3 * HOUR, sectionWindows)}`);
       assert(sectionKindAt(base - 2 * HOUR, sectionWindows) === null,
         "expected no section outside every incident window");
+    });
+
+    check("the merged blackout code paints as a dark gap", () => {
+      for (const code of ["GAP_DEVIATION", "GAP_PROJECTION_DEVIATION", "GAP_AT_BERTH"]) {
+        assert(incidentSectionKind({ code }) === "gap", `${code} is ${incidentSectionKind({ code })}`);
+      }
     });
 
     check("pending evidence outranks a reviewed finding", () => {

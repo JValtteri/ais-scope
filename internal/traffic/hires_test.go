@@ -101,13 +101,19 @@ func openTestStore(t *testing.T) *store.Store {
 
 // ingestByPoll feeds fixes to the buffer one minute-long poll at a time and
 // returns how many findings it emitted.
+// ingestByPoll polls once a minute, empty polls included, as the live
+// poller does: skipping the empty ones would read as an ingest outage.
 func ingestByPoll(t *testing.T, b *Buffer, fixes []core.Fix) int {
 	t.Helper()
 	emitted := 0
 	ctx := context.Background()
 	sortFixes(fixes)
+	if len(fixes) == 0 {
+		return 0
+	}
+	end := fixes[0].EventTS.Truncate(time.Minute)
 	for i := 0; i < len(fixes); {
-		end := fixes[i].EventTS.Truncate(time.Minute).Add(time.Minute)
+		end = end.Add(time.Minute)
 		j := i
 		for j < len(fixes) && fixes[j].EventTS.Before(end) {
 			j++
@@ -174,8 +180,8 @@ func TestBlackoutGapFiresLiveOnce(t *testing.T) {
 	b := New(st, DefaultConfig())
 	ingestByPoll(t, b, head)
 	gaps := gapFindings(t, b)
-	if len(gaps) != 1 || gaps[0].Code != "GAP_PROJECTION_DEVIATION" {
-		t.Fatalf("gap findings = %+v, want one GAP_PROJECTION_DEVIATION", gaps)
+	if len(gaps) != 1 || gaps[0].Code != "GAP_DEVIATION" {
+		t.Fatalf("gap findings = %+v, want one GAP_DEVIATION", gaps)
 	}
 	if _, err := b.Flush(context.Background()); err != nil {
 		t.Fatal(err)
@@ -190,6 +196,47 @@ func TestBlackoutGapFiresLiveOnce(t *testing.T) {
 	}
 	if again := gapFindings(t, reloaded); len(again) != 1 {
 		t.Fatalf("after restart: %d gap findings, want the original one: %+v", len(again), again)
+	}
+}
+
+// TestGapAcrossRestartIsIngestOutage: the server is down while the
+// blackout-cover vessel is dark, so its gap is our outage, not a blackout
+// (finding B8). The reloaded buffer learns the outage from the last
+// successful poll stored before the restart.
+func TestGapAcrossRestartIsIngestOutage(t *testing.T) {
+	fixtures, err := scenario.Load("../detector/testdata/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixes := []core.Fix{}
+	for _, f := range fixtures {
+		if f.Name == "priority-blackout-cover" {
+			tracks, _ := f.Tracks()
+			for _, track := range tracks {
+				fixes = append(fixes, track...)
+			}
+		}
+	}
+	sortFixes(fixes)
+	gapEnd := 0
+	for i := 1; i < len(fixes); i++ {
+		if fixes[i].EventTS.Sub(fixes[i-1].EventTS) > time.Hour {
+			gapEnd = i
+		}
+	}
+	st := openTestStore(t)
+	b := New(st, DefaultConfig())
+	ingestByPoll(t, b, fixes[:gapEnd])
+	if _, err := b.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(context.Background(), st, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingestByPoll(t, reloaded, fixes[gapEnd:])
+	if gaps := gapFindings(t, reloaded); len(gaps) != 0 {
+		t.Fatalf("a gap across a restart gave %+v", gaps)
 	}
 }
 
@@ -314,5 +361,120 @@ func TestAnchorDropUsesVesselClassLive(t *testing.T) {
 	}
 	if c := reloaded.hires.class(mmsi); c.LengthM != 120 {
 		t.Fatalf("class after restart = %+v, want 120 m", c)
+	}
+}
+
+// TestLateAnchorStatusGivesOneStopFindingLive runs the
+// priority-anchor-drop-late-nav fixture through the real buffer. The
+// SPEED_DROP decided 5 min after the stop is emitted and persisted first;
+// the ANCHOR_DROP that nav status 1 decides 10 min later supersedes it, in
+// RAM and on disk.
+func TestLateAnchorStatusGivesOneStopFindingLive(t *testing.T) {
+	fixtures, err := scenario.Load("../detector/testdata/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tracks map[int64][]core.Fix
+	var vessels map[int64]core.Vessel
+	for _, f := range fixtures {
+		if f.Name == "priority-anchor-drop-late-nav" {
+			tracks, vessels = f.Tracks()
+		}
+	}
+	if tracks == nil {
+		t.Fatal("fixture priority-anchor-drop-late-nav not found")
+	}
+	fixes := []core.Fix{}
+	meta := []core.Vessel{}
+	for mmsi, track := range tracks {
+		fixes = append(fixes, track...)
+		meta = append(meta, vessels[mmsi])
+	}
+	sortFixes(fixes)
+	ctx := context.Background()
+	st := openTestStore(t)
+	b := New(st, DefaultConfig())
+	if _, err := b.Ingest(ctx, fixes[:1], meta, fixes[0].EventTS); err != nil {
+		t.Fatal(err)
+	}
+	stopCodes := func(all []core.Anomaly) []string {
+		codes := []string{}
+		for _, a := range all {
+			if a.Code == "SPEED_DROP" || a.Code == detector.AnchorDropCode {
+				codes = append(codes, a.Code)
+			}
+		}
+		return codes
+	}
+	// Up to the late nav status, the stop is a persisted SPEED_DROP.
+	navAt := len(fixes)
+	for i, f := range fixes {
+		if f.NavStatus != nil && *f.NavStatus == 1 {
+			navAt = i
+			break
+		}
+	}
+	ingestByPoll(t, b, fixes[1:navAt])
+	early, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codes := stopCodes(early); len(codes) != 1 || codes[0] != "SPEED_DROP" {
+		t.Fatalf("stored before nav status 1 = %v, want [SPEED_DROP]", codes)
+	}
+	ingestByPoll(t, b, fixes[navAt:])
+	all, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codes := stopCodes(all); len(codes) != 1 || codes[0] != detector.AnchorDropCode {
+		t.Fatalf("stop findings = %v, want [ANCHOR_DROP]", codes)
+	}
+	if _, err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codes := stopCodes(stored); len(codes) != 1 || codes[0] != detector.AnchorDropCode {
+		t.Fatalf("stored stop findings = %v, want [ANCHOR_DROP]", codes)
+	}
+}
+
+// TestReseedSkipsSpoofedHeadings restarts the buffer on a track whose middle
+// hour was captured by a spoofing sink with a 60° crab angle. Live, those
+// fixes never reach the heading-offset statistic (liveFindingsLocked); after
+// a restart the reseeded ring must leave them out too, or the sideslip
+// baseline learns the spoofer's heading.
+func TestReseedSkipsSpoofedHeadings(t *testing.T) {
+	const perMin = 0.005535 // 10 kn eastbound at 59.9 N, in degrees of longitude
+	fixes := []core.Fix{}
+	for i := 0; i < 180; i++ {
+		at := testStart.Add(time.Duration(i) * time.Minute)
+		f := core.Fix{MMSI: 230000001, EventTS: at, ReceivedAt: at.Add(time.Second),
+			Lat: 59.9, Lon: 25 + float64(i)*perMin, PosAccuracy: true, MsgType: 1, Source: "test",
+			SOG: core.Ptr(10.0), COG: core.Ptr(90.0), Heading: core.Ptr(90.0), NavStatus: core.Ptr(0)}
+		if i >= 60 && i < 120 {
+			// Captured by the inland sink, ~450 km east, with a bogus heading.
+			f.Lat, f.Lon, f.Heading = 57.68, 32.53, core.Ptr(30.0)
+		}
+		fixes = append(fixes, f)
+	}
+	st := openTestStore(t)
+	if _, err := st.UpsertFixes(context.Background(), fixes); err != nil {
+		t.Fatal(err)
+	}
+	b := New(st, DefaultConfig())
+	if err := b.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	base := b.hires.baseline(230000001, fixes[len(fixes)-1].EventTS)
+	if base.Samples == 0 {
+		t.Fatal("reseeded ring has no heading samples")
+	}
+	if base.MeanDeg > 1 || base.MeanDeg < -1 || base.StdDeg > 1 {
+		t.Fatalf("baseline mean %.1f°, std %.1f° over %d samples; spoofed headings were counted",
+			base.MeanDeg, base.StdDeg, base.Samples)
 	}
 }

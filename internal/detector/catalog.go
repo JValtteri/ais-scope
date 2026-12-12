@@ -28,8 +28,8 @@ type Band struct {
 // Catalog returns every documented anomaly category. Status reflects which
 // detectors are wired into the default per-vessel detector set; thresholds
 // mirror the defaults in the detector implementations so the UI cannot drift
-// from the code. Pair and area detectors (identity conflicts, correlated
-// jumps, suspected collisions, encounters) are available through the detector
+// from the code. Pair and area detectors (identity conflicts, suspected
+// collisions, encounters) are available through the detector
 // package's cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
@@ -37,6 +37,7 @@ func Catalog() []Category {
 	adCfg := DefaultAnchorDropConfig()
 	ssCfg := DefaultSideslipConfig()
 	landCfg := CoarseLandConfig()
+	ifCfg := DefaultInterferenceConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -54,19 +55,36 @@ func Catalog() []Category {
 			},
 		},
 		{
+			ID:      InterferenceDetector,
+			Name:    "Position interference (once per transit)",
+			Codes:   []string{"INTERFERENCE_EPISODE", "INTERFERENCE_ZONE"},
+			Status:  "active",
+			Summary: "Tracks each vessel's last plausible position. A jump away from it opens an interference episode: the vessel gets one finding for the whole episode, and its spoofed positions and speeds are kept out of every other rule. Places where several vessels jump to are reported once as a regional interference zone.",
+			Thresholds: []Threshold{
+				{"Opening jump", "≥ " + num(ifCfg.JumpMinM) + " m at ≥ " + num(ifCfg.JumpMinKn) + " kn from the last plausible fix"},
+				{"Plausible fix", "reachable at " + num(ifCfg.SpeedFactor) + " × SOG (≤ " + num(ifCfg.MaxSOGKn) + " kn) + " + num(ifCfg.MarginKn) + " kn, not in a zone or far inland"},
+				{"Episode ends", "≥ " + num(ifCfg.QuietClose.Minutes()) + " min plausible and ≥ " + num(ifCfg.LeaveM/1000) + " km from every interfered place; or " + num(ifCfg.SilenceClose.Hours()) + " h silent; or " + num(ifCfg.MaxEpisode.Hours()) + " h"},
+				{"Decided", num(ifCfg.DecideAfter.Minutes()) + " min after the episode opens, or when it ends"},
+				{"Episode code", "INTERFERENCE_EPISODE for a jump and return, ≥ 2 jumps, a zone or far inland; else TELEPORT (track kept) or POSITION_OUTLIER (one bad fix)"},
+				{"Zone", "jump ends of ≥ " + num(float64(ifCfg.ZoneMinVessels)) + " vessels within " + num(ifCfg.ZoneRadiusM/1000) + " km in " + num(ifCfg.ZoneWindow.Hours()) + " h, or of ≥ " + num(float64(ifCfg.ZoneInlandVessels)) + " vessels ≥ " + num(ifCfg.InlandM/1000) + " km inland"},
+			},
+		},
+		{
 			ID:      "dark_gap",
 			Name:    "Not observed while en route",
-			Codes:   []string{"GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "GAP_UNCOVERED", "TELEPORT"},
+			Codes:   []string{"GAP_DEVIATION", "GAP_AT_BERTH", "TELEPORT"},
 			Status:  "active",
-			Summary: "Checks whether the position reported after a gap agrees with the last observed course and speed. Coverage is required before a gap can be treated as suspicious; a gap that implies excessive speed is reported as a teleport.",
+			Summary: "Blackout as cover: checks whether a vessel that went silent while making way reappeared outside the reachability corridor of its route, or much later than the route needs. Gaps that start outside receiver coverage, whose route was not covered, or that overlap an ingest outage are ignored; a gap that implies excessive speed is reported as a teleport.",
 			Thresholds: []Threshold{
 				{"Gap", "> max(15 min, 5 × local median interval)"},
-				{"En route", "median SOG ≥ 3 kn before and after"},
-				{"Projection error", "> max(20 km, 25% of predicted distance) and speed delta > " + num(gapCfg.MinSpeedDeltaKn) + " kn"},
+				{"En route", "median SOG ≥ " + num(gapCfg.MinEnrouteSOGKn) + " kn before and after, and at both gap ends; a reported SOG above v_max is replaced by the track speed"},
+				{"Displacement", "≥ " + num(gapCfg.MinDisplacementM) + " m"},
+				{"Corridor", "± max(" + num(gapCfg.CorridorMinM/1000) + " km, " + num(gapCfg.CorridorHalfAngleDeg) + "° of the distance along the course), or one turn onto the post-gap course within v_max"},
+				{"Late", "> " + num(gapCfg.LateFactor) + " × the route's transit time and ≥ 2 h extra"},
+				{"Unreachable", "implied speed > v_max + 5 kn"},
 				{"Teleport reclassification", "implied speed > " + num(gapCfg.TeleportSpeedKn) + " kn"},
-				{"Course change", "≥ 45° with projection error > 10 km"},
-				{"Coverage", "≥ 0.6 of sampled path"},
-				{"Berth suppression", "SOG < 2 kn at either endpoint"},
+				{"Coverage", "gap start covered and ≥ 0.6 of the expected route"},
+				{"Berth suppression", "SOG < 2 kn at either end, within " + num(gapCfg.HarbourBerthM) + " m of a built-in harbour"},
 			},
 		},
 		{
@@ -152,19 +170,6 @@ func Catalog() []Category {
 				{"Dimensions", "> 20% change mid-voyage"},
 				{"Static changes", "name/callsign/type change without a long gap or port call"},
 				{"Identifiers", "invalid IMO checksum or MID/flag mismatch"},
-			},
-		},
-		{
-			ID:      "correlated_jumps",
-			Name:    "Correlated position jumps",
-			Codes:   []string{"CORRELATED_POSITION_JUMPS"},
-			Status:  "active",
-			Summary: "Detects an area-level pattern where multiple vessels jump between the same source and target areas, which may indicate GNSS interference.",
-			Thresholds: []Threshold{
-				{"Window", "30 min of teleport events"},
-				{"Source cluster", "DBSCAN radius 10 km, ≥ 3 samples"},
-				{"Target cluster", "DBSCAN radius 100 m"},
-				{"Vessels", "≥ 3 distinct MMSIs"},
 			},
 		},
 		{

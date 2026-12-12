@@ -238,3 +238,24 @@ func TestCountFindsSharedJumpSink(t *testing.T) {
 		t.Fatalf("patterns = %+v", c.Patterns)
 	}
 }
+
+// An interference episode carries its first jump's endpoints, so it counts
+// as a jump: the sink stays visible after episodes replace per-jump findings,
+// and jump_repeat_same_vessel counts vessels with more than one episode.
+func TestCountTreatsInterferenceEpisodeAsJump(t *testing.T) {
+	episode := func(mmsi int64, fromLat, fromLon float64) core.Anomaly {
+		return core.Anomaly{MMSI: mmsi, Code: "INTERFERENCE_EPISODE", Evidence: []byte(fmt.Sprintf(
+			`{"from_lat":%f,"from_lon":%f,"to_lat":57.68,"to_lon":32.53,"distance_m":350000,"jumps":12}`, fromLat, fromLon))}
+	}
+	findings := []core.Anomaly{episode(1, 60.0, 27.0), episode(2, 60.1, 27.2), episode(3, 59.9, 26.8)}
+	c := Count(findings, nil)
+	if len(c.Sinks) != 1 || c.Sinks[0].Vessels != 3 || c.Sinks[0].JumpEnds != 3 {
+		t.Fatalf("sinks = %+v", c.Sinks)
+	}
+	if c.Patterns[PatternJumpTouchesSink].Findings != 3 || c.Patterns[PatternJumpOver100km].Findings != 3 {
+		t.Fatalf("patterns = %+v", c.Patterns)
+	}
+	if c.Patterns[PatternJumpRepeat].Findings != 0 {
+		t.Fatalf("one episode per vessel counted as repeat: %+v", c.Patterns)
+	}
+}

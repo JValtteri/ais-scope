@@ -20,6 +20,9 @@ var PriorityCodes = []string{
 	"SPEED_SPIKE",
 	"ANCHOR_DROP",
 	"SIDESLIP",
+	"GAP_DEVIATION",
+	// Written by dark_gap-v0.2 and earlier, which split GAP_DEVIATION into
+	// three codes. Kept so stored rows still count as priority events.
 	"GAP_PROJECTION_DEVIATION",
 	"GAP_COURSE_CHANGE",
 	"GAP_IMPOSSIBLE_SPEED",
@@ -138,6 +141,9 @@ type findingEvidence struct {
 	SOGBeforeKn float64  `json:"sog_before_kn"`
 	CoverageOK  *bool    `json:"coverage_ok"`
 	CoverageFr  *float64 `json:"coverage_fraction"`
+	// CoverageMask is set by dark_gap-v0.3 and later: whether a mask judged
+	// the gap. Older findings only have coverage_ok and the fraction.
+	CoverageMask *bool `json:"coverage_mask"`
 }
 
 func (e findingEvidence) endpoints() ([2][2]float64, bool) {
@@ -147,7 +153,13 @@ func (e findingEvidence) endpoints() ([2][2]float64, bool) {
 	return [2][2]float64{{*e.FromLat, *e.FromLon}, {*e.ToLat, *e.ToLon}}, true
 }
 
-func isJump(code string) bool { return code == "TELEPORT" || code == "POSITION_OUTLIER" }
+// isJump: findings that carry one position jump's endpoints. An
+// INTERFERENCE_EPISODE carries its first jump, so after step 6 the jump
+// patterns count episodes (one per vessel transit) instead of single jumps,
+// and the sinks stay visible.
+func isJump(code string) bool {
+	return code == "TELEPORT" || code == "POSITION_OUTLIER" || code == "INTERFERENCE_EPISODE"
+}
 
 func isGap(code string) bool { return len(code) > 4 && code[:4] == "GAP_" && code != "GAP_AT_BERTH" }
 
@@ -299,7 +311,11 @@ func Count(findings []core.Anomaly, vessels map[int64]core.Vessel) Counts {
 			if bad {
 				hit(PatternGapFailsSanity, a.MMSI)
 			}
-			if e.CoverageOK != nil && *e.CoverageOK && e.CoverageFr != nil && *e.CoverageFr == 1 {
+			if e.CoverageMask != nil {
+				if !*e.CoverageMask {
+					hit(PatternGapNoCoverageMask, a.MMSI)
+				}
+			} else if e.CoverageOK != nil && *e.CoverageOK && e.CoverageFr != nil && *e.CoverageFr == 1 {
 				hit(PatternGapNoCoverageMask, a.MMSI)
 			}
 			if v, ok := vessels[a.MMSI]; ok && v.ShipType != nil &&
