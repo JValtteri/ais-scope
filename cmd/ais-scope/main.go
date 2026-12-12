@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -38,7 +39,21 @@ const (
 	userAgent        = "AISScope/0.1 (local development; https://example.invalid/ais-scope)"
 )
 
+// defaultMemoryLimit is a soft GC target for a 1 GB Raspberry Pi, so the
+// garbage collector works harder before the machine starts swapping.
+const defaultMemoryLimit = 300 << 20
+
+// applyDefaultMemoryLimit sets the limit unless GOMEMLIMIT is already set.
+func applyDefaultMemoryLimit() bool {
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); ok {
+		return false
+	}
+	debug.SetMemoryLimit(defaultMemoryLimit)
+	return true
+}
+
 func main() {
+	applyDefaultMemoryLimit()
 	// Use the machine's local clock and identify the zone on every log line.
 	log.SetFlags(log.Ldate | log.Ltime)
 	log.SetPrefix(strings.TrimSpace(time.Now().Format("MST -07:00")) + " ")

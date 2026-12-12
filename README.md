@@ -230,6 +230,24 @@ The UI has no build step, CDN, or external tiles:
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 
+## Deploying on a Raspberry Pi
+
+Target: Raspberry Pi 3B+ (1 GB RAM) running 32-bit Raspbian (armv7).
+
+```bash
+make build-pi             # bin/ais-scope-linux-armv7, static, CGO-free
+scp bin/ais-scope-linux-armv7 pi@raspberrypi:ais-scope/ais-scope
+scp -r web pi@raspberrypi:ais-scope/
+# on the Pi
+cd ais-scope && ./ais-scope serve --web web --db data/ais-scope.db --addr :8080
+```
+
+The binary sets a soft Go memory limit of 300 MiB at startup so the garbage
+collector stays well inside the 1 GB budget. Override it by setting
+`GOMEMLIMIT` (for example `GOMEMLIMIT=200MiB ./ais-scope serve`); any value in
+the environment disables the built-in default. 64-bit Raspberry Pi OS (arm64)
+would give a little more headroom and speed but is optional.
+
 ## Recommended stack at a glance
 
 | Layer | Recommended | Main reason |
