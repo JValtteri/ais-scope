@@ -51,7 +51,7 @@ func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class Vessel
 	short := tail(window)
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(short)...)
-	out = append(out, s.darkGap(short)...)
+	out = append(out, s.darkGap(short, class)...)
 	out = append(out, s.SpeedChange.EvaluateClass(window, class)...)
 	out = append(out, s.AnchorDrop.EvaluateClass(window, class)...)
 	out = append(out, s.Sideslip.EvaluateWithBaseline(window, base)...)

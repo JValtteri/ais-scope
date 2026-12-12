@@ -1201,10 +1201,19 @@ import {
       if (a.code === "GAP_AT_BERTH") {
         return `${when} · gap ${gap} min · alongside · ${h(a.detector_version)}`;
       }
+      // dark_gap-v0.3 judges a reachability corridor; older findings carry
+      // the dead-reckoned projection error.
+      const judged = ev.deviation === "off_corridor"
+        ? `${fmtNum(ev.off_corridor_km, 1)} km off route corridor`
+        : ev.deviation === "late"
+          ? `late: route takes ${fmtNum(Number(ev.transit_s) / 60, 0)} min`
+          : ev.deviation === "unreachable"
+            ? `beyond ${fmtNum(ev.v_max_kn, 0)} kn limit`
+            : `${fmtNum(ev.projection_error_km, 1)} km off projection`;
       return `${when} · gap ${gap} min · ` +
         `Δcourse ${signed(d.course, 0)}° · ` +
         `Δspeed ${signed(d.speed, 1)} kn (${fmtNum(d.sog, 1)}→${fmtNum(d.implied, 1)} kn) · ` +
-        `${fmtNum(ev.projection_error_km, 1)} km off projection · ${h(a.detector_version)}`;
+        `${judged} · ${h(a.detector_version)}`;
     }
     return `${when} · ${fmtNum(ev.distance_m, 0)} m in ${fmtNum(ev.dt_s, 0)} s · ` +
       `${fmtNum(ev.implied_speed_kn, 0)} kn · ${h(a.detector_version)}`;

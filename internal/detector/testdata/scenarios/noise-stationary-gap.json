@@ -17,7 +17,6 @@
   ],
   "expect": [
     {"id": "no-priority", "codes": ["@priority"], "max": 0,
-     "why": "a vessel that reappears where it stopped has not deviated; GAP_AT_BERTH is the most it may get",
-     "pending": {"*": "step 5: the median SOG of the 5 fixes before and after the gap is still 7 kn, so DarkGap projects 13.5 h at 7 kn and flags GAP_PROJECTION_DEVIATION although the vessel moved 0 m"}}
+     "why": "a vessel that reappears where it stopped has not deviated; GAP_AT_BERTH is the most it may get"}
   ]
 }
