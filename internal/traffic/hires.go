@@ -184,14 +184,17 @@ func (t *hiresTrack) resize(keep, capacity int) {
 	t.fixes, t.extra = s, extra
 }
 
-// seed fills a vessel's ring from stored history after a restart.
+// seed fills a vessel's ring from stored history after a restart. It leaves
+// the heading-offset statistic empty: which fixes were spoofed is only known
+// once the interference tracker has replayed every ring, so
+// Buffer.seedLocked fills it afterwards.
 func (h *hiresStore) seed(mmsi int64, fixes []core.Fix) {
 	start := len(fixes) - detector.LiveWindowFixes
 	if start < 0 {
 		start = 0
 	}
 	for _, f := range fixes[start:] {
-		h.add(f, true)
+		h.add(f, false)
 	}
 	if t := h.tracks[mmsi]; t != nil {
 		// Everything seeded came from the store.
@@ -279,8 +282,7 @@ func (h *hiresStore) acceptLate(mmsi int64, a core.Anomaly, oldest time.Time) bo
 }
 
 // fleet builds the batch stage's input. Every vessel gets its newest
-// LiveShortFixes fixes (the collision window is 10 min, correlated jumps
-// 30 min); vessels that came within ~1 km of another vessel during the last
+// LiveShortFixes fixes (the collision window is 10 min); vessels that came within ~1 km of another vessel during the last
 // LivePairSpan get that whole span, which the encounter detector needs.
 // Decoding every ring in full would allocate ~150 MB per poll at 5,000
 // vessels; the prefilter keeps it to the handful of close pairs.

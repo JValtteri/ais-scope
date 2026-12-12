@@ -397,10 +397,9 @@ func TestSimultaneousJumpsAreOneInterferenceZone(t *testing.T) {
 		codes[a.Code] = true
 	}
 	// Three vessels jumping to one point at once is GNSS interference: the
-	// jumps' far ends are spoofed, so neither the teleport rule nor the
-	// batch's correlated-jump rule sees them, and the point becomes one
-	// regional zone finding (plan step 6).
-	if !codes["INTERFERENCE_ZONE"] || codes["TELEPORT"] || codes["CORRELATED_POSITION_JUMPS"] {
+	// jumps' far ends are spoofed, so the teleport rule does not see them,
+	// and the point becomes one regional zone finding (plan step 6).
+	if !codes["INTERFERENCE_ZONE"] || codes["TELEPORT"] {
 		t.Fatalf("detector codes = %v, want only the interference zone", codes)
 	}
 }

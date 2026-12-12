@@ -76,6 +76,13 @@ func (b *Buffer) seedLocked(metadata map[int64]core.Vessel) {
 			source = tr.source
 		}
 		window := t.decode(mmsi, 0, t.fixes.Len(), source, 0)
+		// The heading statistic skips spoofed fixes, as liveFindingsLocked
+		// does; hires.seed could not tell them apart yet.
+		for _, f := range window {
+			if !b.interference.Spoofed(mmsi, f.EventTS) {
+				t.heading.Add(f)
+			}
+		}
 		for _, a := range b.evaluateLocked(window) {
 			if detector.DecidedLate(a) {
 				b.hires.acceptLate(mmsi, a, window[0].EventTS)

@@ -45,6 +45,7 @@ request asked for: decisions and their reasoning live here.
 | 026 | Suspected-collision detector, unconfirmed by design | Accepted |
 | 027 | RAM traffic buffer with shutdown flush and incident sampling (POC) | Accepted |
 | 028 | Canvas2D + sprite renderer for the map | Accepted |
+| 029 | Retire `CORRELATED_POSITION_JUMPS`; `INTERFERENCE_ZONE` covers it | Accepted |
 
 ---
 
@@ -1001,6 +1002,61 @@ changes zoom. No gesture-only stand-in or SVG map layer remains.
   dashed colours on the same fixes or leave a selected section blank.
 - If the dataset grows by an order of magnitude, revisit WebGL or server tiles
   with measurements from this renderer first.
+
+---
+
+## ADR-029 — Retire `CORRELATED_POSITION_JUMPS`; `INTERFERENCE_ZONE` covers it
+
+**Status:** Accepted
+
+**Date:** 2026-12-12
+
+**Context.** `correlated_jumps` clustered TELEPORT findings: ≥ 3 MMSIs whose
+jumps start within 10 km and end within 100 m of each other inside 30 min
+gave one area-level finding. The interference tracker (plan step 6,
+`internal/detector/interference.go`) now sees every fix first, opens an
+episode on the same jump rule (≥ 1 km at ≥ 200 kn), marks the far end
+spoofed and keeps it from every other rule. Ends of ≥ 3 MMSIs within 2 km in
+24 h make an `INTERFERENCE_ZONE` (MMSI 0, reported once). Because the Batch
+stage only saw TELEPORTs from unspoofed fixes, the correlated rule could no
+longer fire live or in `reevaluate`, and no test exercised it through
+`Batch`. The Pi stored 22 of them on 2026-12-12, all from before the tracker
+was deployed.
+
+Evidence, on a copy of the reference DB (1,214 vessels, 59,517 positions;
+TELEPORTs computed from raw, unfiltered tracks, so the old rule had every
+input it ever had):
+
+| Rule run on the 470 raw TELEPORTs | Clusters | Within 2.5 km of a zone centre |
+|---|---|---|
+| Default (30 min, source 10 km, target 100 m) | 0 | — |
+| Target radius 2 km | 3 | 3 |
+| 2 h, source 50 km, target 2 km | 20 | 20 |
+
+The tracker found 8 zones on the same data. Even with relaxed thresholds,
+every cluster the old rule could form is inside or next to a zone, and in
+principle its condition (3 MMSIs ending within 100 m in 30 min) is a strict
+subset of the zone condition (3 MMSIs ending within 2 km in 24 h) on the
+same jumps.
+
+**Decision.** Remove the detector (`internal/detector/correlated.go`), its
+`Batch.Correlated` wiring and the now-unused `Batch.Teleport`, its catalog
+entry and its UI family entry. `CORRELATED_POSITION_JUMPS` stays out of
+`replay.KeptCodes`, so a `reevaluate` drops the legacy rows; until then the
+UI lists them under "Other" in the low-priority tab.
+
+**Alternatives considered.**
+- *Restore it with a test*, fed from raw tracks: it would duplicate the zone
+  finding for the same sink, and the 100 m target radius missed the real
+  sink (0 clusters on the reference DB), which spreads over ~1 km.
+- *Merge its evidence into the zone* (source centroid): the zone already
+  records `sample_mmsis`; the episodes carry each vessel's origin.
+
+**Consequences.** One fewer cross-vessel rule on the Pi, and one way to
+report a sink instead of two. A spoofing pattern with a shared *source* but
+scattered targets is not detected by either rule; neither was it before.
+Legacy rows on the Pi age out with retention or are removed by the next
+`reevaluate`.
 
 ---
 

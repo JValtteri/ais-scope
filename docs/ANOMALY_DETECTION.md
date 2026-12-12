@@ -28,7 +28,7 @@ raw fixes
   → segment (split on gaps, identity changes, long port stays)
   → build context (fixes, segments, coverage, ports, land, config)
   → per-vessel detectors
-  → optional cross-vessel stage (suspected collision pairs, correlated jumps)
+  → optional cross-vessel stage (suspected collision pairs, encounters)
   → score + confidence
   → store anomaly events
   → group per vessel/window for the list API
@@ -617,29 +617,14 @@ trajectory model. The evidence includes both clusters and the alternating timest
 
 ---
 
-### 5.8 `correlated_jumps` — multiple vessels, same source and target
+### 5.8 `correlated_jumps` — retired
 
-**Question:** did several vessels appear to jump from the same area to the same
-target area at nearly the same time? This is characteristic of GNSS interference or
-a spoofing attack affecting many receivers, not of one rogue ship.
-
-**Stage 2 algorithm:**
-
-1. Collect `teleport` events in a 30-minute window (configurable).
-2. Cluster source points with DBSCAN `eps = 10 km`, `min_samples = 3`.
-3. Cluster target points with DBSCAN `eps = 100 m`.
-4. Require ≥ 3 distinct MMSIs sharing a source cluster and a target cluster.
-5. Emit one area-level event plus attach a corroborating reason to each vessel.
-
-**Severity:** `max(individual severity, 0.85)`; **confidence** 0.85.
-
-**Code:** `CORRELATED_POSITION_JUMPS`.
-
-**Evidence:** vessel count, source/target centroids, time span, radius, sample MMSIs.
-
-**Important:** AIS-only evidence cannot attribute the cause. The card says "possible
-GNSS interference or spoofing; affects multiple vessels; not a determination about
-any individual ship". This pattern has been documented in the Baltic and elsewhere.
+Retired on 2026-12-12 (ADR-029). It clustered TELEPORT findings of ≥ 3
+vessels with a shared source (10 km) and target (100 m) in 30 min, code
+`CORRELATED_POSITION_JUMPS`. The interference tracker now marks the far end
+of every such jump spoofed before any other rule sees it and reports the
+shared target as one `INTERFERENCE_ZONE`, so the rule could no longer fire.
+Stored rows with the code are legacy; `reevaluate` drops them.
 
 ---
 
@@ -840,7 +825,6 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
 | `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
 | `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
-| `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
 
@@ -850,7 +834,7 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 contribution_i = severity_i × confidence_i × weight_detector
 ```
 
-Default weights: `teleport 1.0`, `suspected_collision 1.0`, `correlated_jumps 1.0`,
+Default weights: `teleport 1.0`, `suspected_collision 1.0`,
 `dark_gap 0.9`, `land 0.8`, `sideslip 0.75`, `motion_inconsistent 0.7`,
 `speed_change 0.6`, `identity 0.5`, `position_outlier 0.2`.
 
@@ -940,7 +924,7 @@ buffer and persisted on graceful shutdown.
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
 | AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
 | Weather/ice avoidance | all | Route deviation is not a v1 detector; human review |
-| GNSS interference (many ships) | `teleport`, `land` | Correlated-jumps stage raises confidence and shifts wording to area-level |
+| GNSS interference (many ships) | `teleport`, `land` | The interference tracker reports one episode per vessel and one area-level zone |
 
 The coverage mask is the single most important control. It must be built and tested
 before the `dark_gap` detector ships.
@@ -1073,7 +1057,6 @@ scoring:
   weights:
     teleport: 1.0
     suspected_collision: 1.0
-    correlated_jumps: 1.0
     dark_gap: 0.9
     land: 0.8
     sideslip: 0.75
@@ -1237,7 +1220,7 @@ not a determination of wrongdoing."
 | Constant 12° crab for 8 h | `HEADING_OFFSET_PERSISTENT` low |
 | Track crosses 3 km of land | `LAND_CROSSING` high |
 | Two clusters 300 km apart, alternating | `MMSI_SIMULTANEOUS_POSITIONS` high |
-| Five ships jump to same target in 10 min | `CORRELATED_POSITION_JUMPS` critical |
+| Five ships jump to same target in 10 min | `INTERFERENCE_ZONE` (one regional finding) |
 | Two cargo ships reach 80 m in open water; one drops 12 → 0 kn in 40 s, other turns 40° | `SUSPECTED_COLLISION` high severity, medium confidence |
 | Ferry berths at a terminal with a nearby moored vessel | Suppressed (within 500 m of port) |
 | Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag (CPA > 100 m) |
