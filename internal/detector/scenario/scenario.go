@@ -397,14 +397,34 @@ func Run(f Fixture, mode string) []core.Anomaly {
 	case ModeLive:
 		return RunLive(tracks, vessels, LiveWindow, time.Minute)
 	default:
-		return replay.EvaluateMask(tracks, vessels, LandMask())
+		return replay.EvaluateEnv(tracks, vessels, replay.Env{Land: LandMask(), Coverage: Coverage()})
 	}
 }
 
 var (
 	landOnce sync.Once
 	landMask detector.LandMask
+
+	coverageOnce sync.Once
+	coverage     detector.CoverageFunc
 )
+
+// Coverage is the bundled receiver coverage mask (web/data/coverage.geojson),
+// the default `serve` and `reevaluate` load. It is nil if the file is
+// missing, which treats everywhere as covered.
+func Coverage() detector.CoverageFunc {
+	coverageOnce.Do(func() {
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			return
+		}
+		path := filepath.Join(filepath.Dir(file), "..", "..", "..", "web", "data", "coverage.geojson")
+		if mask, err := detector.LoadCoverageMaskFile(path); err == nil {
+			coverage = mask.Func()
+		}
+	})
+	return coverage
+}
 
 // LandMask is the bundled coastline minus lakes (web/data), the default
 // `serve` and `reevaluate` load. It is nil if the files are missing.

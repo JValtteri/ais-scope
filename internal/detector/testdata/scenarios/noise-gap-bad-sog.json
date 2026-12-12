@@ -15,7 +15,6 @@
   ],
   "expect": [
     {"id": "no-priority", "codes": ["@priority"], "max": 0,
-     "why": "a pre-gap SOG above the vessel's v_max must not drive a projection, and 3 km in 17 h is not a deviation",
-     "pending": {"*": "step 5: DarkGap dead-reckons the reported 62 kn over 17 h (about 1,950 km) and flags GAP_PROJECTION_DEVIATION"}}
+     "why": "a pre-gap SOG above the vessel's v_max must not drive a projection, and 3 km in 17 h is not a deviation"}
   ]
 }

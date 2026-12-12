@@ -5,9 +5,11 @@
 // instead of being inferred independently by the flagged-track and selected-
 // track painters.
 
+// GAP_DEVIATION is the one blackout code since dark_gap-v0.3; the others are
+// kept for findings stored by earlier versions.
 export const DARK_GAP_CODES = new Set([
-  "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED",
-  "GAP_UNCOVERED", "GAP_AT_BERTH",
+  "GAP_DEVIATION", "GAP_AT_BERTH",
+  "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_UNCOVERED",
 ]);
 
 export const INCIDENT_WINDOW_MS = 60 * 60 * 1000;

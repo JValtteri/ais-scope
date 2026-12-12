@@ -42,7 +42,7 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 	}
 
 	interference := detector.NewInterference(detector.DefaultInterferenceConfig(), LandMask())
-	set := detector.NewDefaultSet().WithInterference(interference)
+	set := detector.NewDefaultSet().WithInterference(interference).WithCoverage(Coverage())
 	if mask := LandMask(); mask != nil {
 		set.WithLandMask(mask)
 	}

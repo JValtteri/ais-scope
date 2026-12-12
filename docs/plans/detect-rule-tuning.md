@@ -196,16 +196,16 @@ ferries leaving coverage) must rank low.
 | priority-anchor-drag | SIDESLIP fires | P | P |
 | | one finding per drag | P (step 4) | P (step 4) |
 | noise-compass-offset | no SIDESLIP | P (step 4) | P (step 4) |
-| priority-blackout-cover | one GAP finding | P (step 2) | P |
+| priority-blackout-cover | one GAP finding (`GAP_DEVIATION`, off corridor, since step 5) | P (step 2) | P |
 | | no teleport | P | P |
 | noise-spoof-sink | no priority code | P (step 6) | P (step 6) |
 | | one jump/episode per vessel | P | P |
 | | one zone finding | P (step 6) | P (step 6) |
 | noise-vyborg-toggling | no priority code | P | P |
 | | one jump/episode per vessel | P (step 6) | P (step 6) |
-| noise-ferry-leaves-coverage | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
-| noise-gap-bad-sog | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
-| noise-stationary-gap | no priority code | S step 5 (failed once step 2 fixed A6) | S step 5 |
+| noise-ferry-leaves-coverage | no priority code | P (step 5) | P (step 5) |
+| noise-gap-bad-sog | no priority code | P (step 5) | P (step 5) |
+| noise-stationary-gap | no priority code | P (step 5) | P (step 5) |
 
 The rendezvous and interdiction fixtures are detected in full mode if the
 encounter rule's 5 kn limit is lifted for the departure, so the geometry is
@@ -553,6 +553,75 @@ Left for later (not step 6 scope):
   and a gap limit on the land path rule would remove most of them.
 - `INTERFERENCE_EPISODE` is not in a UI family yet, so it lists under
   "Other" in the low-priority tab (`web/incident-priority.js`).
+
+## Step 5 status: blackout-as-cover (done 2026-12-12, ticket 07)
+
+`dark_gap-v0.3`; rule in `docs/ANOMALY_DETECTION.md` §5.2.
+
+- **Coverage (B4).** The ticket-06 mask is wired in: `-coverage-mask` (default
+  `web/data/coverage.geojson`, `""` disables) on `serve`, `ingest` and
+  `reevaluate`; `traffic.WithCoverage`, `replay.Options.Coverage`,
+  `Set.WithCoverage`; the scenario harness loads it in both modes. A gap
+  whose start is outside the mask, or whose expected route (the pre-gap
+  course line, as long as the distance covered) is under 60 % inside it, is
+  ignored. `GAP_UNCOVERED` is no longer emitted.
+- **Harbours (B4).** The default set gives DarkGap the built-in harbour list
+  (`HarbourPort`, 3 km). A berth stay is dropped silently;
+  `GAP_AT_BERTH` only with `ReportBerthStays` (with it on, the reference DB
+  got 149 berth rows, each a stored row and a flagged track).
+- **Corridor (B5).** No more dead reckoning. Explained: inside ±max(10 km,
+  along × tan 20°) of the course line (up to 10 km behind), or one turn onto
+  the course it reappeared on (first post-gap COG, so a port call in the
+  after-window does not set it) within v_max × Δt. Flagged: `off_corridor`,
+  `late` (> 3 × transit and ≥ 2 h extra, the course run for the whole gap in
+  coverage, not for loitering types 30–35 and 50–55), `unreachable`
+  (> v_max + 5 kn). Severity follows the excess, not the gap length.
+  Per-vessel v_max now comes from the vessel's type (`DarkGap.EvaluateClass`).
+- **Bad SOG (B5).** A reported SOG above v_max is replaced by the track speed;
+  the fixes on both sides of the gap must also be making way, and it must
+  move ≥ 2 km.
+- **Ingest outages (B8).** `detector.IngestOutages`. Live: two successful
+  polls > 10 min apart (restart included, from `ingest_state.last_success_at`).
+  `reevaluate`: fleet-wide quiet minutes (`IngestOutagesFromTimes`). Scenario
+  fixtures do not use outages (one vessel's blackout would be one).
+- **One code.** `GAP_DEVIATION` replaces `GAP_PROJECTION_DEVIATION`,
+  `GAP_COURSE_CHANGE` and `GAP_IMPOSSIBLE_SPEED` (still in
+  `replay.PriorityCodes` and the UI's code sets, for stored rows).
+- **Fixtures.** The three gap noise fixtures pass in both modes, markers
+  removed. `priority-blackout-cover` moved from 59.4 N 20.6 E (no observed
+  traffic there, so outside the mask) into the covered Gulf of Finland lane
+  off Paldiski, same geometry; it expects one `GAP_DEVIATION` with
+  `deviation: off_corridor`.
+
+### Reference DB after step 5 (dry-run on a fresh copy, against `integrate/remaining` b85e3b8, steps 1–4 and 6, on the same copy)
+
+The reference DB has changed since step 1 (now 1,214 vessels, 59,517
+positions, 662 stored rows, 368 kept), so the baseline here is the
+integrate tip, not the step-1 table.
+
+| | before | after |
+|---|---|---|
+| reevaluated findings | 402 | 293 |
+| written | 617 | 508 |
+| GAP_PROJECTION_DEVIATION / GAP_COURSE_CHANGE | 89 / 48 vessels, 21 / 21 | 0 |
+| GAP_DEVIATION | — | 1 / 1 |
+| priority_event pattern | 236 / 103 | 127 / 51 |
+| gap_fails_sanity | 86 / 52 | 1 / 1 |
+| gap_over_2h / gap_moved_under_5km | 75 / 45, 36 / 23 | 1 / 1, 0 |
+| gap_passenger_or_tug | 56 / 24 | 1 / 1 |
+| gap_no_coverage_mask | 110 / 62 | 0 |
+| gap_pre_sog_over_30kn / gap_touches_sink | 3 / 3, 2 / 2 | 0, 0 |
+
+Every other code, pattern and sink is unchanged. **Gap findings 110 → 1
+(−99 %)**; the target was −80 %. Why each of the 110 went (first rule that
+dropped it): ingest outage 28 (the data hole 11-24 11:20 → 12-12 08:25, and
+a real outage 12-12 13:58 → 15:52 that hit every vessel), reception hole 27
+(mostly ferries leaving for or coming from Stockholm), explained by the
+corridor 27, not making way 15, under 2 km 8, berth 4. None of the ferries in
+B4 (VIKING GRACE, VIKING GLORY, SILJA SYMPHONY, BIRKA GOTLAND, BALTIC
+PRINCESS/QUEEN) is flagged. The one left is SKRAKEN (a small Stockholm
+archipelago passenger ferry), `late`: 3.2 h for 5.7 km at 8 kn. Not tuned
+away, since a type-60 vessel loitering for 3 h is what `late` is for.
 
 ## Targets
 

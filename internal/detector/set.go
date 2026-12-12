@@ -27,7 +27,7 @@ type Set struct {
 func NewDefaultSet() *Set {
 	return &Set{
 		Teleport:    NewTeleport(DefaultTeleportConfig()),
-		DarkGap:     NewDarkGap(DefaultDarkGapConfig()),
+		DarkGap:     defaultDarkGap(),
 		SpeedChange: NewSpeedChange(DefaultSpeedChangeConfig()),
 		AnchorDrop:  NewAnchorDrop(DefaultAnchorDropConfig()),
 		Sideslip:    NewSideslip(DefaultSideslipConfig()),
@@ -35,6 +35,26 @@ func NewDefaultSet() *Set {
 		Identity:    NewIdentity(DefaultIdentityConfig()),
 		Land:        NewLand(DefaultLandConfig()),
 	}
+}
+
+// defaultDarkGap knows the built-in harbour list, so a gap of a vessel
+// alongside in one of those ports is a berth stay (finding B4).
+func defaultDarkGap() *DarkGap {
+	cfg := DefaultDarkGapConfig()
+	return NewDarkGap(cfg).WithPort(HarbourPort(HarbourDistanceM, cfg.HarbourBerthM))
+}
+
+// WithCoverage gives the dark-gap rule the receiver coverage mask
+// (CoverageMask.Func); nil treats everywhere as covered.
+func (s *Set) WithCoverage(fn CoverageFunc) *Set {
+	s.DarkGap.WithCoverage(fn)
+	return s
+}
+
+// WithOutages gives the dark-gap rule the ingest outages (finding B8).
+func (s *Set) WithOutages(fn OutageFunc) *Set {
+	s.DarkGap.WithOutages(fn)
+	return s
 }
 
 // WithLandMask enables the land detector with the bundled coarse coastline
@@ -55,7 +75,7 @@ func (s *Set) EvaluateClass(fixes []core.Fix, class VesselClass) []core.Anomaly 
 	fixes = s.Interference.Filter(fixes)
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(fixes)...)
-	out = append(out, s.darkGap(fixes)...)
+	out = append(out, s.darkGap(fixes, class)...)
 	out = append(out, s.SpeedChange.EvaluateClass(fixes, class)...)
 	out = append(out, s.AnchorDrop.EvaluateClass(fixes, class)...)
 	out = append(out, s.Sideslip.Evaluate(fixes)...)
@@ -71,11 +91,11 @@ func (s *Set) WithInterference(t *Interference) *Set {
 	return s
 }
 
-func (s *Set) darkGap(fixes []core.Fix) []core.Anomaly {
+func (s *Set) darkGap(fixes []core.Fix, class VesselClass) []core.Anomaly {
 	if s.Interference == nil {
-		return s.DarkGap.Evaluate(fixes)
+		return s.DarkGap.EvaluateClass(fixes, class, nil)
 	}
-	return s.DarkGap.EvaluateReporting(fixes, func(a, b core.Fix) bool {
+	return s.DarkGap.EvaluateClass(fixes, class, func(a, b core.Fix) bool {
 		return s.Interference.SpoofedBetween(b.MMSI, a.EventTS, b.EventTS)
 	})
 }

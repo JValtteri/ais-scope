@@ -11,7 +11,7 @@ resumes" first: never run `reevaluate` on `data/ais-scope.db`; work on a copy.
 | 04 | [Correlated-jumps decision + reseed heading skip](04-correlated-jumps-and-reseed.md) | `internal/detector` | — | medium | done |
 | 05 | [Step 6 docs and dry-run diff](05-step6-docs-dryrun.md) | `docs/` | 03, 04 | medium | done |
 | 06 | [Coverage mask generator](06-coverage-mask.md) | `scripts/`, `web/data/` | — | medium | done |
-| 07 | [Gap rework: blackout-as-cover](07-gap-rework.md) | `internal/detector/darkgap*` | 06 | **high** (biggest noise source) | open |
+| 07 | [Gap rework: blackout-as-cover](07-gap-rework.md) | `internal/detector/darkgap*` | 06 | **high** (biggest noise source) | done |
 | 08 | [Rarity-based significance](08-significance.md) | `internal/detector`, `internal/api` | 07 preferred | medium | open |
 | 09 | [Pi latency: `/map/flags` and replay frames](09-pi-latency.md) | `internal/api`, `internal/traffic` | 02, 03 | medium | open |
 | 10 | [Small UI leftovers](10-ui-leftovers.md) | `web/` | — | low | done |
