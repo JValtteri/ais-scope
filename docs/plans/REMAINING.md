@@ -76,6 +76,27 @@ what is left, in the recommended order.
 - The 8 live findings in the reference DB predate the `reevaluated` evidence
   mark. Reevaluate treats them as live forever, so delete them by hand if
   rules change.
+- Live `ENCOUNTER` rows from `encounter-v0.2` repeat one meeting about once a
+  minute (ticket 01; Pi 2026-12-12: 511 rows, 25 meetings). They have no
+  `reevaluated` mark, so reevaluate keeps them. On a copy of the DB, delete
+  every live row that an earlier live row of the same pair overlaps:
+
+  ```sql
+  DELETE FROM anomaly WHERE id IN (
+    SELECT a.id FROM anomaly a
+    WHERE a.code = 'ENCOUNTER'
+      AND json_extract(a.evidence, '$.reevaluated') IS NULL
+      AND EXISTS (SELECT 1 FROM anomaly b
+        WHERE b.code = 'ENCOUNTER' AND b.id <> a.id
+          AND b.mmsi = a.mmsi AND b.related_mmsi = a.related_mmsi
+          AND json_extract(b.evidence, '$.reevaluated') IS NULL
+          AND b.started_at < a.started_at
+          AND unixepoch(json_extract(b.evidence, '$.encounter_ended_at')) * 1000
+              >= a.started_at));
+  ```
+
+  Checked against the Pi export: 486 deleted, 25 kept. On the local
+  reference DB: 186 of 195.
 - Recommended next detection additions:
   - seabed cable/pipeline corridors, which would raise anchor-drag severity;
   - more harbours outside the Gulf of Finland.
