@@ -26,28 +26,24 @@ what is left, in the recommended order.
 
 ## Detection plan: left to do
 
-1. **Step 6 leftovers (interference once per transit).**
-   - Done: land mask (`internal/detector/landraster.go`), zone and
-     per-vessel episode detection (`internal/detector/interference.go`,
-     codes `INTERFERENCE_ZONE` and `INTERFERENCE_EPISODE`), and exclusion
-     of spoofed fixes, both in `reevaluate` and live
-     (`internal/traffic/live.go`).
-   - a. Add a `regional` top-level array to `/api/v1/map/flags` for
-     MMSI-0 `INTERFERENCE_ZONE` findings, and keep `items` unchanged. They
-     are already stored. Then render them in the UI: zone circle, count and
-     time span.
-   - b. Docs: the `docs/ANOMALY_DETECTION.md` sections and catalog entries
-     for both codes, the report's `isJump` classification, and the plan's
-     step 6 status.
-   - c. Correlated jumps can no longer fire live, and the default `Batch`
-     has no test left. Decide whether `CORRELATED_POSITION_JUMPS` is now
-     redundant with `INTERFERENCE_ZONE`; then remove it, or restore it and
-     add a test.
-   - d. Reseeded hires rings still count spoofed headings in the heading
-     offset statistic. Skip them while seeding.
-   - e. Run the dry-run on a DB copy and record the diff in the plan doc.
-     Expected result: the 12 sink collisions and most of the 59 long jumps
-     collapse into episodes.
+1. **Step 6 (interference once per transit): done.** See the plan's
+   "Step 6 status" section.
+   - Done before the split: land mask (`internal/detector/landraster.go`),
+     zone and per-vessel episode detection
+     (`internal/detector/interference.go`, codes `INTERFERENCE_ZONE` and
+     `INTERFERENCE_EPISODE`), and exclusion of spoofed fixes, both in
+     `reevaluate` and live (`internal/traffic/live.go`).
+   - a. Done (ticket 03): `regional` array in `/api/v1/map/flags`, zones
+     drawn in the UI.
+   - b. Done (ticket 05): `ANOMALY_DETECTION.md` §5.1a and catalog entries,
+     the report's `isJump` (now includes `INTERFERENCE_EPISODE`), the
+     plan's step 6 status.
+   - c. Done (ticket 04): `CORRELATED_POSITION_JUMPS` retired (ADR-029).
+   - d. Done (ticket 04): reseeding skips spoofed headings.
+   - e. Done (ticket 05): dry-run diff recorded in the plan. All sink
+     collisions are gone; long jumps collapsed only partly (sparse stored
+     history). It also found and fixed a per-fix episode re-report after
+     the 24 h limit.
 2. **Step 5: rework gaps as blackout-as-cover** (B4, B5, B8). This needs:
    - a coverage mask generated from observed fixes and committed as GeoJSON
      with its generator script;
@@ -97,6 +93,12 @@ what is left, in the recommended order.
 
   Checked against the Pi export: 486 deleted, 25 kept. On the local
   reference DB: 186 of 195.
+- The land mask (step 6) adds 27 `LAND_CROSSING` on the reference DB.
+  About 16 are sink jumps slower than the 200 kn opening rule on sparse
+  stored history, so the tracker misses them; the rest are straight lines
+  across the coast over long gaps. See the plan's step 6 status.
+- `INTERFERENCE_EPISODE` has no UI family yet and lists under "Other"
+  (`web/incident-priority.js`).
 - Recommended next detection additions:
   - seabed cable/pipeline corridors, which would raise anchor-drag severity;
   - more harbours outside the Gulf of Finland.

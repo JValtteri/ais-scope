@@ -37,6 +37,7 @@ func Catalog() []Category {
 	adCfg := DefaultAnchorDropConfig()
 	ssCfg := DefaultSideslipConfig()
 	landCfg := CoarseLandConfig()
+	ifCfg := DefaultInterferenceConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -51,6 +52,21 @@ func Catalog() []Category {
 				{"Outlier return window", "≤ 30 min"},
 				{"Outlier return", "jump > " + num(cfg.MinDistanceM) + " m and next fix within " + num(2*cfg.MinDistanceM) + " m"},
 				{"Full-product target", "≥ 2 km; > max(50 kn, type max + 20 kn); gap ≥ 2 s"},
+			},
+		},
+		{
+			ID:      InterferenceDetector,
+			Name:    "Position interference (once per transit)",
+			Codes:   []string{"INTERFERENCE_EPISODE", "INTERFERENCE_ZONE"},
+			Status:  "active",
+			Summary: "Tracks each vessel's last plausible position. A jump away from it opens an interference episode: the vessel gets one finding for the whole episode, and its spoofed positions and speeds are kept out of every other rule. Places where several vessels jump to are reported once as a regional interference zone.",
+			Thresholds: []Threshold{
+				{"Opening jump", "≥ " + num(ifCfg.JumpMinM) + " m at ≥ " + num(ifCfg.JumpMinKn) + " kn from the last plausible fix"},
+				{"Plausible fix", "reachable at " + num(ifCfg.SpeedFactor) + " × SOG (≤ " + num(ifCfg.MaxSOGKn) + " kn) + " + num(ifCfg.MarginKn) + " kn, not in a zone or far inland"},
+				{"Episode ends", "≥ " + num(ifCfg.QuietClose.Minutes()) + " min plausible and ≥ " + num(ifCfg.LeaveM/1000) + " km from every interfered place; or " + num(ifCfg.SilenceClose.Hours()) + " h silent; or " + num(ifCfg.MaxEpisode.Hours()) + " h"},
+				{"Decided", num(ifCfg.DecideAfter.Minutes()) + " min after the episode opens, or when it ends"},
+				{"Episode code", "INTERFERENCE_EPISODE for a jump and return, ≥ 2 jumps, a zone or far inland; else TELEPORT (track kept) or POSITION_OUTLIER (one bad fix)"},
+				{"Zone", "jump ends of ≥ " + num(float64(ifCfg.ZoneMinVessels)) + " vessels within " + num(ifCfg.ZoneRadiusM/1000) + " km in " + num(ifCfg.ZoneWindow.Hours()) + " h, or of ≥ " + num(float64(ifCfg.ZoneInlandVessels)) + " vessels ≥ " + num(ifCfg.InlandM/1000) + " km inland"},
 			},
 		},
 		{

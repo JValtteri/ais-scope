@@ -295,8 +295,16 @@ func (t *Interference) Observe(f core.Fix) (spoofed bool, out []core.Anomaly) {
 			if dt > 0 {
 				kn = core.Knots(d / dt.Seconds())
 			}
+			// A reference older than the jump gap (a zone fix long after
+			// the vessel's last plausible one, e.g. after a 24 h episode
+			// ended in the zone) does not date the episode: starting it
+			// there would end it on its next fix, once per fix.
+			start := v.plausible.ts
+			if dt > t.cfg.JumpMaxGap {
+				start = f.EventTS
+			}
 			v.ep = &ifEpisode{
-				start: v.plausible.ts, opened: f.EventTS, from: v.plausible, to: p,
+				start: start, opened: f.EventTS, from: v.plausible, to: p,
 				firstJumpM: d, maxKn: kn,
 			}
 		}
