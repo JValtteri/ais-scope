@@ -62,6 +62,9 @@ func (b *Buffer) liveFindingsLocked(f core.Fix, batchFindings []core.Anomaly) []
 		case detector.AnchorDropCode:
 			for _, old := range b.hires.supersededStops(a, oldest) {
 				b.retractAnomalyLocked(old)
+				b.persist.queued.relabel = append(b.persist.queued.relabel, flagRelabel{
+					mmsi: old.MMSI, oldCode: old.Code, newCode: a.Code,
+					from: old.StartedAt, until: f.EventTS})
 			}
 		}
 	}

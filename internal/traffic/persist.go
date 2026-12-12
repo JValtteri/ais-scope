@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"ais-scope/internal/core"
 )
@@ -23,10 +24,20 @@ type persistBatch struct {
 	// retract holds the keys of findings to delete after the write: ones a
 	// later finding superseded (detector.Supersedes).
 	retract []core.Anomaly
+	// relabel holds the stored flag codes to rewrite after a retraction.
+	relabel []flagRelabel
+}
+
+// flagRelabel renames oldCode to newCode in the stored flag signatures of a
+// vessel's positions between from and until.
+type flagRelabel struct {
+	mmsi             int64
+	oldCode, newCode string
+	from, until      time.Time
 }
 
 func (p persistBatch) empty() bool {
-	return len(p.fixes) == 0 && len(p.anomalies) == 0 && len(p.retract) == 0
+	return len(p.fixes) == 0 && len(p.anomalies) == 0 && len(p.retract) == 0 && len(p.relabel) == 0
 }
 
 // persistState holds flagged traffic decided under Buffer.mu but not yet
@@ -153,6 +164,19 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 	if len(batch.fixes) > 0 || len(batch.anomalies) > 0 {
 		err = write(ctx, batch.fixes, batch.anomalies)
 	}
+	if err == nil {
+		for i, r := range batch.relabel {
+			if rerr := b.store.RelabelFlagCode(ctx, r.mmsi, r.oldCode, r.newCode, r.from, r.until); rerr != nil {
+				b.mu.Lock()
+				b.persist.inflight = persistBatch{}
+				b.persist.queued.retract = append(batch.retract, b.persist.queued.retract...)
+				b.persist.queued.relabel = append(batch.relabel[i:], b.persist.queued.relabel...)
+				b.mu.Unlock()
+				return fmt.Errorf("relabel superseded flags: %w", rerr)
+			}
+		}
+		batch.relabel = nil
+	}
 	if err == nil && len(batch.retract) > 0 {
 		if _, derr := b.store.DeleteAnomalies(ctx, batch.retract); derr != nil {
 			// The rows are written; only the deletes are retried.
@@ -175,6 +199,7 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 		fixes:     append(batch.fixes, newer.fixes...),
 		anomalies: append(batch.anomalies, newer.anomalies...),
 		retract:   append(batch.retract, newer.retract...),
+		relabel:   append(batch.relabel, newer.relabel...),
 	}
 	if n := len(b.persist.queued.fixes) - maxUnsavedFixes; n > 0 {
 		b.log.Printf("persist queue full: dropping %d unsaved flagged fixes", n)

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -719,6 +720,66 @@ WHERE mmsi=? AND code=? AND detector_version=? AND started_at=? AND ended_at=?`)
 	}
 	s.addCounts(0, -deleted)
 	return deleted, nil
+}
+
+// RelabelFlagCode swaps one detector code for another in the flag signature
+// of a vessel's stored positions with event_ts in [from, until]. The live
+// buffer uses it when a later finding supersedes an emitted one, so no stored
+// flag names a finding that was retracted. The signature stays sorted and
+// without duplicates.
+func (s *Store) RelabelFlagCode(ctx context.Context, mmsi int64, oldCode, newCode string, from, until time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"position", "latest_position"} {
+		rows, err := tx.QueryContext(ctx,
+			"SELECT event_ts, flag_code FROM "+table+" WHERE mmsi=? AND event_ts>=? AND event_ts<=? AND flag_code<>''",
+			mmsi, from.UnixMilli(), until.UnixMilli())
+		if err != nil {
+			return err
+		}
+		type change struct {
+			ts   int64
+			code string
+		}
+		var changes []change
+		for rows.Next() {
+			var ts int64
+			var code string
+			if err := rows.Scan(&ts, &code); err != nil {
+				rows.Close()
+				return err
+			}
+			parts := strings.Split(code, ",")
+			if !slices.Contains(parts, oldCode) {
+				continue
+			}
+			set := map[string]bool{newCode: true}
+			for _, p := range parts {
+				if p != oldCode {
+					set[p] = true
+				}
+			}
+			out := make([]string, 0, len(set))
+			for p := range set {
+				out = append(out, p)
+			}
+			sort.Strings(out)
+			changes = append(changes, change{ts, strings.Join(out, ",")})
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, c := range changes {
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE "+table+" SET flag_code=? WHERE mmsi=? AND event_ts=?", c.code, mmsi, c.ts); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // FlagCodeUpdate refreshes the flag signature stored alongside a position.

@@ -8,23 +8,25 @@ import (
 )
 
 // baseRate is the prior rate of each finding code, in findings per
-// vessel-hour. Gap rarity cannot yet be fitted from stored history (too few
-// events), so these are priors; Significance maps them through -log10.
+// vessel-hour. ANCHOR_DROP, INTERFERENCE_EPISODE, MOTION_SPEED_MISMATCH and
+// LAND_CROSSING are fitted from the reference-DB dry-run (see
+// ANOMALY_DETECTION.md 6.5). The rest, gaps included, have too few events
+// and stay priors; Significance maps them through -log10.
 var baseRate = map[string]float64{
 	"INTERFERENCE_ZONE":             1e-2,
-	"INTERFERENCE_EPISODE":          3e-3,
+	"INTERFERENCE_EPISODE":          8e-3,
 	"POSITION_OUTLIER":              3e-3,
 	"TELEPORT":                      1e-3,
 	"SPEED_SPIKE":                   1e-3,
 	"SPEED_DROP":                    1e-3,
 	"SPEED_INCONSISTENT_WITH_TRACK": 2e-3,
-	"MOTION_SPEED_MISMATCH":         2e-3,
+	"MOTION_SPEED_MISMATCH":         4e-3,
 	"MOTION_DIRECTION_MISMATCH":     2e-3,
 	"GAP_AT_BERTH":                  5e-3,
 	"HEADING_OFFSET_PERSISTENT":     2e-3,
 	"SIDESLIP":                      3e-4,
-	"ANCHOR_DROP":                   3e-4,
-	"LAND_CROSSING":                 3e-4,
+	"ANCHOR_DROP":                   1e-2,
+	"LAND_CROSSING":                 3e-3,
 	"IMO_INVALID":                   1e-3,
 	"MID_MISMATCH":                  1e-3,
 	"DIMENSIONS_CHANGED":            1e-3,

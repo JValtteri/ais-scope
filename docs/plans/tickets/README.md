@@ -15,7 +15,7 @@ resumes" first: never run `reevaluate` on `data/ais-scope.db`; work on a copy.
 | 08 | [Rarity-based significance](08-significance.md) | `internal/detector`, `internal/api` | 07 preferred | medium | done |
 | 09 | [Pi latency: `/map/flags` and replay frames](09-pi-latency.md) | `internal/api`, `internal/traffic` | 02, 03 | medium | done |
 | 10 | [Small UI leftovers](10-ui-leftovers.md) | `web/` | — | low | done |
-| 11 | [Final pass (step 9)](11-final-pass.md) | all | everything else | last | open |
+| 11 | [Final pass (step 9)](11-final-pass.md) | all | everything else | last | done |
 | 12 | [On-Pi measurements (needs shell on the Pi)](12-pi-measure.md) | ops | — | user | open |
 
 Closing a ticket: add `**Status: done**` (with commit refs) under its title

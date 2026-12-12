@@ -39,3 +39,13 @@ func TestSignificanceGapSubkindRarity(t *testing.T) {
 		t.Fatalf("unreachable %.3f should be rarer than late %.3f", unreachable, late)
 	}
 }
+
+// The reference DB has 91 ANCHOR_DROP over 9,347 vessel-hours (about 1e-2),
+// far more often than SIDESLIP, whose prior stays at 3e-4.
+func TestSignificanceFittedAnchorDropRateIsCommon(t *testing.T) {
+	anchor := sigOf("ANCHOR_DROP", `{}`, 0.8)
+	sideslip := sigOf("SIDESLIP", `{}`, 0.8)
+	if anchor >= sideslip {
+		t.Fatalf("common anchor drop %.3f should rank below sideslip %.3f", anchor, sideslip)
+	}
+}
