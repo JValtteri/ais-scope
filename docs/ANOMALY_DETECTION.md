@@ -302,13 +302,20 @@ card may say "AIS gap" and explain coverage.
 
 ### 5.3 `speed_change` — sharp speed change while underway
 
-**Question:** did reported SOG change faster than this vessel type can physically
-accelerate or decelerate?
+**Question:** did reported SOG change faster than this vessel can physically
+accelerate or decelerate under its own power?
 
 **Preprocessing:** median-filter SOG with a 5-sample window to remove single-sample
 glitches; drop sentinel values.
 
-**Type limits (`a_max`, kn/min):**
+**Speed-change limit (`a_max`, kn/min), `speed_change-v0.2`:** with a known length
+`L` (AIS dimensions, metres), `a_max = clamp(330 / L, 0.75, 6)`. Stopping distance
+scales with size: a 330 m VLCC sheds about 1 kn/min in a crash stop, a 100 m coaster
+about 3.3. Without a length the type limit applies. Live, the traffic buffer keeps
+each tracked vessel's type and length from the metadata polls (restored from the
+store on restart); re-evaluation reads them from the store.
+
+**Type limits (fallback without a length):**
 
 | Group | Limit |
 |---|---|
@@ -330,7 +337,13 @@ flag if Δsog ≥ threshold
     and sog_before > 2 kn                       # was making way, so a stop is real
     and not inside a port/anchorage polygon     # exclude berthing and anchoring
     and ROT < 20 °/min at the transition
+    and (a rise, or no fix in the after-window reports nav status 1)
 ```
+
+A drop into a stop that the vessel reports as "at anchor" is left to
+`anchor_drop` (5.3a), so one event is not reported twice. A 10 kn → 1.5 kn anchor
+drop of a 120 m ship (8.5 kn in 5 min) stays below this trigger (12 kn); it is the
+anchor-drop rule that catches it.
 
 **Corroboration:** compute the same change from positions (displacement over the
 window). If the track shows it, the change is physically real: `corroborated=true`.
@@ -355,6 +368,56 @@ side; −0.25 if ROT is high or the vessel is in a port; cap 0.9.
 (kn/min), type limit, ROT, corroborated flag, distance covered.
 
 **UI summary:** "Speed 14.2 → 3.1 kn in 2 min (5.6 kn/min; cargo limit ~2)."
+
+---
+
+### 5.3a `anchor_drop` — anchor dropped while underway
+
+**Question:** did the vessel stop abruptly in open water and then behave like a ship
+at anchor? This is the user's priority 2 (`anchor_drop-v0.1`, plan step 4, finding
+A5). It runs live on the high-resolution ring; stored history (10-min fixes) cannot
+show it, so `ANCHOR_DROP` is one of `replay.KeptCodes`.
+
+**Preprocessing:** a *trailing* 3-sample median of SOG (`trailingMedianSOG`). It
+never looks ahead, so every value the rule uses at a fix depends only on that fix
+and earlier ones, and a live window decides the finding on the same fix as a full
+re-run.
+
+**Rule**, for each stop `s` (the first fix whose filtered SOG falls below 2 kn):
+
+```
+cruise   = highest 5-min median SOG in the 20 min before s   ≥ 5 kn
+u        = last fix before s with SOG ≥ 0.8 × cruise, at most 15 min before s
+decel    = (sog_u − sog_s) / (t_s − t_u)                     kn/min
+ratio    = decel / a_max                                     ≥ 0.4  (a_max as in 5.3)
+underway before u: no majority of nav status 1/5/6 in the 5 min before u
+s outside the port/anchorage mask and ≥ 5 km from the nearest harbour
+stopped: median SOG of s.. < 2 kn over ≥ 3 fixes, none ≥ 3 kn (else under way again)
+corroborated within 30 min of s by
+    nav status 1 (at anchor) on any fix, or
+    the heading swinging ≥ 30° (to the wind or current)
+```
+
+The finding runs from `u` to the deciding fix: the first fix at which the stop is
+confirmed and corroborated. Without corroboration nothing is reported. Routine
+arrival at an anchorage sheds speed over 15–30 min (≈ 0.4 kn/min, a fifth of a
+180 m ship's ability), so it fails the deceleration ratio; the
+`noise-anchorage-arrival` fixture holds this.
+
+**Severity:** `0.55 + 0.25 × clamp((ratio − 0.4) / 1.1, 0, 1)`, +0.10 when both nav
+status and a swing corroborate (only when both arrive on the same fix), cap 0.9.
+Step 7 replaces this with rarity-based significance.
+
+**Confidence:** 0.6; +0.1 for nav status, +0.05 for a swing alone, +0.2 for both.
+
+**Evidence:** `cruise_sog_kn`, `sog_before_kn`, `sog_after_kn`, `drop_duration_min`,
+`deceleration_kn_min`, `decel_limit_kn_min`, `decel_ratio`, `nav_status_anchor`,
+`heading_swing_deg`, `corroboration` (`nav_status`, `heading_swing`,
+`nav_status_and_heading_swing`), `stopped_at`, `harbour_distance_m`, `length_m`,
+`ship_type`.
+
+**UI summary:** "Stopped from 10.0 to 1.5 kn in 4 min away from harbour (77% of the
+vessel's stopping ability), then reported at anchor."
 
 ---
 
@@ -652,7 +715,8 @@ or "accident" in the primary label.
 |---|---|---|---|---|
 | `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
 | `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `TELEPORT`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) with > 1.5 kn speed delta; > 50 kn becomes teleport | 0.3–0.95 |
-| `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ type acceleration × 5 min | 0.21–0.65 |
+| `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ min(12 kn, a_max × 5 min), a_max by length or type | 0.21–0.65 |
+| `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
 | `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading | ≥ 30° for ≥ 10 min | 0.35–0.95 |
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
 | `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |

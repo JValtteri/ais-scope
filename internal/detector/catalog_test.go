@@ -8,7 +8,7 @@ import (
 func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 	items := Catalog()
 	want := []string{
-		TeleportDetector, "dark_gap", "speed_change", "sideslip",
+		TeleportDetector, "dark_gap", "speed_change", AnchorDropDetector, "sideslip",
 		"motion_inconsistent", "land", "identity", "correlated_jumps",
 		"suspected_collision", EncounterDetector,
 	}

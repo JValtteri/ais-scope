@@ -31,11 +31,12 @@ const (
 
 // EvaluateLive runs the per-vessel detectors over a live window that ends
 // with the newest fix. window is the vessel's ring (oldest first, at most
-// LiveWindowFixes plus the new fix). Speed change and sideslip use all of
-// it; the other detectors use the newest LiveShortFixes. base is the
-// vessel's long heading-offset statistic, which sideslip uses to suppress a
-// constant compass or installation offset (finding A4).
-func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline) []core.Anomaly {
+// LiveWindowFixes plus the new fix). Speed change, anchor drop and sideslip
+// use all of it; the other detectors use the newest LiveShortFixes. base is
+// the vessel's long heading-offset statistic, which sideslip uses to
+// suppress a constant compass or installation offset (finding A4). class is the
+// vessel's type and length, which speed change and anchor drop scale with.
+func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class VesselClass) []core.Anomaly {
 	short := window
 	if len(short) > LiveShortFixes {
 		short = short[len(short)-LiveShortFixes:]
@@ -43,7 +44,8 @@ func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline) []core.Anoma
 	out := []core.Anomaly{}
 	out = append(out, s.Teleport.Evaluate(short)...)
 	out = append(out, s.DarkGap.Evaluate(short)...)
-	out = append(out, s.SpeedChange.Evaluate(window)...)
+	out = append(out, s.SpeedChange.EvaluateClass(window, class)...)
+	out = append(out, s.AnchorDrop.EvaluateClass(window, class)...)
 	out = append(out, s.Sideslip.EvaluateWithBaseline(window, base)...)
 	out = append(out, s.Motion.Evaluate(short)...)
 	out = append(out, s.Identity.Evaluate(short)...)

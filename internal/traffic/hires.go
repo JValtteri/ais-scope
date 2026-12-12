@@ -76,11 +76,31 @@ type hiresTrack struct {
 
 type hiresStore struct {
 	tracks map[int64]*hiresTrack
-	bytes  int64
-	fixes  int
+	// classes is each tracked vessel's type and length from the metadata
+	// polls, which speed change and anchor drop scale their limits with.
+	classes map[int64]detector.VesselClass
+	bytes   int64
+	fixes   int
 }
 
-func newHires() *hiresStore { return &hiresStore{tracks: map[int64]*hiresTrack{}} }
+// hiresClassBytes approximates one classes entry (map slot, key, value and
+// the ship type it points to).
+const hiresClassBytes = 64
+
+func newHires() *hiresStore {
+	return &hiresStore{tracks: map[int64]*hiresTrack{}, classes: map[int64]detector.VesselClass{}}
+}
+
+// setClass records a vessel's class from its metadata.
+func (h *hiresStore) setClass(v core.Vessel) {
+	if _, ok := h.classes[v.MMSI]; !ok {
+		h.bytes += hiresClassBytes
+	}
+	h.classes[v.MMSI] = detector.ClassOf(v)
+}
+
+// class returns a vessel's class, or the zero (unknown) class.
+func (h *hiresStore) class(mmsi int64) detector.VesselClass { return h.classes[mmsi] }
 
 func (t *hiresTrack) footprint() int64 {
 	n := int64(hiresTrackOverhead) + t.fixes.Bytes() + int64(cap(t.extra))*hiresExtraBytes +
@@ -185,6 +205,10 @@ func (h *hiresStore) drop(mmsi int64) {
 	h.bytes -= t.bytes
 	h.fixes -= t.fixes.Len()
 	delete(h.tracks, mmsi)
+	if _, ok := h.classes[mmsi]; ok {
+		h.bytes -= hiresClassBytes
+		delete(h.classes, mmsi)
+	}
 }
 
 // window returns the vessel's ring decoded, oldest first, followed by f. f

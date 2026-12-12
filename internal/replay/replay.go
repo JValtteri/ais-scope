@@ -166,7 +166,7 @@ func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.V
 	set := detector.NewDefaultSet()
 	findings := []core.Anomaly{}
 	for i, mmsi := range ids {
-		findings = append(findings, set.Evaluate(tracks[mmsi])...)
+		findings = append(findings, set.EvaluateClass(tracks[mmsi], detector.ClassOf(vessels[mmsi]))...)
 		if report != nil {
 			report(Progress{Done: i + 1, Total: len(ids), Fixes: totalFixes, Elapsed: time.Since(start)})
 		}

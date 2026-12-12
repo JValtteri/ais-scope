@@ -1,0 +1,21 @@
+{
+  "name": "noise-anchorage-arrival",
+  "kind": "noise",
+  "plan": "Noise: routine arrival at an open-water anchorage. Plan step 4 (anchor drop).",
+  "description": "A 180 m tanker arrives at an anchorage off Porkkala that is not in the harbour list. It slows from 11 kn to a stop over 25 min, as ships do, reports nav status 1 and swings to the wind.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000251, "name": "ANCHORAGE TANKER", "ship_type": 80, "length_m": 180,
+     "lat": 59.85, "lon": 23.9,
+     "legs": [
+       {"min": 30, "sog": 11, "cog": 80, "nav": 0},
+       {"min": 25, "sog": 11, "sog_to": 0.5, "cog": 80},
+       {"min": 15, "sog": 0.3, "cog": 200, "hdg": 80, "hdg_to": 200, "nav": 1},
+       {"min": 30, "sog": 0.2, "cog": 200, "hdg": 200}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "slowing over 25 min (0.4 kn/min, a fifth of a 180 m ship's stopping ability) is a routine anchorage arrival, not an anchor drop"}
+  ]
+}

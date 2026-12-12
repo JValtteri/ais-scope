@@ -123,7 +123,7 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 			}
 			heading[f.MMSI].Add(f)
 			base := heading[f.MMSI].Baseline(f.EventTS)
-			for _, a := range append(set.EvaluateLive(w, base), byMMSI[f.MMSI]...) {
+			for _, a := range append(set.EvaluateLive(w, base, detector.ClassOf(vessels[f.MMSI])), byMMSI[f.MMSI]...) {
 				keep := a.EndedAt.Equal(f.EventTS)
 				if detector.DecidedLate(a) {
 					key := [3]int64{a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), 0}

@@ -254,3 +254,65 @@ func TestEvidenceWindowStoresBothVesselsAtFullResolution(t *testing.T) {
 		t.Fatalf("flagged fix = %+v, err %v", stored, err)
 	}
 }
+
+// TestAnchorDropUsesVesselClassLive runs the priority-anchor-drop fixture
+// through the real buffer. Its metadata arrives once, with the first poll;
+// the buffer must remember the vessel's class for the per-vessel detectors,
+// emit one ANCHOR_DROP, and restore the class after a restart.
+func TestAnchorDropUsesVesselClassLive(t *testing.T) {
+	fixtures, err := scenario.Load("../detector/testdata/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tracks map[int64][]core.Fix
+	var vessels map[int64]core.Vessel
+	for _, f := range fixtures {
+		if f.Name == "priority-anchor-drop" {
+			tracks, vessels = f.Tracks()
+		}
+	}
+	if tracks == nil {
+		t.Fatal("fixture priority-anchor-drop not found")
+	}
+	fixes := []core.Fix{}
+	meta := []core.Vessel{}
+	for mmsi, track := range tracks {
+		fixes = append(fixes, track...)
+		meta = append(meta, vessels[mmsi])
+	}
+	sortFixes(fixes)
+	ctx := context.Background()
+	st := openTestStore(t)
+	b := New(st, DefaultConfig())
+	if _, err := b.Ingest(ctx, fixes[:1], meta, fixes[0].EventTS); err != nil {
+		t.Fatal(err)
+	}
+	ingestByPoll(t, b, fixes[1:])
+	mmsi := fixes[0].MMSI
+	if c := b.hires.class(mmsi); c.LengthM != 120 || c.ShipType == nil || *c.ShipType != 70 {
+		t.Fatalf("class = %+v, want 120 m type 70", c)
+	}
+	all, err := b.Anomalies(ctx, time.Time{}, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drops := 0
+	for _, a := range all {
+		if a.Code == detector.AnchorDropCode {
+			drops++
+		}
+	}
+	if drops != 1 {
+		t.Fatalf("%d ANCHOR_DROP findings, want 1: %+v", drops, all)
+	}
+	if _, err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(ctx, st, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := reloaded.hires.class(mmsi); c.LengthM != 120 {
+		t.Fatalf("class after restart = %+v, want 120 m", c)
+	}
+}

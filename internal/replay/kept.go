@@ -16,6 +16,8 @@ import (
 //   - ENCOUNTER: resamples only across fix gaps of at most 5 min.
 //   - SPEED_DROP, SPEED_SPIKE, SPEED_INCONSISTENT_WITH_TRACK: at least 3
 //     fixes within 5 min.
+//   - ANCHOR_DROP: a stop within 15 min, then 3 fixes and corroboration
+//     within 30 min.
 //   - SIDESLIP, HEADING_OFFSET_PERSISTENT: at least 5 fixes within 10 min.
 //   - MOTION_SPEED_MISMATCH, MOTION_DIRECTION_MISMATCH: at least 5 fixes
 //     within 10 min, no gap over 2 min.
@@ -33,6 +35,7 @@ var KeptCodes = []string{
 	"SPEED_DROP",
 	"SPEED_SPIKE",
 	"SPEED_INCONSISTENT_WITH_TRACK",
+	"ANCHOR_DROP",
 	"SIDESLIP",
 	"HEADING_OFFSET_PERSISTENT",
 	"MOTION_SPEED_MISMATCH",

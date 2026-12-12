@@ -10,7 +10,7 @@ import (
 
 const (
 	SpeedChangeDetector = "speed_change"
-	SpeedChangeVersion  = "speed_change-v0.1"
+	SpeedChangeVersion  = "speed_change-v0.2"
 )
 
 // SpeedChangeConfig controls the sharp speed-change detector. The type limit
@@ -56,8 +56,21 @@ func (d *SpeedChange) WithShipType(code *int) *SpeedChange { d.shipType = code; 
 
 func (d *SpeedChange) WithPort(fn PortFunc) *SpeedChange { d.port = fn; return d }
 
-// Evaluate compares median-filtered SOG before and after each candidate fix.
+// Evaluate is EvaluateClass for a vessel of unknown class (or the type set
+// with WithShipType).
 func (d *SpeedChange) Evaluate(fixes []core.Fix) []core.Anomaly {
+	return d.EvaluateClass(fixes, VesselClass{})
+}
+
+// EvaluateClass compares median-filtered SOG before and after each candidate
+// fix. The trigger is a change larger than the vessel can make in Window
+// under its own power (speedChangeLimitKnMin: by length where known, else by
+// type), capped at MaxDeltaKn. A drop into a stop that the vessel reports as
+// at anchor (nav status 1) is left to AnchorDrop.
+func (d *SpeedChange) EvaluateClass(fixes []core.Fix, class VesselClass) []core.Anomaly {
+	if class.ShipType == nil {
+		class.ShipType = d.shipType
+	}
 	tr := sortedFixes(fixes)
 	if len(tr) < 2*d.cfg.MinSamples {
 		return []core.Anomaly{}
@@ -79,7 +92,7 @@ func (d *SpeedChange) Evaluate(fixes []core.Fix) []core.Anomaly {
 		}
 		sogBefore, sogAfter := median(before.values), median(after.values)
 		delta := math.Abs(sogAfter - sogBefore)
-		limit := accelLimitKnMin(d.shipType)
+		limit := speedChangeLimitKnMin(class)
 		threshold := math.Min(d.cfg.MaxDeltaKn, limit*5)
 		if threshold <= 0 || delta < threshold || sogBefore <= d.cfg.MinSOGBeforeKn {
 			continue
@@ -106,6 +119,8 @@ func (d *SpeedChange) Evaluate(fixes []core.Fix) []core.Anomaly {
 		code := "SPEED_DROP"
 		if sogAfter > sogBefore {
 			code = "SPEED_SPIKE"
+		} else if after.anchored {
+			continue // an anchor drop, judged by AnchorDrop
 		}
 		ratio := delta / threshold
 		base := 0.35 + 0.30*math.Min(1, (ratio-1)/2)
@@ -150,9 +165,10 @@ func (d *SpeedChange) Evaluate(fixes []core.Fix) []core.Anomaly {
 }
 
 type sogWindow struct {
-	values []float64
-	first  core.Fix
-	last   core.Fix
+	values   []float64
+	first    core.Fix
+	last     core.Fix
+	anchored bool // a fix reports nav status 1 (at anchor)
 }
 
 func windowBefore(tr []core.Fix, filtered []float64, i int, window time.Duration, max int) sogWindow {
@@ -189,6 +205,9 @@ func windowAfter(tr []core.Fix, filtered []float64, i int, window time.Duration,
 			out.first = tr[j]
 		}
 		out.last = tr[j]
+		if tr[j].NavStatus != nil && *tr[j].NavStatus == 1 {
+			out.anchored = true
+		}
 	}
 	return out
 }

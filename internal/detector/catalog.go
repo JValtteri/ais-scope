@@ -34,6 +34,7 @@ type Band struct {
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
 	gapCfg := DefaultDarkGapConfig()
+	adCfg := DefaultAnchorDropConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -71,12 +72,27 @@ func Catalog() []Category {
 			Name:    "Sharp speed change",
 			Codes:   []string{"SPEED_SPIKE", "SPEED_DROP", "SPEED_INCONSISTENT_WITH_TRACK"},
 			Status:  "active",
-			Summary: "Compares median SOG before and after a point against what the ship type can physically accelerate to.",
+			Summary: "Compares median SOG before and after a point against what the vessel can physically change speed by under its own power.",
 			Thresholds: []Threshold{
 				{"Window", "5 min before/after, median of 5 samples"},
-				{"Trigger", "ΔSOG ≥ min(12 kn, acceleration limit × 5)"},
+				{"Trigger", "ΔSOG ≥ min(12 kn, speed-change limit × 5)"},
+				{"Speed-change limit", "330 / length kn/min, clamped to 0.75–6; without a length by type"},
 				{"Type limits", "tanker 1.5, cargo 2.0, passenger 5.0, high-speed 8.0, tug 6.0, fishing 4.0, other 4.0 kn/min"},
-				{"Guards", "SOG > 2 kn before; ROT < 20°/min; outside ports"},
+				{"Guards", "SOG > 2 kn before; ROT < 20°/min; outside ports; a drop into nav status 1 is left to anchor drop"},
+			},
+		},
+		{
+			ID:      AnchorDropDetector,
+			Name:    "Anchor dropped while underway",
+			Codes:   []string{AnchorDropCode},
+			Status:  "active",
+			Summary: "A sudden stop in open water that the vessel then confirms as anchoring: it reports being at anchor or its heading swings to the wind or current.",
+			Thresholds: []Threshold{
+				{"Cruising", "highest 5-min median SOG in the 20 min before ≥ " + num(adCfg.MinCruiseSOGKn) + " kn"},
+				{"Stop", "from 80% of cruising speed to < " + num(adCfg.MaxStopSOGKn) + " kn within 15 min, then 3 fixes below it"},
+				{"Deceleration", "≥ " + num(adCfg.MinDecelRatio*100) + "% of the vessel's speed-change limit (330 / length kn/min, or by type)"},
+				{"Corroboration", "nav status 1, or heading swing ≥ " + num(adCfg.MinSwingDeg) + "°, within 30 min of the stop"},
+				{"Harbour distance", "≥ " + num(adCfg.MinHarbourDistM) + " m, outside port/anchorage mask"},
 			},
 		},
 		{

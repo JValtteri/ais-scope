@@ -241,6 +241,14 @@ func (b *Buffer) Load(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load anomalies: %w", err)
 	}
+	ids := make([]any, 0, len(byMMSI))
+	for mmsi := range byMMSI {
+		ids = append(ids, mmsi)
+	}
+	metadata, err := b.store.VesselsByMMSI(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("load vessel metadata: %w", err)
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -309,7 +317,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 		b.savedCode[mmsi] = last.FlagCode
 		b.savedAt[mmsi] = last.EventTS
 	}
-	b.seedLocked(byMMSI)
+	b.seedLocked(byMMSI, metadata)
 	b.enforceLimitLocked()
 	b.enforceTrackLimitLocked()
 
@@ -339,6 +347,7 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		}
 		result.Vessels = n
 	}
+	b.recordClasses(fixes, vessels)
 	batchFindings := b.runBatch(fixes, vessels)
 	byMMSI := map[int64][]core.Anomaly{}
 	for _, a := range batchFindings {
@@ -388,6 +397,25 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	return result, nil
 }
 
+// recordClasses keeps the type and length of every vessel that is tracked
+// or reports in this snapshot, for the per-vessel detectors.
+func (b *Buffer) recordClasses(fixes []core.Fix, vessels []core.Vessel) {
+	if len(vessels) == 0 {
+		return
+	}
+	reporting := make(map[int64]bool, len(fixes))
+	for _, f := range fixes {
+		reporting[f.MMSI] = true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, v := range vessels {
+		if _, tracked := b.hires.tracks[v.MMSI]; tracked || reporting[v.MMSI] {
+			b.hires.setClass(v)
+		}
+	}
+}
+
 // runBatch evaluates cross-vessel detectors over the snapshot plus the raw
 // per-vessel windows already in RAM. Findings are aligned with the newest fix
 // for each MMSI so the normal incident and sampling rules still apply.
@@ -408,6 +436,19 @@ func (b *Buffer) runBatch(fixes []core.Fix, vessels []core.Vessel) []core.Anomal
 		tracks[f.MMSI] = append(tracks[f.MMSI], f)
 	}
 	metadata := map[int64]core.Vessel{}
+	b.mu.RLock()
+	for mmsi := range tracks {
+		// Vessels missing from this poll's metadata keep their last known
+		// type and length (the encounter rule needs the type).
+		if c := b.hires.class(mmsi); c.ShipType != nil || c.LengthM > 0 {
+			v := core.Vessel{MMSI: mmsi, ShipType: c.ShipType}
+			if c.LengthM > 0 {
+				v.LengthM = core.Ptr(c.LengthM)
+			}
+			metadata[mmsi] = v
+		}
+	}
+	b.mu.RUnlock()
 	for _, v := range vessels {
 		metadata[v.MMSI] = v
 	}

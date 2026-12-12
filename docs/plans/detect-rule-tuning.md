@@ -191,7 +191,7 @@ ferries leaving coverage) must rank low.
 | priority-interdiction | one ENCOUNTER | S step 4 | S step 4 |
 | | kind = interdiction | S step 4 | S step 4 |
 | | no SUSPECTED_COLLISION | S step 4 | S step 4 (failed once step 3 fixed A7) |
-| priority-anchor-drop | one SPEED_DROP/ANCHOR_DROP | S step 4 | S step 4 |
+| priority-anchor-drop | one ANCHOR_DROP (step 4), no SPEED_DROP | P | P |
 | | no SIDESLIP at anchor | P | P |
 | priority-anchor-drag | SIDESLIP fires | P | P |
 | | one finding per drag | S step 4 (7 now) | S step 4 (7 now) |
@@ -372,6 +372,23 @@ rules removes them again.
 A real run on a throwaway copy kept the 8 kept-code rows byte for byte. A
 second run was a no-op: 244 rows, 0 flag-code updates. Runtime on the
 reference DB is about 9 s.
+
+## Step 4 status: priority detectors (in progress)
+
+- **Anchor drop: done.** New detector `anchor_drop` (code `ANCHOR_DROP`,
+  `anchor_drop-v0.1`, in `PriorityCodes` and `KeptCodes`). Rule: cruise
+  ≥ 5 kn, then to < 2 kn within 15 min at ≥ 40% of the vessel's
+  speed-change limit (330/length kn/min, else by type), ≥ 5 km from
+  harbour, confirmed by 3 stopped fixes and corroborated within 30 min by
+  nav status 1 or a ≥ 30° heading swing. Causal (trailing-median SOG), so
+  live decides it once on the deciding fix. `speed_change-v0.2` uses the
+  same length-based limit and leaves drops into nav status 1 to it.
+  Per-vessel detectors now get a `detector.VesselClass`; `traffic` keeps
+  each tracked vessel's type/length from the metadata polls (restored in
+  `Load`) and also fills missing batch metadata from it. New noise fixture
+  `noise-anchorage-arrival` (25-min slow-down) must stay quiet.
+- Sideslip/drag episodes, rendezvous vs interdiction, collision
+  controlled-approach suppression: not started.
 
 ## Targets
 
