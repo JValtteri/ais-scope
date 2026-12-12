@@ -1,0 +1,33 @@
+{
+  "name": "priority-rendezvous-long",
+  "kind": "priority",
+  "plan": "Priority 1: rendezvous. Ticket 01: a live ENCOUNTER re-fired every poll.",
+  "description": "Two cargo ships meet in open water south-east of Hanko and stay 50 m apart at about 1 kn for 90 min, then leave on different courses at 10 kn. Live, the pair window trails the newest fix, so the first close sample moves forward poll by poll; the encounter must still be reported once.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000121, "name": "RV CHARLIE", "ship_type": 70, "length_m": 90,
+     "lat": 59.6, "lon": 23.05,
+     "legs": [
+       {"min": 30, "to": {"lat": 59.6, "lon": 23.2}, "nav": 0},
+       {"min": 6, "sog": 9, "sog_to": 1, "cog": 90},
+       {"min": 90, "sog": 1, "cog": 90},
+       {"min": 5, "sog": 1, "sog_to": 10, "cog": 90},
+       {"min": 90, "sog": 10, "cog": 90}
+     ]},
+    {"mmsi": 230000122, "name": "RV DELTA", "ship_type": 70, "length_m": 85,
+     "lat": 59.66, "lon": 23.08,
+     "legs": [
+       {"min": 30, "to": {"lat": 59.60045, "lon": 23.2}, "nav": 0},
+       {"min": 6, "sog": 9, "sog_to": 1, "cog": 90},
+       {"min": 90, "sog": 1, "cog": 90},
+       {"min": 5, "sog": 1, "sog_to": 10, "cog": 90, "cog_to": 0},
+       {"min": 90, "sog": 10, "cog": 0}
+     ]}
+  ],
+  "expect": [
+    {"id": "encounter-once", "codes": ["ENCOUNTER"], "min": 1, "max": 1,
+     "why": "a 90 min rendezvous must produce exactly one pair finding, not one per poll"},
+    {"id": "not-collision", "codes": ["SUSPECTED_COLLISION"], "max": 0,
+     "why": "a controlled side-by-side meeting is not a collision"}
+  ]
+}

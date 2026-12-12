@@ -785,7 +785,7 @@ runs on the high-resolution ring (step 2) over the 2 h pair window plus the
 20 min approach window before it; re-evaluation covers each pair's whole history.
 Both tracks are resampled every 30 s; a fix gap over 5 min makes a sample unusable.
 
-**Rule (`encounter-v0.2`):**
+**Rule (`encounter-v0.3`):**
 
 ```
 close phase:  ≤ 100 m apart and both SOG < 5 kn, for ≥ 15 min
@@ -799,6 +799,14 @@ service craft (AIS 50–55) within 15 km of a harbour: excluded
 v0.1 also required both vessels below 5 kn until they were 500 m apart, so a
 meeting that ended with a normal departure at 10 kn was never reported. Only the
 close phase must be slow now.
+
+A pair is reported once per meeting: a candidate is dropped while an encounter
+already emitted for the pair ends (separation start + 45 min) at or after the
+candidate's close start. v0.2 deduped on the close start rounded to a minute.
+Live, the pair window trails the newest fix, so in a close phase longer than
+the window the first close sample moved forward on every poll and the same
+meeting was re-emitted about once a minute (Pi, 2026-12-12: 508 rows from 23
+pairs).
 
 **Kind** (evidence `kind`), read from the 20 min before the close phase:
 
