@@ -24,46 +24,26 @@ what is left, in the recommended order.
   `ENCOUNTER` re-fires every poll (ticket 01), and stale findings pin the
   DB at its size cap, so the Pi keeps only about 11 h of traffic (ticket 02).
 
-## Detection plan: left to do
+## Detection plan: done
 
-1. **Step 6 (interference once per transit): done.** See the plan's
-   "Step 6 status" section.
-   - Done before the split: land mask (`internal/detector/landraster.go`),
-     zone and per-vessel episode detection
-     (`internal/detector/interference.go`, codes `INTERFERENCE_ZONE` and
-     `INTERFERENCE_EPISODE`), and exclusion of spoofed fixes, both in
-     `reevaluate` and live (`internal/traffic/live.go`).
-   - a. Done (ticket 03): `regional` array in `/api/v1/map/flags`, zones
-     drawn in the UI.
-   - b. Done (ticket 05): `ANOMALY_DETECTION.md` §5.1a and catalog entries,
-     the report's `isJump` (now includes `INTERFERENCE_EPISODE`), the
-     plan's step 6 status.
-   - c. Done (ticket 04): `CORRELATED_POSITION_JUMPS` retired (ADR-029).
-   - d. Done (ticket 04): reseeding skips spoofed headings.
-   - e. Done (ticket 05): dry-run diff recorded in the plan. All sink
-     collisions are gone; long jumps collapsed only partly (sparse stored
-     history). It also found and fixed a per-fix episode re-report after
-     the 24 h limit.
-2. **Step 5: rework gaps as blackout-as-cover** (B4, B5, B8). This needs:
-   - a coverage mask generated from observed fixes and committed as GeoJSON
-     with its generator script;
-   - the harbour mask passed to DarkGap;
-   - a reachability corridor instead of dead reckoning;
-   - pre-gap SOG above v_max rejected;
-   - gaps that overlap ingest outages ignored;
-   - the gap codes merged into one.
+Steps 1 to 9 are implemented (tickets 01 to 11): the interference tracker
+(step 6), blackout-as-cover gaps (step 5, ticket 07), rarity-based
+significance (step 7, ticket 08; four rates fitted, see
+`ANOMALY_DETECTION.md` 6.5) and the final pass (step 9, ticket 11:
+`interference-v0.2`, dry-run recorded in the plan's "Step 9 status").
 
-   Un-skip the three gap noise fixtures (ferry, bad SOG, stationary). They
-   currently fail live. This is the biggest remaining noise source: about
-   58 of the 59 vessels in the UI's High priority tab are there only
-   because of gap codes.
-3. **Step 7: rarity-based significance** (B7). Compute
-   `significance = rarity × (1 − P(false positive))` on each anomaly and
-   expose it in the API. The UI already ranks by a numeric `significance`
-   field when present (`web/incident-priority.js`). Document the formula
-   in `ANOMALY_DETECTION.md`.
-4. **Step 9: final pass.** Bump the remaining detector versions, run the
-   dry-run on a DB copy, compare with the baseline, and update docs.
+## Still open
+
+1. **Ticket 12: on-Pi RSS, 24 h soak and I/O.** Needs a shell on the Pi.
+   See the last section.
+2. **Production Pi DB cleanup.** The user's decision. Procedures: ticket 01
+   (delete repeated live `ENCOUNTER` rows, SQL below) and ticket 02 (stale
+   findings pinning the DB at its size cap). Run them on a copy first.
+3. **Drop `incidents` from `/map/flags`.** The field is still served and is
+   redundant with the replay data.
+4. **Newest replay frame still on SQLite.** Every other frame is served from
+   RAM.
+5. **Persist queue missing from RAM accounting.**
 
 ## Known small issues
 
@@ -95,8 +75,6 @@ what is left, in the recommended order.
   About 16 are sink jumps slower than the 200 kn opening rule on sparse
   stored history, so the tracker misses them; the rest are straight lines
   across the coast over long gaps. See the plan's step 6 status.
-- `INTERFERENCE_EPISODE` has no UI family yet and lists under "Other"
-  (`web/incident-priority.js`).
 - Recommended next detection additions:
   - seabed cable/pipeline corridors, which would raise anchor-drag severity;
   - more harbours outside the Gulf of Finland.
@@ -110,10 +88,10 @@ what is left, in the recommended order.
   replace them.
 - The gap line colour has 2.15:1 contrast against water.
 - Replay frames: there is no delta encoding (about 35 % of entries repeat),
-  and the newest frame still uses the SQLite path. The incident window is
+  and the newest frame still uses the SQLite path (open item 4). The incident window is
   1 h, set as a Go constant in `internal/api/flagtrack.go`; it must match
   `INCIDENT_WINDOW_MS` in `web/track-sections.js`.
-- The persist queue isn't counted in RAM accounting. Size constants were
+- The persist queue isn't counted in RAM accounting (open item 5). Size constants were
   measured on amd64, so they overestimate on 32-bit ARM.
 
 ## Not yet done anywhere: measure on the Pi

@@ -46,7 +46,7 @@ import (
 // the same order, so they agree.
 const (
 	InterferenceDetector = "interference"
-	InterferenceVersion  = "interference-v0.1"
+	InterferenceVersion  = "interference-v0.2"
 )
 
 type InterferenceConfig struct {

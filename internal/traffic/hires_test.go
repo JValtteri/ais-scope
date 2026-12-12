@@ -440,6 +440,22 @@ func TestLateAnchorStatusGivesOneStopFindingLive(t *testing.T) {
 	if codes := stopCodes(stored); len(codes) != 1 || codes[0] != detector.AnchorDropCode {
 		t.Fatalf("stored stop findings = %v, want [ANCHOR_DROP]", codes)
 	}
+	// The position row that carried the retracted SPEED_DROP flag is
+	// relabelled too, so no stored flag names a finding that is gone.
+	flags := map[string]int{}
+	if _, err := st.EachTrack(ctx, 1<<20, func(_ int64, fx []core.Fix) error {
+		for _, f := range fx {
+			if f.FlagCode != "" {
+				flags[f.FlagCode]++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if flags["SPEED_DROP"] != 0 || flags[detector.AnchorDropCode] == 0 {
+		t.Fatalf("stored flag codes = %v, want ANCHOR_DROP and no SPEED_DROP", flags)
+	}
 }
 
 // TestReseedSkipsSpoofedHeadings restarts the buffer on a track whose middle

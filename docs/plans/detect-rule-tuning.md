@@ -460,7 +460,7 @@ controlled-approach rule cannot judge them.
 - **Land mask: done** (`land-v0.2`, B6). `serve` and `reevaluate` load the
   bundled coastline minus inland water as a raster
   (`internal/detector/landraster.go`); only depth ≥ 20 km counts on it.
-- **Interference tracker: done** (`interference-v0.1`,
+- **Interference tracker: done** (`interference-v0.2`,
   `internal/detector/interference.go`; B1, B2, B3). Episodes per vessel
   (`INTERFERENCE_EPISODE`, one finding per episode) and regional zones
   (`INTERFERENCE_ZONE`, MMSI 0, reported once). Spoofed fixes and their SOG
@@ -622,6 +622,20 @@ B4 (VIKING GRACE, VIKING GLORY, SILJA SYMPHONY, BIRKA GOTLAND, BALTIC
 PRINCESS/QUEEN) is flagged. The one left is SKRAKEN (a small Stockholm
 archipelago passenger ferry), `late`: 3.2 h for 5.7 km at 8 kn. Not tuned
 away, since a type-60 vessel loitering for 3 h is what `late` is for.
+
+## Step 9 status: final pass (done 2026-12-13, ticket 11)
+
+- `interference-v0.2` (ticket 05 changed the tracker's behaviour without a
+  bump). The other detector versions were checked and need no change.
+- Dry-run on a fresh copy of the reference DB (1,214 vessels, 59,517
+  positions, 368 kept), `integrate/remaining` 4bf0ce3 against this branch:
+  the JSON reports are identical (508 written, 293 reevaluated, gap findings
+  1, priority_event 127 / 51, sinks 57.68N 32.53E and 60.33N 28.72E). The
+  version bump only changes the version string of the stored rows. Against
+  the step-1 baseline the totals are those of the step 5 table: gap findings
+  110 to 1, no sink collisions, interference once per vessel.
+- The live stored-flag fix (ticket 10 leftover) and the fitted significance
+  rates (ANOMALY_DETECTION.md 6.5) do not change the dry-run.
 
 ## Targets
 

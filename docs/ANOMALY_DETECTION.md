@@ -214,7 +214,7 @@ are vessels being sent to?
 GNSS spoofing in the eastern Gulf of Finland makes a vessel's reported
 position jump, often to a shared "sink" far inland (57.68 N 32.53 E), and
 back, many times in one passage. Reported per jump, it buried every other
-finding. `interference-v0.1` (`internal/detector/interference.go`) is a
+finding. `interference-v0.2` (`internal/detector/interference.go`) is a
 stateful, causal tracker. It sees every fix once, in time order (ties by
 MMSI), **before** the other detectors. Live (`traffic.Buffer`) and
 `reevaluate` (`replay`) feed it in the same order, so they agree.
@@ -1011,7 +1011,7 @@ buffer and persisted on graceful shutdown.
 
 Each finding in the API carries `significance = rarity x (1 - P(false positive))`, in [0, 1]. The UI's priority lists rank by it (`web/incident-priority.js`).
 
-- **Rarity** = `-log10(rate) / 6`, clamped to [0, 1], where `rate` is the code's prior base rate in findings per vessel-hour (`internal/detector/significance.go`). Common patterns (`INTERFERENCE_ZONE` 1e-2, `INTERFERENCE_EPISODE` 3e-3) rank low; `SUSPECTED_COLLISION` (1e-6) and `ENCOUNTER` (5e-5) rank high. `GAP_DEVIATION` uses its `deviation` sub-kind: `late` 5e-4, `off_corridor` 1e-4, `unreachable` 2e-5. The rates are priors: the reference DB has too few events to fit them, so refit them from a Pi export once it has run for a while.
+- **Rarity** = `-log10(rate) / 6`, clamped to [0, 1], where `rate` is the code's prior base rate in findings per vessel-hour (`internal/detector/significance.go`). Common patterns (`INTERFERENCE_ZONE` 1e-2, `INTERFERENCE_EPISODE` 8e-3, `ANCHOR_DROP` 1e-2) rank low; `SUSPECTED_COLLISION` (1e-6) and `ENCOUNTER` (5e-5) rank high. `GAP_DEVIATION` uses its `deviation` sub-kind: `late` 5e-4, `off_corridor` 1e-4, `unreachable` 2e-5. Four rates are fitted from the reference DB (2026-12-12 dry-run of `reevaluate`, 59,517 positions, 9,347 vessel-hours counted as distinct vessel-hours with at least one stored position): `ANCHOR_DROP` 91 findings (1e-2), `INTERFERENCE_EPISODE` 74 (8e-3), `MOTION_SPEED_MISMATCH` 37 (4e-3), `LAND_CROSSING` 27 (3e-3). Every other rate, the gap sub-kinds included, is still a prior: each has under 20 findings there, or is not a per-vessel rate (`INTERFERENCE_ZONE`). `SUSPECTED_COLLISION` (17 findings) is deliberately not fitted: its reference-DB hits are mostly close passes, and fitting would rank the priority detector as common. The denominator is approximate, because unflagged vessels are stored at ten-minute resolution. Refit from a Pi export once it has run for a while.
 - **P(false positive)** starts at `1 - confidence` (confidence already counts coverage mask and position accuracy), plus 0.2 when the gap start was not covered, plus 0.1 when the reported SOG was rejected (`sog_before_source = track`). Capped at 0.95.
 
 ## 7. False-positive controls
