@@ -353,7 +353,7 @@ func (t *Interference) reachable(from, to ifPoint) bool {
 	if dt < 0 {
 		dt = 0
 	}
-	return core.DistanceM(from.lat, from.lon, to.lat, to.lon) <= t.cfg.SlackM+kn/1.9438444924406*dt
+	return core.DistanceM(from.lat, from.lon, to.lat, to.lon) <= t.cfg.SlackM+core.MetresPerSec(kn)*dt
 }
 
 // adopt extends the chain of mutually plausible spoofed fixes and reports

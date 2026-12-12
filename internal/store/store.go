@@ -1260,29 +1260,24 @@ func (s *Store) capStep(ctx context.Context, now time.Time) (int64, bool, error)
 		uAge := max(now.Sub(bal.unflaggedOldest), 0)
 		horizon := now.Add(-flaggedCapRatio * uAge).UnixMilli()
 		if bal.flaggedOldest.UnixMilli() < horizon {
-			res, err := s.db.ExecContext(ctx, `
-DELETE FROM anomaly WHERE id IN (
-  SELECT id FROM anomaly WHERE started_at < ?
-  ORDER BY severity, started_at
-  LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)
-)`, horizon)
+			n, err := s.capDeleteFindings(ctx, horizon)
 			if err != nil {
 				return 0, false, err
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
+			if n > 0 {
 				s.addCounts(0, -int(n))
 				return 0, true, nil
 			}
 			s.countMu.Lock()
 			s.capCutoffFlagged = max(s.capCutoffFlagged, horizon)
 			s.countMu.Unlock()
-			res, err = s.db.ExecContext(ctx, `
+			res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE mmsi IN (`+flaggedMMSI+`) AND event_ts < ?`, horizon)
 			if err != nil {
 				return 0, false, err
 			}
-			n, _ := res.RowsAffected()
-			return n, n > 0, nil
+			deleted, _ := res.RowsAffected()
+			return deleted, deleted > 0, nil
 		}
 	}
 	// Prefer unflagged history when the hard cap forces an early deletion.
@@ -1311,6 +1306,107 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 	}
 	n, _ := res.RowsAffected()
 	return n, n > 0, nil
+}
+
+// capDeleteFindings deletes the oldest tenth of the findings that started
+// before horizon, oldest first, severity breaking ties within the same day.
+// A flag code that only a deleted finding backed is cleared from the vessel's
+// positions, so no stored flag names a finding that is gone.
+func (s *Store) capDeleteFindings(ctx context.Context, horizon int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, mmsi, code FROM anomaly WHERE started_at < ?
+ORDER BY started_at / 86400000, severity, started_at
+LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)`, horizon)
+	if err != nil {
+		return 0, err
+	}
+	type victim struct {
+		mmsi int64
+		code string
+	}
+	var ids []int64
+	victims := map[victim]bool{}
+	for rows.Next() {
+		var id int64
+		var v victim
+		if err := rows.Scan(&id, &v.mmsi, &v.code); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+		victims[v] = true
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM anomaly WHERE id=?", id); err != nil {
+			return 0, err
+		}
+	}
+	for v := range victims {
+		var left int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly WHERE mmsi=? AND code=?", v.mmsi, v.code).Scan(&left); err != nil {
+			return 0, err
+		}
+		if left > 0 {
+			continue
+		}
+		if err := stripFlagCode(ctx, tx, v.mmsi, v.code); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(ids)), nil
+}
+
+// stripFlagCode removes one code from the flag signature of a vessel's stored
+// positions.
+func stripFlagCode(ctx context.Context, tx *sql.Tx, mmsi int64, code string) error {
+	for _, table := range []string{"position", "latest_position"} {
+		rows, err := tx.QueryContext(ctx,
+			"SELECT event_ts, flag_code FROM "+table+" WHERE mmsi=? AND flag_code LIKE ?",
+			mmsi, "%"+code+"%")
+		if err != nil {
+			return err
+		}
+		type change struct {
+			ts   int64
+			code string
+		}
+		var changes []change
+		for rows.Next() {
+			var ts int64
+			var flags string
+			if err := rows.Scan(&ts, &flags); err != nil {
+				rows.Close()
+				return err
+			}
+			parts := strings.Split(flags, ",")
+			if !slices.Contains(parts, code) {
+				continue
+			}
+			parts = slices.DeleteFunc(parts, func(p string) bool { return p == code })
+			changes = append(changes, change{ts, strings.Join(parts, ",")})
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, c := range changes {
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE "+table+" SET flag_code=? WHERE mmsi=? AND event_ts=?", c.code, mmsi, c.ts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // historyBalance is how the stored history splits between flagged and

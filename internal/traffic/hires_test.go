@@ -494,3 +494,55 @@ func TestReseedSkipsSpoofedHeadings(t *testing.T) {
 			base.MeanDeg, base.StdDeg, base.Samples)
 	}
 }
+
+// TestSupersedeClearsRetractedFlagState steps the late-nav fixture one fix
+// at a time. Once the ANCHOR_DROP has retracted the SPEED_DROP, no RAM flag
+// state may still name SPEED_DROP, so later fixes cannot carry or reopen it.
+func TestSupersedeClearsRetractedFlagState(t *testing.T) {
+	fixtures, err := scenario.Load("../detector/testdata/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tracks map[int64][]core.Fix
+	var vessels map[int64]core.Vessel
+	for _, f := range fixtures {
+		if f.Name == "priority-anchor-drop-late-nav" {
+			tracks, vessels = f.Tracks()
+		}
+	}
+	if tracks == nil {
+		t.Fatal("fixture priority-anchor-drop-late-nav not found")
+	}
+	fixes := []core.Fix{}
+	meta := []core.Vessel{}
+	for mmsi, track := range tracks {
+		fixes = append(fixes, track...)
+		meta = append(meta, vessels[mmsi])
+	}
+	sortFixes(fixes)
+	ctx := context.Background()
+	b := New(openTestStore(t), DefaultConfig())
+	if _, err := b.Ingest(ctx, fixes[:1], meta, fixes[0].EventTS); err != nil {
+		t.Fatal(err)
+	}
+	sawSpeed, superseded := false, false
+	for _, f := range fixes[1:] {
+		ingestByPoll(t, b, []core.Fix{f})
+		b.mu.Lock()
+		pending, saved, id := b.pendingCode[f.MMSI], b.savedCode[f.MMSI], b.currentIncident[f.MMSI]
+		b.mu.Unlock()
+		if pending == "SPEED_DROP" {
+			sawSpeed = true
+		}
+		if pending == detector.AnchorDropCode {
+			superseded = true
+		}
+		if superseded && (pending == "SPEED_DROP" || saved == "SPEED_DROP") {
+			t.Fatalf("at %s: pending=%q saved=%q incident=%d still name the retracted SPEED_DROP",
+				f.EventTS, pending, saved, id)
+		}
+	}
+	if !sawSpeed || !superseded {
+		t.Fatalf("fixture did not exercise the supersede (speed=%v anchor=%v)", sawSpeed, superseded)
+	}
+}

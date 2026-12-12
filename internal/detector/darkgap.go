@@ -48,6 +48,16 @@ type DarkGapConfig struct {
 	HarbourBerthM float64
 	SampleStepM   float64
 	VMaxKn        float64
+	// UnreachableMarginKn: an implied average this far above the vessel's
+	// maximum speed is "unreachable" rather than off-corridor.
+	UnreachableMarginKn float64
+	// CourseChangeNoteDeg: a course change this large is named in the summary.
+	CourseChangeNoteDeg float64
+	// LateScale and OffCorridorScaleM scale severity: a late finding reaches
+	// its top severity at LateScale extra time, an off-corridor one at
+	// OffCorridorScaleM outside the corridor.
+	LateScale         time.Duration
+	OffCorridorScaleM float64
 }
 
 func DefaultDarkGapConfig() DarkGapConfig {
@@ -66,6 +76,10 @@ func DefaultDarkGapConfig() DarkGapConfig {
 		BerthSOGKn:           2,
 		HarbourBerthM:        3000,
 		SampleStepM:          5000,
+		UnreachableMarginKn:  5,
+		CourseChangeNoteDeg:  45,
+		LateScale:            12 * time.Hour,
+		OffCorridorScaleM:    50000,
 	}
 }
 
@@ -99,6 +113,18 @@ func NewDarkGap(cfg DarkGapConfig) *DarkGap {
 	}
 	if cfg.LateFactor <= 1 {
 		cfg.LateFactor = def.LateFactor
+	}
+	if cfg.UnreachableMarginKn <= 0 {
+		cfg.UnreachableMarginKn = def.UnreachableMarginKn
+	}
+	if cfg.CourseChangeNoteDeg <= 0 {
+		cfg.CourseChangeNoteDeg = def.CourseChangeNoteDeg
+	}
+	if cfg.LateScale <= 0 {
+		cfg.LateScale = def.LateScale
+	}
+	if cfg.OffCorridorScaleM <= 0 {
+		cfg.OffCorridorScaleM = def.OffCorridorScaleM
 	}
 	return &DarkGap{cfg: cfg}
 }
@@ -206,7 +232,7 @@ func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFun
 		}
 		g := corridorGeometry{
 			cfg: d.cfg, a: a, b: b, cogBefore: cogBefore, cogAfter: cogAfter,
-			distanceM: distanceM, reachM: vmax / 1.9438444924406 * gap.Seconds(),
+			distanceM: distanceM, reachM: core.MetresPerSec(vmax) * gap.Seconds(),
 		}
 		g.solve()
 		teleport := impliedKn > d.cfg.TeleportSpeedKn
@@ -215,15 +241,16 @@ func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFun
 		routeLat, routeLon := destination(a.Lat, a.Lon, cogBefore, distanceM)
 		coverageFraction := pathCoverage(a, core.Fix{Lat: routeLat, Lon: routeLon, EventTS: b.EventTS},
 			coverage, d.cfg.SampleStepM)
-		if !teleport && (!startCovered || coverageFraction < d.cfg.MinCoverageFraction) {
+		coverageOK := startCovered && coverageFraction >= d.cfg.MinCoverageFraction
+		if !startCovered || (!teleport && !coverageOK) {
 			continue // a reception hole explains it
 		}
 
-		transitS := g.routeM / (beforeKn / 1.9438444924406)
+		transitS := g.routeM / core.MetresPerSec(beforeKn)
 		deviation := ""
 		switch {
 		case teleport:
-		case impliedKn > vmax+5:
+		case impliedKn > vmax+d.cfg.UnreachableMarginKn:
 			deviation = "unreachable"
 		case !g.explained:
 			deviation = "off_corridor"
@@ -233,7 +260,7 @@ func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFun
 			// Late is only suspicious if staying on its course for the whole
 			// gap would have kept it in coverage; otherwise a trip out of
 			// reception and back explains the time.
-			runM := math.Min(beforeKn/1.9438444924406*gap.Seconds(), maxLateRunM)
+			runM := math.Min(core.MetresPerSec(beforeKn)*gap.Seconds(), maxLateRunM)
 			runLat, runLon := destination(a.Lat, a.Lon, cogBefore, runM)
 			run := pathCoverage(a, core.Fix{Lat: runLat, Lon: runLon, EventTS: b.EventTS}, coverage, d.cfg.SampleStepM)
 			if run >= d.cfg.MinCoverageFraction {
@@ -258,14 +285,14 @@ func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFun
 			summary = fmt.Sprintf("%s; reappeared %.1f km away, %.0f kn on average, beyond its %.0f kn limit",
 				lead, distanceM/1000, impliedKn, vmax)
 		case "off_corridor":
-			severity = 0.55 + 0.35*clamp(g.offM/50000, 0, 1)
+			severity = 0.55 + 0.35*clamp(g.offM/d.cfg.OffCorridorScaleM, 0, 1)
 			summary = fmt.Sprintf("%s; reappeared %.1f km outside the corridor of its route", lead, g.offM/1000)
 		case "late":
-			severity = 0.45 + 0.3*clamp((gap.Seconds()-transitS)/(12*3600), 0, 1)
+			severity = 0.45 + 0.3*clamp((gap.Seconds()-transitS)/d.cfg.LateScale.Seconds(), 0, 1)
 			summary = fmt.Sprintf("%s; reappeared on its route, but the %.0f km take about %s",
 				lead, g.routeM/1000, formatDuration(transitS))
 		}
-		if courseChange >= 45 {
+		if courseChange >= d.cfg.CourseChangeNoteDeg {
 			summary += fmt.Sprintf(", course changed %.0f°", courseChange)
 		}
 		confidence := 0.7
@@ -304,7 +331,7 @@ func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFun
 			"course_change_deg":         round(courseChange, 1),
 			"start_covered":             startCovered,
 			"coverage_fraction":         round(coverageFraction, 3),
-			"coverage_ok":               true,
+			"coverage_ok":               coverageOK,
 			"coverage_mask":             coverage != nil,
 			"v_max_kn":                  vmax,
 		}

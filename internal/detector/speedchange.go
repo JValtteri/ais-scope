@@ -116,7 +116,7 @@ func (d *SpeedChange) EvaluateClass(fixes []core.Fix, class VesselClass) []core.
 		afterActual := speedKn(afterDist, after.last.EventTS.Sub(after.first.EventTS))
 		corroborated := math.Abs(afterActual-beforeActual) >= math.Max(d.cfg.CorroborationKn, threshold/2)
 
-		code := "SPEED_DROP"
+		code := SpeedDropCode
 		if sogAfter > sogBefore {
 			code = "SPEED_SPIKE"
 		} else if after.anchored {

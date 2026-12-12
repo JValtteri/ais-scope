@@ -28,7 +28,13 @@ func BearingDeg(lat1, lon1, lat2, lon2 float64) float64 {
 }
 
 // Knots converts metres per second to knots.
-func Knots(mPerSec float64) float64 { return mPerSec * 1.9438444924406 }
+func Knots(mPerSec float64) float64 { return mPerSec * knotsPerMetrePerSec }
+
+// knotsPerMetrePerSec is the one definition of the knot.
+const knotsPerMetrePerSec = 1.9438444924406
+
+// MetresPerSec converts knots to metres per second; it inverts Knots.
+func MetresPerSec(kn float64) float64 { return kn / knotsPerMetrePerSec }
 
 // Wrap180 normalises an angle difference to (-180, 180].
 func Wrap180(deg float64) float64 {

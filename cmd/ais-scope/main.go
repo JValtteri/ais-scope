@@ -115,7 +115,10 @@ func serve(args []string) error {
 		return err
 	}
 	mask := loadLandMask(*landPath, *waterPath)
-	coverage := loadCoverage(*coveragePath)
+	coverage, err := loadCoverage(fs, *coveragePath)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
 		return err
@@ -187,6 +190,10 @@ func ingestOnce(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	coverage, err := loadCoverage(fs, *coveragePath)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
 		return err
@@ -194,7 +201,7 @@ func ingestOnce(args []string) error {
 	defer st.Close()
 
 	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks,
-		loadLandMask(*landPath, *waterPath), loadCoverage(*coveragePath))
+		loadLandMask(*landPath, *waterPath), coverage)
 	if err != nil {
 		return err
 	}
@@ -284,6 +291,10 @@ func reevaluate(args []string) error {
 	if *reportFormat != "" && *reportFormat != "json" {
 		return fmt.Errorf("unknown -report format %q (want json)", *reportFormat)
 	}
+	coverage, err := loadCoverage(fs, *coveragePath)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
 		return err
@@ -295,7 +306,7 @@ func reevaluate(args []string) error {
 
 	log.Printf("re-evaluating incidents in %s with current detector rules", *dbPath)
 	opts := replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun, Report: *reportFormat != "",
-		LandMask: loadLandMask(*landPath, *waterPath), Coverage: loadCoverage(*coveragePath)}
+		LandMask: loadLandMask(*landPath, *waterPath), Coverage: coverage}
 	result, err := replay.Run(ctx, st, opts, func(p replay.Progress) {
 		fmt.Fprintf(os.Stderr, "\r%s", formatProgress(p))
 	})
@@ -385,19 +396,31 @@ func coverageFlag(fs *flag.FlagSet) *string {
 		`receiver coverage GeoJSON for the dark-gap rule; "" treats everywhere as covered`)
 }
 
-// loadCoverage returns nil, and logs why, when the mask cannot be loaded; the
-// dark-gap rule then treats everywhere as covered.
-func loadCoverage(path string) detector.CoverageFunc {
+// loadCoverage loads the coverage mask. When the flag was set explicitly and
+// the mask cannot be loaded it fails, since the user asked for it. When the
+// default file is missing it warns loudly and returns nil: the dark-gap rule
+// then treats everywhere as covered, and so cannot suppress gaps in
+// reception holes.
+func loadCoverage(fs *flag.FlagSet, path string) (detector.CoverageFunc, error) {
 	if path == "" {
-		return nil
+		return nil, nil
 	}
 	mask, err := detector.LoadCoverageMaskFile(path)
 	if err != nil {
-		log.Printf("coverage mask disabled: %v", err)
-		return nil
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "coverage-mask" {
+				explicit = true
+			}
+		})
+		if explicit {
+			return nil, fmt.Errorf("coverage mask: %w", err)
+		}
+		log.Printf("WARN: default coverage mask unavailable (%v); the dark-gap rule treats everywhere as covered, so gaps in reception holes may be reported", err)
+		return nil, nil
 	}
 	log.Printf("coverage mask %s loaded (%d KiB)", path, mask.Bytes()>>10)
-	return mask.Func()
+	return mask.Func(), nil
 }
 
 func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int, mask detector.LandMask, coverage detector.CoverageFunc) (*traffic.Buffer, error) {
