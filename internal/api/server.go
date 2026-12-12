@@ -41,6 +41,8 @@ type Server struct {
 	rate    *rateLimiter
 	heavy   chan struct{}
 	cache   *responseCache
+
+	healthCache healthCache
 }
 
 type Option func(*Server)
@@ -82,7 +84,7 @@ func New(st *store.Store, webDir string, opts ...Option) *Server {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", s.health)
+	mux.HandleFunc("GET /api/v1/health", s.cachedHealth)
 	mux.HandleFunc("GET /api/v1/detectors", s.cached(s.detectors))
 	mux.HandleFunc("GET /api/v1/vessels", s.cached(s.heavyOnly(s.vessels)))
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.cached(s.vessel))

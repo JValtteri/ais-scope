@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -117,6 +118,15 @@ type Store struct {
 	path      string
 	maxBytes  int64
 	retention time.Duration
+
+	// Row counters for /health, counted once at Open and then kept up to
+	// date from upsert and prune results, so health never scans a table.
+	// They cover writes made through this Store; another process writing the
+	// same file is only picked up on the next Open.
+	countMu   sync.Mutex
+	positions int
+	anomalies int
+	vesselIDs map[int64]struct{}
 }
 
 // Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
@@ -169,6 +179,10 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("backfill latest positions: %w", err)
 	}
+	if err := s.loadCounts(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("count rows: %w", err)
+	}
 	healthDB, err := openHealthDB(path)
 	if err != nil {
 		db.Close()
@@ -176,6 +190,44 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 	}
 	s.healthDB = healthDB
 	return s, nil
+}
+
+// loadCounts seeds the /health row counters. It runs once, before any write.
+func (s *Store) loadCounts() error {
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM position").Scan(&s.positions); err != nil {
+		return err
+	}
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM anomaly").Scan(&s.anomalies); err != nil {
+		return err
+	}
+	rows, err := s.db.Query("SELECT mmsi FROM vessel")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	s.vesselIDs = map[int64]struct{}{}
+	for rows.Next() {
+		var mmsi int64
+		if err := rows.Scan(&mmsi); err != nil {
+			return err
+		}
+		s.vesselIDs[mmsi] = struct{}{}
+	}
+	return rows.Err()
+}
+
+// addCounts applies a committed change to the row counters.
+func (s *Store) addCounts(positions, anomalies int) {
+	s.countMu.Lock()
+	s.positions += positions
+	s.anomalies += anomalies
+	if s.positions < 0 {
+		s.positions = 0
+	}
+	if s.anomalies < 0 {
+		s.anomalies = 0
+	}
+	s.countMu.Unlock()
 }
 
 // openHealthDB returns a read-only connection used only by /health counters.
@@ -371,34 +423,48 @@ func (s *Store) PersistBatch(ctx context.Context, fixes []core.Fix, anomalies []
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertFixesTx(ctx, tx, fixes); err != nil {
+	newFixes, err := upsertFixesTx(ctx, tx, fixes)
+	if err != nil {
 		return err
 	}
-	if err := upsertAnomaliesTx(ctx, tx, anomalies); err != nil {
+	newAnomalies, err := upsertAnomaliesTx(ctx, tx, anomalies)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.addCounts(newFixes, newAnomalies)
+	return nil
 }
 
-func upsertFixesTx(ctx context.Context, tx *sql.Tx, fixes []core.Fix) error {
+// upsertFixesTx writes fixes and returns how many were new rows. The insert
+// and the update are separate statements because an upsert reports one
+// change either way, and the row counters need to tell them apart.
+func upsertFixesTx(ctx context.Context, tx *sql.Tx, fixes []core.Fix) (int, error) {
 	if len(fixes) == 0 {
-		return nil
+		return 0, nil
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
   pos_accuracy, raim, msg_type, source, flag_code)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(mmsi, event_ts) DO UPDATE SET
- received_at=excluded.received_at, lat=excluded.lat, lon=excluded.lon,
- sog=excluded.sog, cog=excluded.cog, heading=excluded.heading, rot=excluded.rot,
- nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
- raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
- flag_code=excluded.flag_code`)
+ON CONFLICT(mmsi, event_ts) DO NOTHING`)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer stmt.Close()
+	updateStmt, err := tx.PrepareContext(ctx, `
+UPDATE position SET
+ received_at=?3, lat=?4, lon=?5, sog=?6, cog=?7, heading=?8, rot=?9,
+ nav_status=?10, pos_accuracy=?11, raim=?12, msg_type=?13, source=?14,
+ flag_code=?15
+WHERE mmsi=?1 AND event_ts=?2`)
+	if err != nil {
+		return 0, err
+	}
+	defer updateStmt.Close()
 	latestStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO latest_position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
@@ -412,15 +478,23 @@ ON CONFLICT(mmsi) DO UPDATE SET
  flag_code=excluded.flag_code
 WHERE excluded.event_ts >= latest_position.event_ts`)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer latestStmt.Close()
 
 	// Only the newest fix per MMSI can change the live position.
 	newest := make(map[int64]core.Fix)
+	inserted := 0
 	for _, f := range fixes {
-		if _, err := stmt.ExecContext(ctx, fixArgs(f)...); err != nil {
-			return fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+		args := fixArgs(f)
+		res, err := stmt.ExecContext(ctx, args...)
+		if err != nil {
+			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			inserted++
+		} else if _, err := updateStmt.ExecContext(ctx, args...); err != nil {
+			return 0, fmt.Errorf("update fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 		if old, ok := newest[f.MMSI]; !ok || !f.EventTS.Before(old.EventTS) {
 			newest[f.MMSI] = f
@@ -428,10 +502,10 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 	}
 	for _, f := range newest {
 		if _, err := latestStmt.ExecContext(ctx, fixArgs(f)...); err != nil {
-			return fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
+			return 0, fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 	}
-	return nil
+	return inserted, nil
 }
 
 func fixArgs(f core.Fix) []any {
@@ -480,30 +554,63 @@ ON CONFLICT(mmsi) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.countMu.Lock()
+	for _, v := range vessels {
+		s.vesselIDs[v.MMSI] = struct{}{}
+	}
+	s.countMu.Unlock()
 	return len(vessels), nil
 }
 
-const insertAnomalySQL = `
+// Anomalies are upserted as an insert plus an update by the unique key, so
+// the row counters can tell new findings from refreshed ones.
+const (
+	insertAnomalySQL = `
 INSERT INTO anomaly
  (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id, related_mmsi)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
- severity=excluded.severity, confidence=excluded.confidence,
- summary=excluded.summary, evidence=excluded.evidence,
- incident_id=excluded.incident_id, related_mmsi=excluded.related_mmsi`
+ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO NOTHING`
+	updateAnomalySQL = `
+UPDATE anomaly SET
+ severity=?6, confidence=?7, summary=?8, evidence=?9, incident_id=?10, related_mmsi=?11
+WHERE mmsi=?1 AND code=?2 AND detector_version=?3 AND started_at=?4 AND ended_at=?5`
+)
 
-func insertAnomaly(ctx context.Context, stmt *sql.Stmt, a core.Anomaly) error {
+type anomalyStmts struct{ insert, update *sql.Stmt }
+
+func prepareAnomalyStmts(ctx context.Context, tx *sql.Tx) (anomalyStmts, func(), error) {
+	insert, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	if err != nil {
+		return anomalyStmts{}, nil, err
+	}
+	update, err := tx.PrepareContext(ctx, updateAnomalySQL)
+	if err != nil {
+		insert.Close()
+		return anomalyStmts{}, nil, err
+	}
+	return anomalyStmts{insert, update}, func() { insert.Close(); update.Close() }, nil
+}
+
+// insertAnomaly upserts one finding and reports whether it was a new row.
+func insertAnomaly(ctx context.Context, stmts anomalyStmts, a core.Anomaly) (bool, error) {
 	evidence := a.Evidence
 	if len(evidence) == 0 {
 		evidence = json.RawMessage(`{}`)
 	}
-	_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
+	args := []any{a.MMSI, a.Code, a.DetectorVersion,
 		a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
-		a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI)
+		a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI}
+	res, err := stmts.insert.ExecContext(ctx, args...)
 	if err != nil {
-		return fmt.Errorf("insert anomaly %d: %w", a.MMSI, err)
+		return false, fmt.Errorf("insert anomaly %d: %w", a.MMSI, err)
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	if _, err := stmts.update.ExecContext(ctx, args...); err != nil {
+		return false, fmt.Errorf("update anomaly %d: %w", a.MMSI, err)
+	}
+	return false, nil
 }
 
 // UpsertAnomalies stores detector results idempotently.
@@ -517,21 +624,26 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 	return len(anomalies), nil
 }
 
-func upsertAnomaliesTx(ctx context.Context, tx *sql.Tx, anomalies []core.Anomaly) error {
+func upsertAnomaliesTx(ctx context.Context, tx *sql.Tx, anomalies []core.Anomaly) (int, error) {
 	if len(anomalies) == 0 {
-		return nil
+		return 0, nil
 	}
-	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	stmts, closeStmts, err := prepareAnomalyStmts(ctx, tx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer stmt.Close()
+	defer closeStmts()
+	inserted := 0
 	for _, a := range anomalies {
-		if err := insertAnomaly(ctx, stmt, a); err != nil {
-			return err
+		isNew, err := insertAnomaly(ctx, stmts, a)
+		if err != nil {
+			return 0, err
+		}
+		if isNew {
+			inserted++
 		}
 	}
-	return nil
+	return inserted, nil
 }
 
 // FlagCodeUpdate refreshes the flag signature stored alongside a position.
@@ -555,14 +667,19 @@ func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM anomaly"); err != nil {
 		return 0, fmt.Errorf("delete old anomalies: %w", err)
 	}
-	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	stmts, closeStmts, err := prepareAnomalyStmts(ctx, tx)
 	if err != nil {
 		return 0, err
 	}
-	defer stmt.Close()
+	defer closeStmts()
+	rows := 0
 	for _, a := range anomalies {
-		if err := insertAnomaly(ctx, stmt, a); err != nil {
+		isNew, err := insertAnomaly(ctx, stmts, a)
+		if err != nil {
 			return 0, err
+		}
+		if isNew {
+			rows++
 		}
 	}
 	for _, update := range flagCodes {
@@ -581,6 +698,9 @@ func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.countMu.Lock()
+	s.anomalies = rows
+	s.countMu.Unlock()
 	return len(anomalies), nil
 }
 
@@ -883,10 +1003,14 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err erro
 
 	// Once a finding is older than the flagged retention it no longer protects
 	// the vessel's history.
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff); err != nil {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff)
+	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.addCounts(0, -int(n))
+	}
+	res, err = s.db.ExecContext(ctx, `
 DELETE FROM position
 WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
    OR (mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)`,
@@ -895,6 +1019,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 		return 0, err
 	}
 	removedRows, _ := res.RowsAffected()
+	s.addCounts(-int(removedRows), 0)
 
 	target := int64(float64(s.maxBytes) * 0.8)
 	for {
@@ -927,6 +1052,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			}
 			n, _ = res.RowsAffected()
 		}
+		s.addCounts(-int(n), 0)
 		removedRows += n
 		if n == 0 {
 			if err := s.truncateToTarget(ctx, target); err != nil {
@@ -961,12 +1087,16 @@ func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
 		return nil
 	}
 	// Last resort: drop the oldest findings.
-	if _, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 DELETE FROM anomaly WHERE id IN (
   SELECT id FROM anomaly ORDER BY started_at
   LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)
-)`); err != nil {
+)`)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.addCounts(0, -int(n))
 	}
 	return s.incrementalVacuum(ctx)
 }
@@ -984,25 +1114,25 @@ func (s *Store) incrementalVacuum(ctx context.Context) error {
 	return err
 }
 
-// Stats reports bounded counters for /health.
+// Stats reports bounded counters for /health. Row counts come from the
+// in-memory counters; the time span is two seeks on the event_ts index.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	stats := Stats{
 		MaxDBBytes:        s.maxBytes,
 		RetentionH:        s.unflaggedRetention().Hours(),
 		FlaggedRetentionH: DefaultFlaggedRetention.Hours(),
 	}
+	s.countMu.Lock()
+	stats.Positions = s.positions
+	stats.Anomalies = s.anomalies
+	stats.Vessels = len(s.vesselIDs)
+	s.countMu.Unlock()
 	read := s.readDB()
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
-		return stats, err
-	}
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM vessel").Scan(&stats.Vessels); err != nil {
-		return stats, err
-	}
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly").Scan(&stats.Anomalies); err != nil {
-		return stats, err
-	}
+	// Two scalar subqueries let SQLite use the index for both ends; a
+	// combined MIN/MAX in one SELECT scans the whole index.
 	var first, last sql.NullInt64
-	if err := read.QueryRowContext(ctx, "SELECT MIN(event_ts), MAX(event_ts) FROM position").Scan(&first, &last); err != nil {
+	if err := read.QueryRowContext(ctx,
+		"SELECT (SELECT MIN(event_ts) FROM position), (SELECT MAX(event_ts) FROM position)").Scan(&first, &last); err != nil {
 		return stats, err
 	}
 	if first.Valid {

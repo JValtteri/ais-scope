@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"ais-scope/internal/core"
 )
 
 func TestResponseCacheReuseInvalidationAnd304(t *testing.T) {
@@ -94,5 +96,27 @@ func TestHealthIncludesDataVersion(t *testing.T) {
 	code, body := get(t, s, "/api/v1/health")
 	if code != http.StatusOK || body["data_version"] != float64(42) {
 		t.Fatalf("health = %d %+v", code, body)
+	}
+}
+
+func TestHealthIsCachedUntilVersionChanges(t *testing.T) {
+	s, now := testServer(t)
+	var version uint64 = 1
+	s.version = func() uint64 { return version }
+	_, first := get(t, s, "/api/v1/health")
+	// A write the version does not announce is served from the cache...
+	if _, err := s.store.UpsertFixes(ctx(), []core.Fix{{MMSI: 230000009, EventTS: now, ReceivedAt: now,
+		Lat: 60, Lon: 25, PosAccuracy: true, MsgType: 1, Source: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, second := get(t, s, "/api/v1/health")
+	if second["store"].(map[string]any)["positions"] != first["store"].(map[string]any)["positions"] {
+		t.Fatalf("health rebuilt within TTL: %v -> %v", first["store"], second["store"])
+	}
+	// ...and a new snapshot rebuilds it on the next poll.
+	version = 2
+	_, third := get(t, s, "/api/v1/health")
+	if third["store"].(map[string]any)["positions"] != float64(4) || third["data_version"] != float64(2) {
+		t.Fatalf("health after version bump = %+v", third)
 	}
 }

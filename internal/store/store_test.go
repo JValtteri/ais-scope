@@ -413,6 +413,7 @@ func TestSizeCapPrunesOldestRowsAndShrinksFile(t *testing.T) {
 	if err != nil || stats.Positions >= len(fixes) {
 		t.Fatalf("stats = %+v, err = %v", stats, err)
 	}
+	requireCountsMatchTables(t, st, "size cap")
 }
 
 func TestDataSurvivesReopen(t *testing.T) {
@@ -698,4 +699,97 @@ func TestOpenDropsReplaySnapshotTables(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d replay snapshot objects survived Open", n)
 	}
+}
+
+// requireCountsMatchTables checks the incremental /health counters against
+// real COUNT(*) queries.
+func requireCountsMatchTables(t *testing.T, st *Store, step string) {
+	t.Helper()
+	ctx := context.Background()
+	stats, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var positions, vessels, anomalies int
+	for q, dst := range map[string]*int{
+		"SELECT COUNT(*) FROM position": &positions,
+		"SELECT COUNT(*) FROM vessel":   &vessels,
+		"SELECT COUNT(*) FROM anomaly":  &anomalies,
+	} {
+		if err := st.db.QueryRowContext(ctx, q).Scan(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stats.Positions != positions || stats.Vessels != vessels || stats.Anomalies != anomalies {
+		t.Fatalf("%s: counters positions=%d vessels=%d anomalies=%d, tables %d/%d/%d",
+			step, stats.Positions, stats.Vessels, stats.Anomalies, positions, vessels, anomalies)
+	}
+}
+
+func TestStatsCountersTrackWrites(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "counts.db")
+	st, err := Open(path, 10<<20, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	fixes := []core.Fix{
+		sampleFix(230000001, 0, 60, 24),
+		sampleFix(230000001, 30*time.Minute, 60, 24),
+		sampleFix(230000002, 30*time.Minute, 60, 24),
+	}
+	if _, err := st.UpsertFixes(ctx, fixes); err != nil {
+		t.Fatal(err)
+	}
+	requireCountsMatchTables(t, st, "insert")
+
+	// Re-upserting keys updates rows without counting them again, and the
+	// update path still applies the new values.
+	changed := fixes[0]
+	changed.FlagCode = "X"
+	if err := st.PersistBatch(ctx, append([]core.Fix{changed}, fixes[1:]...),
+		[]core.Anomaly{testAnomaly(230000001, at, "A"), testAnomaly(230000001, at, "A"), testAnomaly(230000002, at, "B")}); err != nil {
+		t.Fatal(err)
+	}
+	requireCountsMatchTables(t, st, "re-upsert")
+	got, err := st.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 10)
+	if err != nil || len(got) != 2 || got[0].FlagCode != "X" {
+		t.Fatalf("updated fixes = %+v (%v)", got, err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if _, err := st.UpsertVessels(ctx, []core.Vessel{
+			{MMSI: 230000001, Name: "A", Flag: "FI", UpdatedAt: at, Source: "test"},
+			{MMSI: 230000003, Name: "C", Flag: "FI", UpdatedAt: at, Source: "test"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireCountsMatchTables(t, st, "vessels")
+
+	if _, err := st.ReplaceIncidents(ctx, []core.Anomaly{testAnomaly(230000001, at, "C")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireCountsMatchTables(t, st, "replace incidents")
+
+	// The unflagged vessel's old fix and nothing else falls out of retention.
+	if _, err := st.UpsertFixes(ctx, []core.Fix{sampleFix(230000004, 0, 60, 24)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Prune(ctx, at.Add(time.Hour+time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	requireCountsMatchTables(t, st, "prune")
+
+	// Counters are seeded from the tables on open.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path, 10<<20, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireCountsMatchTables(t, st, "reopen")
 }

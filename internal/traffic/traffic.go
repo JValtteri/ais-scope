@@ -201,6 +201,10 @@ type Buffer struct {
 	anomalies   []core.Anomaly
 	incidentSeq int64
 	ramBytes    int64
+	// ramFixes counts the fixes in history and newestLive is the newest
+	// fix time seen, so Stats (polled by /health) never walks the maps.
+	ramFixes   int
+	newestLive time.Time
 
 	// version changes once per applied ingest snapshot. API handlers use it to
 	// generate ETags and to share cached responses until the next snapshot.
@@ -283,6 +287,8 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.anomalies = nil
 	b.incidentSeq = 0
 	b.ramBytes = 0
+	b.ramFixes = 0
+	b.newestLive = time.Time{}
 	b.resetPersistLocked()
 
 	legacy := map[legacyKey]int64{}
@@ -326,7 +332,11 @@ func (b *Buffer) Load(ctx context.Context) error {
 		for _, f := range fixes {
 			b.ramBytes += approxFixBytes(f)
 		}
+		b.ramFixes += len(fixes)
 		last := fixes[len(fixes)-1]
+		if last.EventTS.After(b.newestLive) {
+			b.newestLive = last.EventTS
+		}
 		b.latest[mmsi] = last
 		b.lastRecorded[mmsi] = last.EventTS
 		start := len(fixes) - recentWindow
@@ -390,8 +400,12 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	}
 
 	affected := map[int64]bool{}
+	var newest time.Time
 	for _, f := range fixes {
 		affected[f.MMSI] = true
+		if f.EventTS.After(newest) {
+			newest = f.EventTS
+		}
 		one, err := b.applyFix(ctx, f, byMMSI[f.MMSI])
 		if err != nil {
 			return result, err
@@ -415,6 +429,9 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 	// so take it again for the shared maps.
 	b.mu.Lock()
 	b.enforceTrackLimitLocked()
+	if newest.After(b.newestLive) {
+		b.newestLive = newest
+	}
 	b.mu.Unlock()
 
 	pruned, err := b.store.Prune(ctx, now)
@@ -573,6 +590,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 			b.replay.add(f)
 			b.lastRecorded[mmsi] = f.EventTS
 			b.ramBytes += approxFixBytes(f)
+			b.ramFixes++
 			result.RAMFixes++
 		}
 		// Otherwise the fix replaces the previous temporary fix; only the
@@ -645,6 +663,7 @@ func (b *Buffer) flushHistoryLocked(mmsi int64) {
 	for _, f := range fixes {
 		b.ramBytes -= approxFixBytes(f)
 	}
+	b.ramFixes -= len(fixes)
 	b.history[mmsi] = nil
 }
 
@@ -671,6 +690,7 @@ func (b *Buffer) enforceLimitLocked() {
 		if found {
 			fixes := b.history[oldestMMSI]
 			b.ramBytes -= approxFixBytes(fixes[0])
+			b.ramFixes--
 			b.history[oldestMMSI] = fixes[1:]
 			continue
 		}
@@ -722,6 +742,7 @@ func (b *Buffer) dropTrackLocked(mmsi int64) {
 	for _, f := range b.history[mmsi] {
 		b.ramBytes -= approxFixBytes(f)
 	}
+	b.ramFixes -= len(b.history[mmsi])
 	delete(b.history, mmsi)
 	delete(b.latest, mmsi)
 	delete(b.recent, mmsi)
@@ -783,6 +804,7 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 	b.history = map[int64][]core.Fix{}
 	b.anomalies = nil
 	b.ramBytes = 0
+	b.ramFixes = 0
 	b.log.Printf("saved live traffic to database: %d positions, %d flags", written, flagCount)
 	return written, nil
 }
@@ -1040,16 +1062,15 @@ func (b *Buffer) Stats(ctx context.Context) (Stats, error) {
 	stats.ReplayBytes = b.replay.bytes
 	stats.Tracks = len(b.latest)
 	stats.PendingAnomalies = len(b.anomalies)
-	for _, fixes := range b.history {
-		stats.RAMPositions += len(fixes)
-		for _, f := range fixes {
-			stats = extendSpan(stats, f.EventTS)
-		}
+	stats.RAMPositions = b.ramFixes + len(b.latest)
+	// Every recorded fix is in the replay index, and a track's first fix is
+	// always recorded, so the index's ends plus the newest live fix give the
+	// span without walking the RAM maps.
+	if b.replay.fixes > 0 {
+		stats = extendSpan(stats, time.UnixMilli(b.replay.oldest).UTC())
+		stats = extendSpan(stats, time.UnixMilli(b.replay.newest).UTC())
 	}
-	for _, f := range b.latest {
-		stats.RAMPositions++
-		stats = extendSpan(stats, f.EventTS)
-	}
+	stats = extendSpan(stats, b.newestLive)
 	b.mu.RUnlock()
 
 	if stats.FirstFix.IsZero() || stats.LastFix.IsZero() {

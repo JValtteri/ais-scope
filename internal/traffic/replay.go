@@ -38,6 +38,7 @@ type replayIndex struct {
 	tracks   map[int64]*replayTrack
 	horizon  int64 // Unix ms; math.MinInt64 when the index holds all history
 	newest   int64 // newest TS in the index, Unix ms
+	oldest   int64 // oldest TS in the index, Unix ms; MaxInt64 when empty
 	fixes    int
 	bytes    int64
 	maxBytes int64
@@ -47,7 +48,7 @@ func newReplayIndex(maxBytes int64) *replayIndex {
 	if maxBytes <= 0 {
 		maxBytes = DefaultReplayIndexBytes
 	}
-	return &replayIndex{tracks: map[int64]*replayTrack{}, horizon: math.MinInt64, newest: math.MinInt64, maxBytes: maxBytes}
+	return &replayIndex{tracks: map[int64]*replayTrack{}, horizon: math.MinInt64, newest: math.MinInt64, oldest: math.MaxInt64, maxBytes: maxBytes}
 }
 
 // covers reports whether a lookup at ts can be answered from the index.
@@ -79,6 +80,9 @@ func (x *replayIndex) add(f core.Fix) {
 	if c.TS > x.newest {
 		x.newest = c.TS
 	}
+	if c.TS < x.oldest {
+		x.oldest = c.TS
+	}
 	if x.bytes > x.maxBytes {
 		x.trim()
 	}
@@ -105,6 +109,9 @@ func (x *replayIndex) seed(mmsi int64, fixes []core.Fix) {
 	if last, ok := tr.series.Last(); ok && last.TS > x.newest {
 		x.newest = last.TS
 	}
+	if first, ok := tr.series.First(); ok && first.TS < x.oldest {
+		x.oldest = first.TS
+	}
 }
 
 // trim advances the horizon until the index fits its budget again, dropping
@@ -113,6 +120,7 @@ func (x *replayIndex) seed(mmsi int64, fixes []core.Fix) {
 // lookups at or after the horizon still find vessels that were stationary or
 // silent across it.
 func (x *replayIndex) trim() {
+	defer x.refreshOldest()
 	target := x.maxBytes - x.maxBytes/8
 	for x.bytes > target && len(x.tracks) > 0 {
 		oldest := int64(math.MaxInt64)
@@ -148,6 +156,16 @@ func (x *replayIndex) trim() {
 			}
 			x.bytes += tr.series.Bytes() - before
 			x.fixes += tr.series.Len() - n
+		}
+	}
+}
+
+// refreshOldest recomputes the oldest indexed fix after a trim.
+func (x *replayIndex) refreshOldest() {
+	x.oldest = math.MaxInt64
+	for _, tr := range x.tracks {
+		if f, ok := tr.series.First(); ok && f.TS < x.oldest {
+			x.oldest = f.TS
 		}
 	}
 }

@@ -49,7 +49,7 @@ func TestHeavyConcurrencyLimit(t *testing.T) {
 	}
 }
 
-// Cache hits and 304s cost a map lookup, so polling and replaying cached
+// Cache hits, 304s and cached health cost a map lookup, so polling and replaying cached
 // frames must never use up the budget that protects the expensive queries.
 func TestRateLimiterDoesNotChargeCacheHitsOr304(t *testing.T) {
 	s, _ := testServer(t)
@@ -75,8 +75,12 @@ func TestRateLimiterDoesNotChargeCacheHitsOr304(t *testing.T) {
 		if rec := serve("/api/v1/vessels", etag); rec.Code != http.StatusNotModified {
 			t.Fatalf("conditional %d = %d, want 304", i, rec.Code)
 		}
+		if rec := serve("/api/v1/health", ""); rec.Code != http.StatusOK {
+			t.Fatalf("health %d = %d, want 200", i, rec.Code)
+		}
 	}
-	// Only the first miss was charged, so nearly the whole burst is still available for misses.
+	// Only the first miss and the first health build were charged, so
+	// nearly the whole burst is still available for misses.
 	misses := 0
 	for i := 0; i < requestBurst; i++ {
 		if rec := serve(fmt.Sprintf("/api/v1/detectors?n=%d", i), ""); rec.Code == http.StatusOK {
