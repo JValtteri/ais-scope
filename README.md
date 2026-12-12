@@ -60,7 +60,7 @@ key is needed.
 
 ```bash
 make test                 # unit, store, adapter, API, and detector tests
-make test-frontend        # Canvas2D alignment, replay timeline, loader, and geometry-cache checks in headless Chromium
+make test-frontend        # Canvas2D alignment, replay timeline/loader/frames, map-clarity and desktop/phone layout checks in headless Chromium
 make bench                # replay playback benchmarks (200 distinct buckets)
 make smoke                # offline fixture ingest + API/UI + 1 GB budget check
 

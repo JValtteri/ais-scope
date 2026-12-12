@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope map clarity test</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1520;
+      --warning: #ffbb00;
+      --teleport-line: #aa77ff;
+      --gap-line: #7755ff;
+      --danger: #ff5555;
+    }
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #stage { position: relative; width: 400px; height: 300px; }
+    #map { position: absolute; inset: 0; overflow: hidden; }
+    #map canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <div id="stage">
+    <div id="map">
+      <canvas id="basemap-canvas" aria-hidden="true"></canvas>
+      <canvas id="feature-canvas" aria-hidden="true"></canvas>
+      <div id="map-tooltip" hidden></div>
+    </div>
+  </div>
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import {
+      clusterLevel, clusterMarkers, jumpStub, jumpThreshold, levelScale, splitJumps,
+    } from "./map-clarity.js";
+    import { MapRenderer } from "./renderer.js";
+
+    const lines = [];
+    let failures = 0;
+    function check(name, fn) {
+      try {
+        fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+    }
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+    const close = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
+
+    // --- pure geometry ---------------------------------------------------
+
+    check("splitJumps keeps short runs and extracts long segments", () => {
+      const pts = [
+        { x: 0, y: 0 }, { x: 1, y: 0 }, { x: 2, y: 0 },
+        { x: 200, y: 100 }, // jump
+        { x: 201, y: 100 }, { x: 202, y: 100 },
+      ];
+      const { pieces, jumps } = splitJumps(pts, 20);
+      assert(jumps.length === 1, `jumps ${jumps.length}`);
+      assert(jumps[0].a === pts[2] && jumps[0].b === pts[3], "jump endpoints are the original points");
+      assert(pieces.length === 2 && pieces[0].length === 3 && pieces[1].length === 3,
+        `pieces ${pieces.map((p) => p.length)}`);
+    });
+
+    check("splitJumps drops one-point pieces between consecutive jumps", () => {
+      const pts = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 0, y: 0 }];
+      const { pieces, jumps } = splitJumps(pts, 20);
+      assert(jumps.length === 2 && pieces.length === 0, JSON.stringify({ pieces, jumps: jumps.length }));
+    });
+
+    check("splitJumps leaves a track without jumps whole", () => {
+      const pts = [{ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 10, y: 0 }];
+      const { pieces, jumps } = splitJumps(pts, 20);
+      assert(jumps.length === 0 && pieces.length === 1 && pieces[0].length === 3, "track was split");
+    });
+
+    check("dark-gap lines keep their full line unless far longer than a jump", () => {
+      assert(jumpThreshold("teleport", 20) === 20 && jumpThreshold("flag", 20) === 20,
+        "teleport/flag threshold wrong");
+      assert(jumpThreshold("gap", 20) === 80, "gap threshold wrong");
+      assert(jumpThreshold(null, 20) === Infinity, "plain track must never be split");
+    });
+
+    check("jumpStub points at the destination and stops after stubPx", () => {
+      const out = {};
+      assert(jumpStub(10, 10, 310, 410, 16, out), "stub rejected");
+      assert(close(out.ux, 0.6) && close(out.uy, 0.8), `direction ${out.ux},${out.uy}`);
+      assert(close(out.x, 10 + 0.6 * 16) && close(out.y, 10 + 0.8 * 16), `end ${out.x},${out.y}`);
+      assert(!out.full && close(out.length, 500), "long jump reported as full");
+    });
+
+    check("a jump that is short on screen is drawn in full", () => {
+      const out = {};
+      assert(jumpStub(0, 0, 20, 0, 16, out), "stub rejected");
+      assert(out.full && close(out.x, 20) && close(out.y, 0), JSON.stringify(out));
+      assert(!jumpStub(5, 5, 5, 5, 16, out), "zero-length jump accepted");
+    });
+
+    check("cluster levels are half-octaves and stable within one", () => {
+      assert(clusterLevel(1) === 0 && clusterLevel(2) === 2 && clusterLevel(1.1) === 0,
+        "levels wrong");
+      assert(close(levelScale(clusterLevel(4)), 4), "levelScale does not invert clusterLevel");
+    });
+
+    const kindOf = (m) => m.k || "pending";
+    check("nearby markers merge into one cluster with a count and dominant kind", () => {
+      const markers = [
+        { x: 100, y: 100, k: "reviewed" }, { x: 103, y: 101, k: "teleport" },
+        { x: 101, y: 104, k: "gap" }, { x: 300, y: 300 },
+      ];
+      const items = clusterMarkers(markers, 10, kindOf);
+      const cluster = items.find((i) => i.kind === "cluster");
+      assert(items.length === 2, `items ${items.length}`);
+      assert(cluster.count === 3 && cluster.markerKind === "teleport", JSON.stringify(cluster.markerKind));
+      assert(close(cluster.x, 304 / 3) && close(cluster.y, 305 / 3), "centroid wrong");
+      assert(cluster.bounds.minX === 100 && cluster.bounds.maxY === 104, "bounds wrong");
+      assert(items.includes(markers[3]), "far marker was not kept as itself");
+    });
+
+    check("clusters split as the radius shrinks (zooming in)", () => {
+      const markers = [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 12, y: 0 }];
+      assert(clusterMarkers(markers, 20, kindOf).length === 1, "wide zoom did not merge");
+      assert(clusterMarkers(markers, 7, kindOf).length === 2, "mid zoom did not partly split");
+      assert(clusterMarkers(markers, 3, kindOf).length === 3, "deep zoom did not split");
+      assert(clusterMarkers(markers, 0, kindOf).length === 3, "radius 0 must disable clustering");
+    });
+
+    check("pinned markers are never clustered", () => {
+      const markers = [{ x: 0, y: 0, pin: true }, { x: 1, y: 0 }, { x: 2, y: 0 }];
+      const items = clusterMarkers(markers, 20, kindOf, (m) => m.pin);
+      assert(items.includes(markers[0]), "pinned marker missing");
+      const cluster = items.find((i) => i.kind === "cluster");
+      assert(cluster && cluster.count === 2, "other markers did not cluster");
+    });
+
+    check("clustering 2,000 markers stays cheap", () => {
+      const markers = Array.from({ length: 2000 }, (_, i) => ({ x: (i * 37) % 800, y: (i * 53) % 600 }));
+      const start = performance.now();
+      const items = clusterMarkers(markers, 12, kindOf);
+      const elapsed = performance.now() - start;
+      const total = items.reduce((n, i) => n + (i.kind === "cluster" ? i.count : 1), 0);
+      assert(total === 2000, `lost markers: ${total}`);
+      assert(elapsed < 50, `took ${elapsed.toFixed(1)}ms`);
+    });
+
+    // --- renderer integration ------------------------------------------
+
+    const renderer = new MapRenderer({
+      stage: document.getElementById("stage"),
+      map: document.getElementById("map"),
+      basemapCanvas: document.getElementById("basemap-canvas"),
+      featureCanvas: document.getElementById("feature-canvas"),
+      tooltip: document.getElementById("map-tooltip"),
+    });
+    const grid = { W: 400, H: 300, project: (x, y) => ({ x, y }) };
+    const base = {
+      grid, land: [], water: [], waterways: [], cities: [], waterLabels: [],
+      vessels: [], track: [], current: null, selected: null,
+      selectedPoint: null, highlight: null,
+    };
+    function client(x, y) {
+      const t = renderer.transform();
+      const s = renderer.toScreen({ x, y }, t);
+      return [renderer.rect.left + s.x, renderer.rect.top + s.y];
+    }
+    function pixel(sx, sy) {
+      const d = renderer.dpr;
+      return renderer.ctx.getImageData(Math.round(sx * d), Math.round(sy * d), 1, 1).data;
+    }
+
+    const jumpTrack = {
+      kind: "flagged", mmsi: "jumper", section: "teleport", selected: false,
+      // Grid width 400 makes the jump threshold 10 units.
+      points: [{ x: 40, y: 150 }, { x: 45, y: 150 }, { x: 50, y: 150 }, { x: 350, y: 150 }, { x: 355, y: 150 }],
+    };
+
+    check("an unselected jump is a stub: the middle of the jump is unpainted and unpickable", () => {
+      renderer.setView({ x: 0, y: 0, w: 400, h: 300 });
+      renderer.setScene({ ...base, flaggedTracks: [jumpTrack], incidents: [] });
+      renderer.refreshGeometry();
+      renderer.draw();
+      const t = renderer.transform();
+      const mid = renderer.toScreen({ x: 200, y: 150 }, t);
+      assert(pixel(mid.x, mid.y)[3] === 0, "full jump line was painted");
+      const nearStub = renderer.toScreen({ x: 50, y: 150 }, t);
+      assert(pixel(nearStub.x + 8, nearStub.y)[3] > 0, "stub was not painted");
+      const dest = renderer.toScreen({ x: 350, y: 150 }, t);
+      assert(pixel(dest.x - 3.4, dest.y)[3] > 0, "destination ring missing");
+      assert(renderer.pick(...client(200, 150)) === null, "hidden jump line is still pickable");
+      const piece = renderer.pick(...client(45, 150));
+      assert(piece && piece.kind === "flagged" && piece.mmsi === "jumper", "drawn piece not pickable");
+    });
+
+    check("the selected vessel's flagged jump is left to the full selected track", () => {
+      const selected = { ...jumpTrack, selected: true };
+      renderer.setScene({ ...base, flaggedTracks: [selected], incidents: [], selected: "jumper" });
+      renderer.draw();
+      assert(renderer.flaggedLayout.jumpGroups.length === 0, "selected vessel produced stubs");
+    });
+
+    check("the flagged layout is reused across vessel refreshes", () => {
+      const tracks = [jumpTrack];
+      renderer.setScene({ ...base, flaggedTracks: tracks, incidents: [] });
+      const layout = renderer.flaggedLayout;
+      renderer.setScene({ ...base, flaggedTracks: tracks, incidents: [], vessels: [] });
+      assert(renderer.flaggedLayout === layout, "layout rebuilt on a vessel-only change");
+    });
+
+    const incidents = [
+      { kind: "incident", mmsi: "a", code: "TELEPORT", x: 200, y: 100 },
+      { kind: "incident", mmsi: "b", code: "TELEPORT", x: 202, y: 101 },
+      { kind: "incident", mmsi: "c", code: "TELEPORT", x: 203, y: 99 },
+    ];
+    for (const m of incidents) m.to = { x: m.x, y: m.y };
+
+    check("low zoom: close incidents pick as one cluster badge", () => {
+      renderer.setView({ x: 0, y: 0, w: 400, h: 300 });
+      renderer.setScene({ ...base, flaggedTracks: [], incidents });
+      renderer.draw();
+      const pick = renderer.pick(...client(201.6, 100));
+      assert(pick && pick.kind === "cluster" && pick.count === 3, `picked ${pick?.kind}`);
+      assert(/3 incidents/.test(pick.label), "cluster label missing");
+    });
+
+    check("cluster cache survives pans and refreshes, rebuilds on zoom level", () => {
+      const cache = renderer.clusterCache;
+      const items = cache.items;
+      renderer.setView({ x: 10, y: 5, w: 400, h: 300 });
+      renderer.draw();
+      assert(cache.items === items, "pan rebuilt clusters");
+      renderer.setView({ x: 150, y: 50, w: 100, h: 75 });
+      renderer.draw();
+      assert(cache.items !== items, "zoom did not rebuild clusters");
+    });
+
+    check("deep zoom: the cluster splits and each incident is pickable", () => {
+      renderer.setView({ x: 190, y: 90, w: 25, h: 18.75 });
+      renderer.draw();
+      const pick = renderer.pick(...client(203, 99));
+      assert(pick && pick.kind === "incident" && pick.mmsi === "c", `picked ${pick?.kind}/${pick?.mmsi}`);
+    });
+
+    check("the selected vessel's incidents are never hidden in a cluster", () => {
+      const pinned = incidents.map((m, i) => ({ ...m, selected: i === 0 }));
+      renderer.setView({ x: 0, y: 0, w: 400, h: 300 });
+      renderer.setScene({ ...base, flaggedTracks: [], incidents: pinned, selected: "a" });
+      renderer.draw();
+      const items = renderer.clusterCache.items;
+      assert(items.includes(pinned[0]), "selected incident was clustered");
+      assert(items.some((i) => i.kind === "cluster" && i.count === 2), "others did not cluster");
+    });
+
+    const result = failures ? "fail" : "pass";
+    document.body.dataset.test = result;
+    lines.push(failures ? `${failures} check(s) failed` : "all checks passed");
+    document.getElementById("results").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

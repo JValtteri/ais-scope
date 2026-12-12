@@ -12,6 +12,9 @@
 // pointer events.
 
 import { sectionedTrackRuns } from "./track-sections.js";
+import {
+  clusterLevel, clusterMarkers, jumpStub, jumpThreshold, levelScale, splitJumps,
+} from "./map-clarity.js";
 
 const SHIP_TYPES = [
   "cargo", "tanker", "passenger", "fishing", "tug",
@@ -21,6 +24,20 @@ const HEADING_STEPS = 72;
 const SHIP_PATH = [[0, -7], [4, 6], [0, 3], [-4, 6]];
 const SHIP_SPRITE_CSS = 26;
 const GRID_CELL = 8;
+// A flagged-track segment longer than this share of the map width is a
+// position jump (~40 km on the Baltic grid). Unselected vessels draw it as a
+// short stub with an arrowhead; only the selected vessel shows the full line.
+const JUMP_MIN_FRACTION = 0.025;
+const JUMP_STUB_PX = 16;
+const JUMP_HEAD_PX = 6;
+// Incident markers closer than this on screen merge into one count badge.
+// Past CLUSTER_MAX_ZOOM (map width / view width) every marker is drawn alone,
+// so markers that share one position still become individually clickable.
+const CLUSTER_PX = 22;
+const CLUSTER_MAX_ZOOM = 12;
+// Stale vessels and tracks are dimmed, but every type colour stays at >= 3:1
+// against water and land (WCAG non-text contrast).
+const STALE_VESSEL_ALPHA = 0.65;
 
 function readPalette() {
   const style = getComputedStyle(document.documentElement);
@@ -120,6 +137,12 @@ function makeMarkerSprite(palette, kind, dpr) {
   if (kind === "point" || kind === "pointSelected" || kind === "start") {
     const r = kind === "pointSelected" ? 4.2 : kind === "start" ? 3.6 : 3.2;
     ctx.arc(c, c, r, 0, Math.PI * 2);
+  } else if (kind === "jumpEnd") {
+    // Hollow ring: the destination of a jump drawn as a stub.
+    ctx.strokeStyle = palette.teleport;
+    ctx.lineWidth = 1.6;
+    ctx.arc(c, c, 3.4, 0, Math.PI * 2);
+    ctx.fillStyle = palette.outline;
   } else if (kind === "gap" || kind === "teleport") {
     ctx.moveTo(c, c - 5);
     ctx.lineTo(c + 5, c);
@@ -160,11 +183,17 @@ export class MapRenderer {
     this.transformCache = { scale: 1, offX: 0, offY: 0 };
     this.scratch = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
     this.vesselGrid = new Map();
-    this.incidentGrid = new Map();
     this.pointGrid = new Map();
     this.lineGrid = new Map();
     this.pickLines = [];
     this.pointHits = [];
+    // Unselected flagged tracks split into ordinary pieces and jump stubs;
+    // rebuilt only when the flagged scene changes.
+    this.flaggedLayout = { source: null, width: undefined, tracks: [], jumpGroups: [] };
+    // Incident clusters for one zoom level; rebuilt on a zoom-level or
+    // incident-array change, never on pan or vessel refresh.
+    this.clusterCache = { incidents: null, level: NaN, items: [], grid: new Map() };
+    this.stub = { x: 0, y: 0, ux: 0, uy: 0, full: false, length: 0 };
 
     this.baseCtx = this.basemapCanvas.getContext("2d");
     this.ctx = this.featureCanvas.getContext("2d");
@@ -211,10 +240,45 @@ export class MapRenderer {
     this.sprites = {};
     for (const kind of [
       "pending", "reviewed", "selected", "gap", "teleport",
-      "point", "pointSelected", "start",
+      "point", "pointSelected", "start", "jumpEnd",
     ]) {
       this.sprites[kind] = makeMarkerSprite(this.palette, kind, dpr);
     }
+    this.badgeSprites = new Map();
+  }
+
+  // Count badges are rasterised once per (style, label) and reused.
+  badgeSprite(markerKind, count) {
+    const label = count > 99 ? "99+" : String(count);
+    const key = `${markerKind}|${label}`;
+    let sprite = this.badgeSprites.get(key);
+    if (sprite) return sprite;
+    const dpr = this.dpr || 1;
+    const size = label.length > 2 ? 30 : 24;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = Math.ceil(size * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const colors = {
+      pending: this.palette.warning, reviewed: this.palette.reviewed,
+      gap: this.palette.gap, teleport: this.palette.teleport,
+    };
+    const c = size / 2;
+    ctx.beginPath();
+    ctx.arc(c, c, c - 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = this.palette.outline;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = colors[markerKind] || this.palette.warning;
+    ctx.stroke();
+    ctx.fillStyle = this.palette.text;
+    ctx.font = "700 11px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, c, c + 0.5);
+    sprite = { canvas, size };
+    this.badgeSprites.set(key, sprite);
+    return sprite;
   }
 
   resize() {
@@ -328,7 +392,6 @@ export class MapRenderer {
 
   buildPickIndex() {
     this.vesselGrid = new Map();
-    this.incidentGrid = new Map();
     this.pointGrid = new Map();
     this.lineGrid = new Map();
     this.pickLines = [];
@@ -340,11 +403,7 @@ export class MapRenderer {
         MapRenderer.addToGrid(this.vesselGrid, vessel);
       }
     }
-    for (const incident of scene.incidents) {
-      if (Number.isFinite(incident.x) && Number.isFinite(incident.y)) {
-        MapRenderer.addToGrid(this.incidentGrid, incident);
-      }
-    }
+    // Incident picking goes through the per-zoom cluster grid (incidentItems).
     for (const [position, point] of scene.track.entries()) {
       if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
       const index = Number.isFinite(point.index) ? point.index : position;
@@ -352,14 +411,21 @@ export class MapRenderer {
       this.pointHits.push(hit);
       MapRenderer.addToGrid(this.pointGrid, hit);
     }
-    for (const track of scene.flaggedTracks) {
-      if (track.points.length < 2) continue;
+    // Vessel refreshes also rebuild the pick index; the jump split only
+    // depends on the flagged tracks, so keep it while that array is the same.
+    if (this.flaggedLayout.source !== scene.flaggedTracks ||
+        this.flaggedLayout.width !== scene.grid?.W) {
+      this.flaggedLayout = this.buildFlaggedLayout(scene);
+    }
+    for (const { track, pieces } of this.flaggedLayout.tracks) {
       const line = {
         kind: "flagged", mmsi: track.mmsi,
         anomaly: track.anomaly, points: track.points,
       };
       this.pickLines.push(line);
-      this.indexLine(line);
+      // Index only the drawn pieces: an invisible full-length jump line must
+      // not catch hovers across the map.
+      for (const points of pieces) this.indexLine(line, points);
     }
     if (scene.track.length >= 2) {
       const line = {
@@ -373,9 +439,9 @@ export class MapRenderer {
   // Lines are rasterised into projected-coordinate cells once per scene. A
   // hover then checks only the segments crossing the cells under the cursor,
   // even when the Baltic scene contains tens of thousands of flagged points.
-  indexLine(line) {
+  indexLine(line, points = line.points) {
     let previous = null;
-    for (const point of line.points) {
+    for (const point of points) {
       if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
       if (previous) this.indexSegment({ line, a: previous, b: point });
       previous = point;
@@ -406,6 +472,52 @@ export class MapRenderer {
       if (twice > -dy) { err -= dy; x += stepX; }
       if (twice < dx) { err += dx; y += stepY; }
     }
+  }
+
+  buildFlaggedLayout(scene) {
+    const minLength = (scene.grid?.W || 800) * JUMP_MIN_FRACTION;
+    const tracks = [];
+    const groups = new Map();
+    for (const track of scene.flaggedTracks) {
+      if (track.points.length < 2) continue;
+      const threshold = jumpThreshold(track.section, minLength);
+      if (threshold === Infinity) {
+        tracks.push({ track, pieces: [track.points] });
+        continue;
+      }
+      const { pieces, jumps } = splitJumps(track.points, threshold);
+      tracks.push({ track, pieces });
+      if (track.selected || !jumps.length) continue;
+      let group = groups.get(track.section);
+      if (!group) groups.set(track.section, (group = { section: track.section, jumps: [] }));
+      for (const jump of jumps) group.jumps.push(jump);
+    }
+    return {
+      source: scene.flaggedTracks, width: scene.grid?.W,
+      tracks, jumpGroups: [...groups.values()],
+    };
+  }
+
+  incidentItems(t) {
+    const cache = this.clusterCache;
+    const zoom = (this.scene.grid?.W || 800) / this.view.w;
+    const level = zoom >= CLUSTER_MAX_ZOOM ? Infinity : clusterLevel(t.scale);
+    if (cache.incidents === this.scene.incidents && cache.level === level) return cache;
+    const radius = level === Infinity ? 0 : CLUSTER_PX / levelScale(level);
+    cache.items = clusterMarkers(
+      this.scene.incidents, radius,
+      (incident) => this.incidentSpriteKind(incident),
+      (incident) => Boolean(incident.selected));
+    cache.grid = new Map();
+    for (const item of cache.items) {
+      if (item.kind === "cluster") {
+        item.label = `${item.count} incidents here · click to zoom in`;
+      }
+      MapRenderer.addToGrid(cache.grid, item);
+    }
+    cache.incidents = this.scene.incidents;
+    cache.level = level;
+    return cache;
   }
 
   static distanceToSegment(px, py, a, b) {
@@ -441,8 +553,9 @@ export class MapRenderer {
     for (const hit of MapRenderer.queryGrid(this.pointGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
       consider(hit, 7, 2);
     }
-    for (const incident of MapRenderer.queryGrid(this.incidentGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
-      consider(incident, 11, 6);
+    const incidentGrid = this.incidentItems(t).grid;
+    for (const item of MapRenderer.queryGrid(incidentGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
+      consider(item, item.kind === "cluster" ? 14 : 11, 6);
     }
     // A vessel and its newest track point share a location. Give the vessel a
     // stronger preference so clicking the ship fits its track instead of
@@ -735,7 +848,7 @@ export class MapRenderer {
     if (!section) {
       return {
         color: this.palette.accentBright, dash: [], width: 2.6,
-        alpha: stale ? 0.45 : 1,
+        alpha: stale ? STALE_VESSEL_ALPHA : 1,
       };
     }
     const color = section === "teleport" ? this.palette.teleport
@@ -763,12 +876,62 @@ export class MapRenderer {
   }
 
   drawFlaggedTracks(ctx, t) {
-    for (const track of this.scene.flaggedTracks) {
+    for (const { track, pieces } of this.flaggedLayout.tracks) {
       // The selected track owns its classified runs; painting its flagged
       // sections here as well would put a second dash under the selected one.
       if (track.selected) continue;
-      this.strokeSection(ctx, track.points, t, track.section, false);
+      for (const points of pieces) this.strokeSection(ctx, points, t, track.section, false);
     }
+    for (const group of this.flaggedLayout.jumpGroups) this.drawJumpStubs(ctx, t, group);
+  }
+
+  // One path per section style: a short solid stub from the jump origin, an
+  // arrowhead pointing at the destination, and a ring on the destination.
+  drawJumpStubs(ctx, t, group) {
+    const style = this.trackStyle(group.section, false);
+    const lines = new Path2D();
+    const heads = new Path2D();
+    const a = this.scratch[0];
+    const b = this.scratch[1];
+    const stub = this.stub;
+    const ends = this.sprites.jumpEnd;
+    const w = this.width, h = this.height, m = 24;
+    let drawn = 0;
+    for (const jump of group.jumps) {
+      this.toScreen(jump.a, t, a);
+      this.toScreen(jump.b, t, b);
+      if (b.x > -m && b.y > -m && b.x < w + m && b.y < h + m) {
+        ctx.drawImage(ends.canvas, b.x - ends.size / 2, b.y - ends.size / 2, ends.size, ends.size);
+      }
+      if (a.x < -m || a.y < -m || a.x > w + m || a.y > h + m) continue;
+      if (!jumpStub(a.x, a.y, b.x, b.y, JUMP_STUB_PX, stub)) continue;
+      lines.moveTo(a.x, a.y);
+      lines.lineTo(stub.x, stub.y);
+      const backX = stub.x - stub.ux * JUMP_HEAD_PX;
+      const backY = stub.y - stub.uy * JUMP_HEAD_PX;
+      const side = JUMP_HEAD_PX * 0.6;
+      heads.moveTo(stub.x + stub.ux * 2, stub.y + stub.uy * 2);
+      heads.lineTo(backX - stub.uy * side, backY + stub.ux * side);
+      heads.lineTo(backX + stub.uy * side, backY - stub.ux * side);
+      heads.closePath();
+      drawn++;
+    }
+    if (!drawn) return;
+    ctx.save();
+    ctx.globalAlpha = style.alpha;
+    ctx.lineCap = "round";
+    ctx.setLineDash([]);
+    ctx.strokeStyle = this.palette.halo;
+    ctx.lineWidth = style.width + 3;
+    ctx.stroke(lines);
+    ctx.lineWidth = 2;
+    ctx.stroke(heads);
+    ctx.strokeStyle = style.color;
+    ctx.lineWidth = style.width;
+    ctx.stroke(lines);
+    ctx.fillStyle = style.color;
+    ctx.fill(heads);
+    ctx.restore();
   }
 
   drawSelectedTrack(ctx, t) {
@@ -845,11 +1008,21 @@ export class MapRenderer {
 
   drawIncidents(ctx, t) {
     const p = this.scratch[0];
-    for (const incident of this.scene.incidents) {
+    const { items } = this.incidentItems(t);
+    // Clusters first so the selected vessel's own markers stay on top.
+    for (const item of items) {
+      if (item.kind !== "cluster") continue;
+      this.toScreen(item, t, p);
+      if (p.x < -20 || p.y < -20 || p.x > this.width + 20 || p.y > this.height + 20) continue;
+      const sprite = this.badgeSprite(item.markerKind, item.count);
+      ctx.drawImage(sprite.canvas, p.x - sprite.size / 2, p.y - sprite.size / 2, sprite.size, sprite.size);
+    }
+    for (const incident of items) {
+      if (incident.kind === "cluster") continue;
       // Incident evidence lines are part of the classified track sections now.
       // This layer only draws the event marker, so no second dashed line is
       // painted over the selected or unselected track.
-      this.toScreen(incident.to, t, p);
+      this.toScreen(incident.to || incident, t, p);
       if (p.x < -16 || p.y < -16 || p.x > this.width + 16 || p.y > this.height + 16) continue;
       const kind = this.incidentSpriteKind(incident);
       const sprite = this.sprites[kind];
@@ -876,7 +1049,7 @@ export class MapRenderer {
         ctx.lineWidth = 2;
         ctx.stroke();
       }
-      ctx.globalAlpha = vessel.stale ? 0.38 : 1;
+      ctx.globalAlpha = vessel.stale ? STALE_VESSEL_ALPHA : 1;
       ctx.drawImage(
         atlas.canvas, sx, sy, atlas.cell, atlas.cell,
         p.x - SHIP_SPRITE_CSS / 2, p.y - SHIP_SPRITE_CSS / 2,

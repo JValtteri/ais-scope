@@ -135,6 +135,17 @@ release, on a copy of the reference DB with `serve -poll 0`.
 The Playwright/Vitest stack below remains the longer-term automated target; the
 checks above are the automated headless/Go gate used for the no-build frontend.
 
+### 1.3 Layout checks
+
+`web/layout.test.html` (also run by `make test-frontend`) loads the real
+`index.html` in a 1440×900 and a 390×844 iframe with the API stubbed by a
+deterministic fixture (1,000 vessels, 60 high- and 40 lower-priority tracks),
+so it needs no backend or database. At both sizes it asserts that the page has
+no horizontal scroll, the sidebar tab row and the header each stay on one row,
+and the map uses at least 60 % of the viewport height; on the phone size only
+the part above the peeking bottom sheet counts. On desktop it also checks that
+the sidebar sits beside the map.
+
 ## 2. Backend unit tests
 
 ### 2.1 What must be pure and tested
