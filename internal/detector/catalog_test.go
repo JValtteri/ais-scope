@@ -9,7 +9,7 @@ func TestCatalogCoversAllDocumentedCategories(t *testing.T) {
 	items := Catalog()
 	want := []string{
 		TeleportDetector, "dark_gap", "speed_change", AnchorDropDetector, "sideslip",
-		"motion_inconsistent", "land", "identity", "correlated_jumps",
+		"motion_inconsistent", "land", "identity",
 		"suspected_collision", EncounterDetector,
 	}
 	got := make([]string, 0, len(items))

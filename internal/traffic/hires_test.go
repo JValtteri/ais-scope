@@ -394,3 +394,40 @@ func TestLateAnchorStatusGivesOneStopFindingLive(t *testing.T) {
 		t.Fatalf("stored stop findings = %v, want [ANCHOR_DROP]", codes)
 	}
 }
+
+// TestReseedSkipsSpoofedHeadings restarts the buffer on a track whose middle
+// hour was captured by a spoofing sink with a 60° crab angle. Live, those
+// fixes never reach the heading-offset statistic (liveFindingsLocked); after
+// a restart the reseeded ring must leave them out too, or the sideslip
+// baseline learns the spoofer's heading.
+func TestReseedSkipsSpoofedHeadings(t *testing.T) {
+	const perMin = 0.005535 // 10 kn eastbound at 59.9 N, in degrees of longitude
+	fixes := []core.Fix{}
+	for i := 0; i < 180; i++ {
+		at := testStart.Add(time.Duration(i) * time.Minute)
+		f := core.Fix{MMSI: 230000001, EventTS: at, ReceivedAt: at.Add(time.Second),
+			Lat: 59.9, Lon: 25 + float64(i)*perMin, PosAccuracy: true, MsgType: 1, Source: "test",
+			SOG: core.Ptr(10.0), COG: core.Ptr(90.0), Heading: core.Ptr(90.0), NavStatus: core.Ptr(0)}
+		if i >= 60 && i < 120 {
+			// Captured by the inland sink, ~450 km east, with a bogus heading.
+			f.Lat, f.Lon, f.Heading = 57.68, 32.53, core.Ptr(30.0)
+		}
+		fixes = append(fixes, f)
+	}
+	st := openTestStore(t)
+	if _, err := st.UpsertFixes(context.Background(), fixes); err != nil {
+		t.Fatal(err)
+	}
+	b := New(st, DefaultConfig())
+	if err := b.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	base := b.hires.baseline(230000001, fixes[len(fixes)-1].EventTS)
+	if base.Samples == 0 {
+		t.Fatal("reseeded ring has no heading samples")
+	}
+	if base.MeanDeg > 1 || base.MeanDeg < -1 || base.StdDeg > 1 {
+		t.Fatalf("baseline mean %.1f°, std %.1f° over %d samples; spoofed headings were counted",
+			base.MeanDeg, base.StdDeg, base.Samples)
+	}
+}

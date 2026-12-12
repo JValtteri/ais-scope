@@ -98,7 +98,7 @@
         "HEADING_OFFSET_PERSISTENT", "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE"]) {
         assert(isHighPriorityIncident({ code }), `${code} not high`);
       }
-      for (const code of ["TELEPORT", "POSITION_OUTLIER", "CORRELATED_POSITION_JUMPS",
+      for (const code of ["TELEPORT", "POSITION_OUTLIER",
         "GAP_IMPOSSIBLE_SPEED", "GAP_UNCOVERED", "GAP_AT_BERTH", "MOTION_DIRECTION_MISMATCH",
         "IMO_INVALID", "LAND_CROSSING"]) {
         assert(!isHighPriorityIncident({ code }), `${code} should be low`);

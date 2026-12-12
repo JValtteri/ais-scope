@@ -28,8 +28,8 @@ type Band struct {
 // Catalog returns every documented anomaly category. Status reflects which
 // detectors are wired into the default per-vessel detector set; thresholds
 // mirror the defaults in the detector implementations so the UI cannot drift
-// from the code. Pair and area detectors (identity conflicts, correlated
-// jumps, suspected collisions, encounters) are available through the detector
+// from the code. Pair and area detectors (identity conflicts, suspected
+// collisions, encounters) are available through the detector
 // package's cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
@@ -152,19 +152,6 @@ func Catalog() []Category {
 				{"Dimensions", "> 20% change mid-voyage"},
 				{"Static changes", "name/callsign/type change without a long gap or port call"},
 				{"Identifiers", "invalid IMO checksum or MID/flag mismatch"},
-			},
-		},
-		{
-			ID:      "correlated_jumps",
-			Name:    "Correlated position jumps",
-			Codes:   []string{"CORRELATED_POSITION_JUMPS"},
-			Status:  "active",
-			Summary: "Detects an area-level pattern where multiple vessels jump between the same source and target areas, which may indicate GNSS interference.",
-			Thresholds: []Threshold{
-				{"Window", "30 min of teleport events"},
-				{"Source cluster", "DBSCAN radius 10 km, ≥ 3 samples"},
-				{"Target cluster", "DBSCAN radius 100 m"},
-				{"Vessels", "≥ 3 distinct MMSIs"},
 			},
 		},
 		{

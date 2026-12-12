@@ -13,8 +13,8 @@
 //                                      AIS blackout as cover: the ship
 //                                      reappears far off its projected track
 //   Lower priority (family)
-//     jumps     TELEPORT, POSITION_OUTLIER, CORRELATED_POSITION_JUMPS,
-//               LAND_CROSSING, GAP_IMPOSSIBLE_SPEED (interference episodes:
+//     jumps     TELEPORT, POSITION_OUTLIER, LAND_CROSSING,
+//               GAP_IMPOSSIBLE_SPEED (interference episodes:
 //               a jump that the receiver happened not to see is still a jump)
 //     gaps      GAP_UNCOVERED, GAP_AT_BERTH (coverage holes, port calls)
 //     speed     SPEED_SPIKE, SPEED_INCONSISTENT_WITH_TRACK,
@@ -34,7 +34,7 @@ export const HIGH_PRIORITY_CODES = new Set([
 
 export const LOW_PRIORITY_FAMILIES = [
   { id: "jumps", label: "Position jumps", codes: ["TELEPORT", "POSITION_OUTLIER",
-    "CORRELATED_POSITION_JUMPS", "LAND_CROSSING", "GAP_IMPOSSIBLE_SPEED"] },
+    "LAND_CROSSING", "GAP_IMPOSSIBLE_SPEED"] },
   { id: "gaps", label: "Reception gaps", codes: ["GAP_UNCOVERED", "GAP_AT_BERTH"] },
   { id: "speed", label: "Speed and motion", codes: ["SPEED_SPIKE",
     "SPEED_INCONSISTENT_WITH_TRACK", "MOTION_SPEED_MISMATCH", "MOTION_DIRECTION_MISMATCH"] },

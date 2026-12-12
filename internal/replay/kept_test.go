@@ -40,7 +40,9 @@ func TestKeptCodesAreTheDenseFixDetectors(t *testing.T) {
 			t.Errorf("kept code %s is not in the detector catalog", code)
 		}
 	}
-	// Codes rebuilt from stored positions alone.
+	// Codes rebuilt from stored positions alone. CORRELATED_POSITION_JUMPS
+	// has no detector any more (INTERFERENCE_ZONE replaced it); it must not
+	// be kept, so a re-evaluation drops the legacy rows.
 	for _, code := range []string{"TELEPORT", "POSITION_OUTLIER", "GAP_PROJECTION_DEVIATION",
 		"GAP_COURSE_CHANGE", "GAP_IMPOSSIBLE_SPEED", "GAP_AT_BERTH", "CORRELATED_POSITION_JUMPS"} {
 		if IsKeptCode(code) {

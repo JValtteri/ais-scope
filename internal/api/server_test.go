@@ -89,15 +89,15 @@ func TestDetectorCatalog(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("detectors = %d %+v", code, body)
 	}
-	if body["count"] != float64(11) {
+	if body["count"] != float64(10) {
 		t.Fatalf("category count = %v", body["count"])
 	}
 	active, ok := body["active"].([]any)
-	if !ok || len(active) != 11 || active[0] != detector.TeleportDetector {
+	if !ok || len(active) != 10 || active[0] != detector.TeleportDetector {
 		t.Fatalf("active detectors = %v", body["active"])
 	}
 	items, ok := body["items"].([]any)
-	if !ok || len(items) != 11 {
+	if !ok || len(items) != 10 {
 		t.Fatalf("items = %v", body["items"])
 	}
 	teleport := items[0].(map[string]any)
@@ -302,4 +302,90 @@ func TestInvalidRequests(t *testing.T) {
 
 func urlQuery(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
+}
+
+// /health shows how much of the stored history flagged tracks take and how
+// far back unflagged traffic reaches, so cap pressure is visible.
+func TestHealthReportsFlaggedShare(t *testing.T) {
+	s, now := testServer(t)
+	if _, err := s.store.Prune(ctx(), now); err != nil {
+		t.Fatal(err)
+	}
+	_, body := get(t, s, "/api/v1/health")
+	storeData := body["store"].(map[string]any)
+	// One of the three positions belongs to the flagged vessel.
+	if storeData["flagged_positions"] != float64(1) {
+		t.Fatalf("flagged_positions = %v", storeData["flagged_positions"])
+	}
+	share, _ := storeData["flagged_position_share"].(float64)
+	if share < 0.33 || share > 0.34 {
+		t.Fatalf("flagged_position_share = %v", storeData["flagged_position_share"])
+	}
+	dbBytes, _ := storeData["db_bytes"].(float64)
+	est, _ := storeData["flagged_db_bytes_est"].(float64)
+	if est <= 0 || est > dbBytes/2 {
+		t.Fatalf("flagged_db_bytes_est = %v of %v", est, dbBytes)
+	}
+	// The oldest unflagged fix is one minute old.
+	horizon, _ := storeData["unflagged_horizon_hours"].(float64)
+	if horizon < 0.016 || horizon > 0.017 {
+		t.Fatalf("unflagged_horizon_hours = %v", storeData["unflagged_horizon_hours"])
+	}
+}
+
+// A regional interference zone has no vessel: /map/flags reports it in the
+// top-level "regional" array with its centre, radius, vessel count and span,
+// and the per-vessel "items" stay as they were.
+func TestMapFlagsRegionalZones(t *testing.T) {
+	s, now := testServer(t)
+	started := now.Add(-3 * time.Hour)
+	ended := now.Add(-30 * time.Minute)
+	zone := core.Anomaly{
+		MMSI: 0, Code: "INTERFERENCE_ZONE", DetectorVersion: "interference-v0.1",
+		StartedAt: started, EndedAt: ended, Severity: 0.6, Confidence: 0.85,
+		Summary: "Interference zone: 36 vessels jumped to within 2.0 km of 57.68 N 32.53 E in 24 h",
+		Evidence: json.RawMessage(`{"detector":"interference","zone_id":1,"lat":57.68,"lon":32.53,` +
+			`"radius_m":1500,"vessel_count":36,"jump_ends":54,"inland":true,"regional":true,` +
+			`"sample_mmsis":[230000001,230000002]}`),
+	}
+	if _, err := s.store.UpsertAnomalies(ctx(), []core.Anomaly{zone}); err != nil {
+		t.Fatal(err)
+	}
+	code, body := get(t, s, "/api/v1/map/flags")
+	if code != http.StatusOK {
+		t.Fatalf("flags = %d %+v", code, body)
+	}
+	items := body["items"].([]any)
+	if len(items) != 1 || body["count"] != float64(1) {
+		t.Fatalf("items = %+v, want only the vessel flag", items)
+	}
+	if items[0].(map[string]any)["mmsi"] != float64(230000001) {
+		t.Fatalf("item = %+v", items[0])
+	}
+	regional, ok := body["regional"].([]any)
+	if !ok || len(regional) != 1 {
+		t.Fatalf("regional = %+v", body["regional"])
+	}
+	z := regional[0].(map[string]any)
+	want := map[string]any{
+		"code": "INTERFERENCE_ZONE", "lat": 57.68, "lon": 32.53, "radius_m": float64(1500),
+		"vessel_count": float64(36), "inland": true,
+		"started_at": started.Format(time.RFC3339Nano), "ended_at": ended.Format(time.RFC3339Nano),
+		"summary": zone.Summary,
+	}
+	for k, v := range want {
+		if z[k] != v {
+			t.Errorf("regional[0].%s = %v, want %v", k, z[k], v)
+		}
+	}
+}
+
+// No zones still yields an empty array, so the UI never checks for null.
+func TestMapFlagsRegionalEmpty(t *testing.T) {
+	s, _ := testServer(t)
+	_, body := get(t, s, "/api/v1/map/flags")
+	regional, ok := body["regional"].([]any)
+	if !ok || len(regional) != 0 {
+		t.Fatalf("regional = %#v, want []", body["regional"])
+	}
 }

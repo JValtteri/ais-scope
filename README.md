@@ -92,7 +92,7 @@ review list under vessel details shows only the first flag of each incident.
 All detector families in the catalog are implemented. Per-vessel detectors
 (teleport, dark gap, speed change, sideslip, motion mismatch, identity, and
 land) run on each incoming fix; cross-vessel detectors (fleet identity
-conflicts, correlated jumps, suspected collisions, and encounters) run on a
+conflicts, suspected collisions, and encounters) run on a
 fleet-wide window during ingest. The land detector needs a validated coastline
 mask and stays silent until one is supplied, because the bundled shoreline is
 only a rendering layer. The encounter detector uses a small offline list of
@@ -117,7 +117,13 @@ and at least 5 km from a harbour; it ends once they are over 500 m apart for
 
 The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
 for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
-their history for one year. These limits are set with CLI flags only; there is
+their history for one year. When the byte cap forces deletions, unflagged
+history goes first, but flagged history may stay at most 4× as far back as the
+oldest unflagged position. Older findings are dropped first, lowest severity
+first, and then the flagged positions past that horizon. `/api/v1/health`
+reports `flagged_positions`, `flagged_position_share`, `flagged_db_bytes_est`
+and `unflagged_horizon_hours` (how far back unflagged traffic really reaches),
+all as of the last prune. These limits are set with CLI flags only; there is
 no runtime settings endpoint or admin UI. Data is pruned after each ingest
 batch. WAL journaling keeps committed data durable across restarts; the byte
 budget counts the database and its WAL/shared-memory files. The one-shot
@@ -251,6 +257,54 @@ collector stays well inside the 1 GB budget. Override it by setting
 the environment disables the built-in default. 64-bit Raspberry Pi OS (arm64)
 would give a little more headroom and speed but is optional.
 
+### Clearing superseded findings from a production database
+
+Findings from retuned rules keep their tracks protected until the size cap
+ages them out. The current binary does that by itself under cap pressure, so
+rewriting the database is optional. If you do want to rewrite it, follow
+these steps. `reevaluate` alone is not enough: it keeps every stored live
+finding whose code is in `replay.KeptCodes` (collisions, encounters, speed
+changes, motion mismatches) whatever its `detector_version`.
+
+1. Stop the server so nothing writes to the file. A copy taken while it runs
+   can miss the WAL.
+2. Back up every file of the database:
+   `mkdir -p backup && cp data/ais-scope.db* backup/`.
+3. List what is stored, and list the current versions in the source tree:
+
+   ```bash
+   sqlite3 data/ais-scope.db \
+     "SELECT detector_version, code, COUNT(*) FROM anomaly GROUP BY 1, 2 ORDER BY 1"
+   grep -h 'Version *= "' internal/detector/*.go
+   ```
+
+   A version is superseded when the same detector family has a newer one
+   (for example `suspected_collision-v0.2` once the code says `-v0.3`).
+4. Delete only the superseded versions. As of 2026-12-12 these are:
+
+   ```bash
+   sqlite3 data/ais-scope.db "DELETE FROM anomaly WHERE detector_version IN
+     ('suspected_collision-v0.2', 'encounter-v0.1', 'sideslip-v0.1', 'speed_change-v0.1');
+     PRAGMA wal_checkpoint(TRUNCATE);"
+   ```
+
+5. Optionally, bring the remaining findings up to the current rules. Run
+   `reevaluate` on a copy, check it, then swap the copy in:
+
+   ```bash
+   mkdir -p /tmp/reeval && cp data/ais-scope.db* /tmp/reeval/
+   ./ais-scope reevaluate -db /tmp/reeval/ais-scope.db -max-db-mb 100 -retention 96h
+   mv /tmp/reeval/ais-scope.db data/ais-scope.db && rm -f data/ais-scope.db-wal data/ais-scope.db-shm
+   ```
+
+   Pass the same `-max-db-mb` and `-retention` that `serve` uses. Before the
+   `mv`, the copy must have no `-wal` file left, or the swap loses its last
+   writes.
+6. Start the server. Unprotected history older than the unflagged retention
+   goes on the first prune. Watch `flagged_position_share` drop and
+   `unflagged_horizon_hours` grow in `/api/v1/health`. To restore the backup,
+   stop the server and copy the `backup/` files back.
+
 ## Recommended stack at a glance
 
 | Layer | Recommended | Main reason |
@@ -309,7 +363,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.1 for the detailed model.
   after 7 days and aggregated after 90 days.
 - **Detectors**: teleport/position jump, dark gap with projection deviation,
   sharp speed change, sustained sideslip, land crossing, identity conflict,
-  correlated position anomalies across vessels, and suspected collision
+  GNSS interference episodes and zones, and suspected collision
   (unconfirmed).
 - **Users**: anonymous, read-only triage UI; no accounts in the MVP. Review
   feedback is stored with a local anonymous identity and rate limits.

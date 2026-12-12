@@ -79,7 +79,7 @@ func DecidedLate(a core.Anomaly) bool {
 // vessel's whole ring for the batch stage would cost ~150 MB per poll at
 // 5,000 vessels on the Pi. Only vessels that came close to another get the
 // long window; everyone else gets the newest LiveShortFixes, which covers
-// the 10-minute collision window and the 30-minute correlated-jump window.
+// the 10-minute collision window.
 const (
 	pairCandidateCellM = 1000.0
 	pairSampleStep     = 5 * time.Minute

@@ -13,7 +13,7 @@
 
 import { sectionedTrackRuns } from "./track-sections.js";
 import {
-  clusterLevel, clusterMarkers, jumpStub, jumpThreshold, levelScale, splitJumps,
+  clusterLevel, clusterMarkers, inZone, jumpStub, jumpThreshold, levelScale, splitJumps,
 } from "./map-clarity.js";
 
 const SHIP_TYPES = [
@@ -38,6 +38,9 @@ const CLUSTER_MAX_ZOOM = 12;
 // Stale vessels and tracks are dimmed, but every type colour stays at >= 3:1
 // against water and land (WCAG non-text contrast).
 const STALE_VESSEL_ALPHA = 0.65;
+// A regional interference zone is about 2 km across, under a pixel at
+// overview zoom; it is drawn at least this large so it stays visible.
+const ZONE_MIN_PX = 10;
 
 function readPalette() {
   const style = getComputedStyle(document.documentElement);
@@ -78,7 +81,7 @@ function clamp(value, min, max) {
 function emptyScene() {
   return {
     land: [], water: [], waterways: [], cities: [], waterLabels: [],
-    vessels: [], flaggedTracks: [], incidents: [],
+    vessels: [], flaggedTracks: [], incidents: [], zones: [],
     track: [], current: null, trackStale: false, selected: null,
     selectedPoint: null, highlight: null,
     grid: null,
@@ -324,7 +327,7 @@ export class MapRenderer {
     }
     if (staticChanged) this.baseKey = null;
     const pickingChanged = !previous ||
-      ["vessels", "incidents", "track", "flaggedTracks", "selected"].some(
+      ["vessels", "incidents", "track", "flaggedTracks", "selected", "zones"].some(
         (key) => this.scene[key] !== previous[key]);
     if (pickingChanged) this.buildPickIndex();
     this.render();
@@ -414,6 +417,7 @@ export class MapRenderer {
     // Vessel refreshes also rebuild the pick index; the jump split only
     // depends on the flagged tracks, so keep it while that array is the same.
     if (this.flaggedLayout.source !== scene.flaggedTracks ||
+        this.flaggedLayout.zones !== scene.zones ||
         this.flaggedLayout.width !== scene.grid?.W) {
       this.flaggedLayout = this.buildFlaggedLayout(scene);
     }
@@ -478,6 +482,7 @@ export class MapRenderer {
     const minLength = (scene.grid?.W || 800) * JUMP_MIN_FRACTION;
     const tracks = [];
     const groups = new Map();
+    const zones = scene.zones || [];
     for (const track of scene.flaggedTracks) {
       if (track.points.length < 2) continue;
       const threshold = jumpThreshold(track.section, minLength);
@@ -490,10 +495,19 @@ export class MapRenderer {
       if (track.selected || !jumps.length) continue;
       let group = groups.get(track.section);
       if (!group) groups.set(track.section, (group = { section: track.section, jumps: [] }));
-      for (const jump of jumps) group.jumps.push(jump);
+      for (const jump of jumps) {
+        // The zone circle stands for every jump into or out of it: dozens of
+        // rings and stubs stacked on one spoofing sink say nothing more.
+        if (zones.length) {
+          jump.hideEnd = inZone(zones, jump.b);
+          jump.hideStub = inZone(zones, jump.a);
+          if (jump.hideEnd && jump.hideStub) continue;
+        }
+        group.jumps.push(jump);
+      }
     }
     return {
-      source: scene.flaggedTracks, width: scene.grid?.W,
+      source: scene.flaggedTracks, zones: scene.zones, width: scene.grid?.W,
       tracks, jumpGroups: [...groups.values()],
     };
   }
@@ -552,6 +566,9 @@ export class MapRenderer {
 
     for (const hit of MapRenderer.queryGrid(this.pointGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
       consider(hit, 7, 2);
+    }
+    for (const zone of this.scene.zones || []) {
+      consider(zone, Math.max(zone.r * t.scale, ZONE_MIN_PX) + 4, 0);
     }
     const incidentGrid = this.incidentItems(t).grid;
     for (const item of MapRenderer.queryGrid(incidentGrid, viewPoint.x, viewPoint.y, radiusUnits)) {
@@ -647,6 +664,7 @@ export class MapRenderer {
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, this.width, this.height);
+    this.drawZones(ctx, t);
     this.drawFlaggedTracks(ctx, t);
     this.drawSelectedTrack(ctx, t);
     this.drawTrackPoints(ctx, t);
@@ -900,10 +918,10 @@ export class MapRenderer {
     for (const jump of group.jumps) {
       this.toScreen(jump.a, t, a);
       this.toScreen(jump.b, t, b);
-      if (b.x > -m && b.y > -m && b.x < w + m && b.y < h + m) {
+      if (!jump.hideEnd && b.x > -m && b.y > -m && b.x < w + m && b.y < h + m) {
         ctx.drawImage(ends.canvas, b.x - ends.size / 2, b.y - ends.size / 2, ends.size, ends.size);
       }
-      if (a.x < -m || a.y < -m || a.x > w + m || a.y > h + m) continue;
+      if (jump.hideStub || a.x < -m || a.y < -m || a.x > w + m || a.y > h + m) continue;
       if (!jumpStub(a.x, a.y, b.x, b.y, JUMP_STUB_PX, stub)) continue;
       lines.moveTo(a.x, a.y);
       lines.lineTo(stub.x, stub.y);
@@ -931,6 +949,41 @@ export class MapRenderer {
     ctx.stroke(lines);
     ctx.fillStyle = style.color;
     ctx.fill(heads);
+    ctx.restore();
+  }
+
+  // Regional interference zones: a translucent circle with its label (vessel
+  // count and time span), under the tracks that jump into it.
+  drawZones(ctx, t) {
+    const zones = this.scene.zones;
+    if (!zones || !zones.length) return;
+    const p = this.scratch[0];
+    ctx.save();
+    ctx.font = "600 11px system-ui, sans-serif";
+    ctx.textBaseline = "middle";
+    for (const zone of zones) {
+      this.toScreen(zone, t, p);
+      const r = Math.max(zone.r * t.scale, ZONE_MIN_PX);
+      if (p.x < -r - 300 || p.y < -r - 20 || p.x > this.width + r || p.y > this.height + r + 20) continue;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.globalAlpha = 0.18;
+      ctx.fillStyle = this.palette.warning;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = this.palette.warning;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const label = zone.label || "";
+      if (!label) continue;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = this.palette.bg;
+      ctx.strokeText(label, p.x + r + 5, p.y);
+      ctx.fillStyle = this.palette.text;
+      ctx.fillText(label, p.x + r + 5, p.y);
+    }
     ctx.restore();
   }
 

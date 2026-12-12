@@ -767,3 +767,10 @@ func mathMin(a, b float64) float64 {
 	}
 	return b
 }
+
+func mathMax(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
