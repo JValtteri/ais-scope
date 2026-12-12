@@ -6,6 +6,7 @@ package replay
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -35,21 +36,34 @@ type Reporter func(Progress)
 type Options struct {
 	MaxFixes int
 	DryRun   bool
+	// Report asks Run to build a per-code and per-pattern Report comparing
+	// the stored anomaly table with the re-evaluated findings.
+	Report bool
+	// LandMask enables the land detector, as WithLandMask does live.
+	LandMask detector.LandMask
 }
 
 type Result struct {
-	Vessels   int
-	Fixes     int
-	Findings  int
+	Vessels int
+	Fixes   int
+	// Findings counts the rows the anomaly table holds afterwards (or would
+	// hold, with DryRun): the re-evaluated findings plus Kept.
+	Findings int
+	// Kept counts stored live findings with a KeptCodes code that were kept
+	// unchanged because their detectors cannot reproduce them.
+	Kept      int
 	Replaced  int
 	FlagCodes int
 	DryRun    bool
+	Report    *Report
 }
 
 // Run re-evaluates every stored vessel track with the current detector set and
 // replaces the anomaly table with the result. The detectors are pure functions
 // of a complete track, so replaying the whole history does not need the RAM
-// window the live ingester uses.
+// window the live ingester uses. Replacement is additive for KeptCodes: a
+// live finding whose detector needs denser fixes than are stored is kept, so
+// re-evaluation never deletes what it cannot reproduce.
 func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (Result, error) {
 	var result Result
 	if opts.MaxFixes <= 0 {
@@ -92,21 +106,7 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	result.Vessels = len(ids)
 	result.Fixes = totalFixes
-	total := len(ids)
 
-	start := time.Now()
-	set := detector.NewDefaultSet()
-	findings := []core.Anomaly{}
-	for i, mmsi := range ids {
-		findings = append(findings, set.Evaluate(tracks[mmsi])...)
-		if report != nil {
-			report(Progress{Done: i + 1, Total: total, Fixes: totalFixes, Elapsed: time.Since(start)})
-		}
-	}
-
-	// Cross-vessel findings need the whole fleet at once. They are deduplicated
-	// against the per-vessel findings below, since the batch stage also runs
-	// teleport detectors for its correlated-jump rule.
 	anyIDs := make([]any, 0, len(ids))
 	for _, id := range ids {
 		anyIDs = append(anyIDs, id)
@@ -115,22 +115,93 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	if err != nil {
 		return result, fmt.Errorf("load vessel metadata: %w", err)
 	}
-	findings = append(findings, detector.NewDefaultBatch().Evaluate(tracks, vessels)...)
-	findings = alignAndDeduplicate(tracks, findings)
-	findings = applyCooldown(findings, 60*time.Minute)
-	findings, flagCodes := assignIncidents(tracks, findings, nextID)
+	stored, err := st.Anomalies(ctx, time.Time{}, time.Time{}, math.MaxInt32)
+	if err != nil {
+		return result, fmt.Errorf("load stored anomalies: %w", err)
+	}
+	findings := markReevaluated(evaluate(tracks, ids, vessels, opts.LandMask, report, totalFixes))
+	kept := keptFindings(stored)
+	written, flagCodes := assignIncidents(tracks, mergeKept(findings, kept), nextID)
 
-	result.Findings = len(findings)
+	result.Findings = len(written)
+	result.Kept = len(kept)
 	result.FlagCodes = len(flagCodes)
+	if opts.Report {
+		// The rule output gets its own incident numbering, as if nothing had
+		// been kept, so it can be compared with other rule versions.
+		evaluated, _ := assignIncidents(tracks, append([]core.Anomaly(nil), findings...), nextID)
+		rep := NewReport(result, stored, evaluated, written, vessels)
+		result.Report = &rep
+	}
 	if opts.DryRun {
 		return result, nil
 	}
-	n, err := st.ReplaceIncidents(ctx, findings, flagCodes)
+	n, err := st.ReplaceIncidents(ctx, written, flagCodes)
 	if err != nil {
 		return result, fmt.Errorf("replace incidents: %w", err)
 	}
 	result.Findings = n
 	return result, nil
+}
+
+// Evaluate runs the same in-memory pipeline as Run over complete tracks:
+// the per-vessel detector set, the fleet batch stage, alignment with the
+// carrying fix, de-duplication and the live cooldown. Incident ids are not
+// assigned. Tracks are sorted in place. It is the entry point for scenario
+// tests, which have no store.
+func Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
+	return EvaluateMask(tracks, vessels, nil)
+}
+
+// EvaluateMask is Evaluate with a land mask (nil disables the land rules).
+func EvaluateMask(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, mask detector.LandMask) []core.Anomaly {
+	ids := make([]int64, 0, len(tracks))
+	for mmsi, fixes := range tracks {
+		if mmsi == 0 || len(fixes) == 0 {
+			continue
+		}
+		sort.Slice(fixes, func(i, j int) bool { return fixes[i].EventTS.Before(fixes[j].EventTS) })
+		ids = append(ids, mmsi)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return evaluate(tracks, ids, vessels, mask, nil, 0)
+}
+
+func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.Vessel,
+	mask detector.LandMask, report Reporter, totalFixes int) []core.Anomaly {
+	start := time.Now()
+	// Interference sees every fix first, in time order, as live does; the
+	// other rules then skip the fixes it marked spoofed (plan step 6).
+	interference := detector.NewInterference(detector.DefaultInterferenceConfig(), mask).KeepAll()
+	findings := interference.Scan(tracks)
+	set := detector.NewDefaultSet().WithInterference(interference)
+	if mask != nil {
+		set.WithLandMask(mask)
+	}
+	for i, mmsi := range ids {
+		findings = append(findings, set.EvaluateClass(tracks[mmsi], detector.ClassOf(vessels[mmsi]))...)
+		if report != nil {
+			report(Progress{Done: i + 1, Total: len(ids), Fixes: totalFixes, Elapsed: time.Since(start)})
+		}
+	}
+	// Cross-vessel findings need the whole fleet at once. They are deduplicated
+	// against the per-vessel findings below, since the batch stage also runs
+	// teleport detectors for its correlated-jump rule.
+	// History mode: the whole stored history is one snapshot, so the pair
+	// detectors must cover every pair's whole overlap (finding A7).
+	batch := detector.NewDefaultBatch()
+	batch.History = true
+	batch.Interference = interference
+	findings = append(findings, batch.Evaluate(tracks, vessels)...)
+	return Finalise(tracks, findings)
+}
+
+// Finalise applies the post-detector rules shared by re-evaluation and the
+// live buffer: every finding is placed on the fix that carried it, repeats are
+// dropped, and the 60-minute teleport/simultaneous-position cooldown applies.
+func Finalise(tracks map[int64][]core.Fix, findings []core.Anomaly) []core.Anomaly {
+	findings = alignAndDeduplicate(tracks, findings)
+	return applyCooldown(findings, 60*time.Minute)
 }
 
 type anomalyKey struct {
@@ -147,6 +218,11 @@ type anomalyKey struct {
 func alignAndDeduplicate(tracks map[int64][]core.Fix, findings []core.Anomaly) []core.Anomaly {
 	aligned := make([]core.Anomaly, 0, len(findings))
 	for _, a := range findings {
+		if a.MMSI == 0 {
+			// A regional finding (INTERFERENCE_ZONE) has no carrying fix.
+			aligned = append(aligned, a)
+			continue
+		}
 		fixes := tracks[a.MMSI]
 		if len(fixes) == 0 {
 			continue
@@ -257,6 +333,14 @@ func assignIncidents(tracks map[int64][]core.Fix, findings []core.Anomaly, nextI
 					MMSI: mmsi, EventTS: fix.EventTS, Code: flagCode,
 				})
 			}
+		}
+	}
+	// A kept live finding can end on a fix that was never stored. It still
+	// needs an incident of its own.
+	for i := range findings {
+		if findings[i].IncidentID == 0 {
+			nextID++
+			findings[i].IncidentID = nextID
 		}
 	}
 	return findings, updates

@@ -133,3 +133,82 @@ func TestBuiltInHarbourDistance(t *testing.T) {
 		t.Fatalf("open-water harbour distance = %v, want ≥ 5 km", got)
 	}
 }
+
+// The pilot-boat pair seen at 59.81 N 22.91 E lies in the Hanko approach.
+func TestBuiltInHarbourCoversHankoApproach(t *testing.T) {
+	if got := HarbourDistanceM(59.8088, 22.9106, t0); got >= ServiceCraftHarbourM {
+		t.Fatalf("Hanko approach harbour distance = %v, want < %v", got, ServiceCraftHarbourM)
+	}
+}
+
+func shipTypes(types map[int64]int) map[int64]core.Vessel {
+	out := map[int64]core.Vessel{}
+	for mmsi, code := range types {
+		out[mmsi] = core.Vessel{MMSI: mmsi, ShipType: core.Ptr(code)}
+	}
+	return out
+}
+
+func TestEncounterExcludesServiceCraftInHarbourApproach(t *testing.T) {
+	a, b := encounterTracks(20, 60, 2)
+	tracks := map[int64][]core.Fix{230000001: a, 230000002: b}
+	approach := func(lat, lon float64, at time.Time) float64 { return 10000 }
+	pilot := shipTypes(map[int64]int{230000001: 70, 230000002: 50})
+	if dets := NewEncounter(DefaultEncounterConfig()).EvaluateCandidates(tracks, pilot, NoPort, approach, nil); len(dets) != 0 {
+		t.Fatalf("pilot boarding produced %v", codes(dets))
+	}
+	cargo := shipTypes(map[int64]int{230000001: 70, 230000002: 70})
+	wantCode(t, NewEncounter(DefaultEncounterConfig()).EvaluateCandidates(tracks, cargo, NoPort, approach, nil), EncounterCode)
+	offshore := func(lat, lon float64, at time.Time) float64 { return 30000 }
+	wantCode(t, NewEncounter(DefaultEncounterConfig()).EvaluateCandidates(tracks, pilot, NoPort, offshore, nil), EncounterCode)
+}
+
+// interdictionTracks: b runs at fastKn towards a, which slows from 10 kn to a
+// stop; they lie alongside for 20 min, then b leaves at 10 kn.
+func interdictionTracks(fastKn float64) ([]core.Fix, []core.Fix) {
+	const step = 30 * time.Second
+	const mPerDegLon = 111320 * 0.5150 // cos(59°)
+	a, b := []core.Fix{}, []core.Fix{}
+	stopAt, leaveAt, end := 20*time.Minute, 40*time.Minute, 100*time.Minute
+	for at := time.Duration(0); at <= end; at += step {
+		// a: 10 kn east, decelerating over the 5 min before stopAt.
+		sogA := 10.0
+		switch {
+		case at >= stopAt:
+			sogA = 0
+		case at > stopAt-5*time.Minute:
+			sogA = 10 * (stopAt - at).Minutes() / 5
+		}
+		a = append(a, fix(at.Seconds(), 59.0, 20.0, withMMSI(230000001), withSOG(sogA), withCOG(90), withHDG(90)))
+		// b: approaches from the west at fastKn, alongside 20 m off, then
+		// departs east at 10 kn.
+		var offsetM, sogB float64
+		switch {
+		case at < stopAt:
+			offsetM, sogB = -(stopAt-at).Hours()*fastKn*1852-20, fastKn
+			if at > stopAt-2*time.Minute {
+				offsetM, sogB = -20, 2
+			}
+		case at < leaveAt:
+			offsetM, sogB = -20, 0
+		default:
+			offsetM, sogB = -20+(at-leaveAt).Hours()*10*1852, 10
+		}
+		b = append(b, fix(at.Seconds(), 59.0, 20.0+offsetM/mPerDegLon, withMMSI(230000002), withSOG(sogB), withCOG(90), withHDG(90)))
+	}
+	return a, b
+}
+
+func TestEncounterKindInterdictionNeedsFastApproach(t *testing.T) {
+	a, b := interdictionTracks(20)
+	got := wantCode(t, NewEncounter(DefaultEncounterConfig()).EvaluatePair(a, b, NoPort, NoHarbours), EncounterCode)
+	ev := evidence(t, got)
+	if ev["kind"] != EncounterInterdiction || ev["approaching_mmsi"] != float64(230000002) || ev["stopped_mmsi"] != float64(230000001) {
+		t.Fatalf("kind = %v approaching = %v stopped = %v, want interdiction by 230000002", ev["kind"], ev["approaching_mmsi"], ev["stopped_mmsi"])
+	}
+	a, b = interdictionTracks(12)
+	got = wantCode(t, NewEncounter(DefaultEncounterConfig()).EvaluatePair(a, b, NoPort, NoHarbours), EncounterCode)
+	if kind := evidence(t, got)["kind"]; kind != EncounterRendezvous {
+		t.Fatalf("12 kn approach kind = %v, want rendezvous", kind)
+	}
+}

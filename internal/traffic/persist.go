@@ -44,13 +44,22 @@ type persistState struct {
 }
 
 // queueFixesLocked schedules fixes for the next persist. Callers hold b.mu.
+// Their high-resolution ring copies count as persisted from here on: a
+// failed write is retried from the queue, so an evidence window never needs
+// to write them again.
 func (b *Buffer) queueFixesLocked(fixes ...core.Fix) {
 	b.persist.queued.fixes = append(b.persist.queued.fixes, fixes...)
+	b.hires.markPersisted(fixes)
 }
 
 // queueAnomaliesLocked schedules anomalies for the next persist. Callers hold b.mu.
 func (b *Buffer) queueAnomaliesLocked(anomalies []core.Anomaly) {
 	b.persist.queued.anomalies = append(b.persist.queued.anomalies, anomalies...)
+	for _, a := range anomalies {
+		if a.RelatedMMSI != 0 {
+			b.related[a.RelatedMMSI] = true
+		}
+	}
 }
 
 // resetPersistLocked drops unsaved writes. Load uses it: the state it

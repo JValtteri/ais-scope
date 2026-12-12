@@ -1,0 +1,27 @@
+{
+  "name": "priority-anchor-drop",
+  "kind": "priority",
+  "plan": "Priority 2: anchor drop while underway. Finding A5.",
+  "description": "A 120 m cargo ship at 10 kn in open water 75 km from Helsinki drops from 10 kn to 1.5 kn in 4 min, switches nav status to 1 (at anchor), and its heading swings to the wind.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000121, "name": "AD CARGO", "ship_type": 70, "length_m": 120,
+     "lat": 59.75, "lon": 23.5,
+     "legs": [
+       {"min": 30, "sog": 10, "cog": 75, "nav": 0},
+       {"min": 4, "sog": 10, "sog_to": 1.5, "cog": 75},
+       {"min": 15, "sog": 0.3, "cog": 200, "hdg": 75, "hdg_to": 200, "nav": 1},
+       {"min": 30, "sog": 0.2, "cog": 200, "hdg": 200}
+     ]}
+  ],
+  "expect": [
+    {"id": "drop", "codes": ["ANCHOR_DROP"], "min": 1, "max": 1,
+     "why": "10 to 1.5 kn in 4 min away from port with nav status 1 is an anchor drop"},
+    {"id": "corroborated-by-nav", "codes": ["ANCHOR_DROP"], "evidence": {"nav_status_anchor": true}, "min": 1,
+     "why": "nav status 1 arrives with the stop, before the heading has swung, and decides the finding at once"},
+    {"id": "no-speed-drop", "codes": ["SPEED_DROP", "SPEED_INCONSISTENT_WITH_TRACK"], "max": 0,
+     "why": "8.5 kn in 4 min is within what a 120 m ship can do, so it is not a physically implausible speed change"},
+    {"id": "no-sideslip-at-anchor", "codes": ["SIDESLIP"], "max": 0,
+     "why": "heading swinging at anchor (SOG < 2 kn) is not sideslip"}
+  ]
+}

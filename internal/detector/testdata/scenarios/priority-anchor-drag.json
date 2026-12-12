@@ -1,0 +1,25 @@
+{
+  "name": "priority-anchor-drag",
+  "kind": "priority",
+  "plan": "Priority 3: sideslip from a dragged anchor (Eagle S pattern). Findings A2, A4.",
+  "description": "A 230 m tanker in the Gulf of Finland, 44 km from Helsinki, slows from 10 to about 7 kn and drags for 60 min (13 km): COG stays 255 while the heading sits 25-35 deg off it, and SOG saw-tooths by 1.5 kn as the anchor bites and slips. It then recovers to 9 kn on a normal heading.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000131, "name": "DRAG TANKER", "ship_type": 80, "length_m": 230,
+     "lat": 59.86, "lon": 24.4,
+     "legs": [
+       {"min": 20, "sog": 10, "cog": 255, "nav": 0},
+       {"min": 3, "sog": 10, "sog_to": 7, "cog": 255, "hdg_offset": 0, "hdg_offset_to": 25},
+       {"min": 60, "sog": 7, "cog": 255, "hdg_offset": 25, "hdg_offset_to": 35,
+        "saw": {"amp_kn": 1.5, "period_min": 6}},
+       {"min": 3, "sog": 7, "sog_to": 9, "cog": 255, "hdg_offset": 35, "hdg_offset_to": 0},
+       {"min": 20, "sog": 9, "cog": 255}
+     ]}
+  ],
+  "expect": [
+    {"id": "sideslip", "codes": ["SIDESLIP"], "min": 1,
+     "why": "a sustained 25-35 deg COG-heading divergence over 13 km at 7 kn is a sideslip"},
+    {"id": "one-episode", "codes": ["SIDESLIP"], "max": 1,
+     "why": "one drag is one finding whose severity grows with duration and distance dragged"}
+  ]
+}

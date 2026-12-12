@@ -220,14 +220,14 @@ func (x *replayIndex) asOf(ts int64, bbox core.BBox, overlay map[int64]core.Fix)
 // step with disk, including RAM-only history that would be pruned once it is
 // flushed. The horizon is unchanged: below a cutoff, SQLite holds the same
 // (pruned) set of vessels as the index.
-func (x *replayIndex) prune(unflaggedCut, flaggedCut int64, flagged map[int64]bool) {
+func (x *replayIndex) prune(unflaggedCut, flaggedCut int64, flagged func(int64) bool) {
 	if x.fixes == 0 || x.oldest >= max(unflaggedCut, flaggedCut) {
 		return
 	}
 	dropped := false
 	for mmsi, tr := range x.tracks {
 		cut := unflaggedCut
-		if flagged[mmsi] {
+		if flagged(mmsi) {
 			cut = flaggedCut
 		}
 		if f, ok := tr.series.First(); !ok || f.TS >= cut {

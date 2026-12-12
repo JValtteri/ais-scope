@@ -1,0 +1,21 @@
+{
+  "name": "noise-ferry-leaves-coverage",
+  "kind": "noise",
+  "plan": "Noise: ferry leaving Finnish coverage. Finding B4.",
+  "description": "A Turku-Stockholm cruise ferry (VIKING GRACE pattern) leaves Finnish AIS coverage westbound at 17.7 kn south of Aland and reappears 7.25 h later eastbound at 12.7 kn on the return crossing, west of where it disappeared.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000221, "name": "FERRY WEST", "ship_type": 60, "length_m": 218,
+     "lat": 60.0, "lon": 19.55,
+     "legs": [
+       {"min": 40, "sog": 17.7, "cog": 250, "nav": 0},
+       {"min": 435, "to": {"lat": 59.565, "lon": 18.643}, "dark": true},
+       {"min": 40, "sog": 12.7, "cog": 60}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "a ferry crossing out of Finnish coverage and back is a coverage gap, not a blackout",
+     "pending": {"*": "step 5: DarkGap has no coverage mask (every gap counts as covered) and dead-reckons 17.7 kn over 7 h, giving GAP_PROJECTION_DEVIATION"}}
+  ]
+}

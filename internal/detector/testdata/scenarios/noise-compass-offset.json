@@ -1,0 +1,31 @@
+{
+  "name": "noise-compass-offset",
+  "kind": "noise",
+  "plan": "Noise: a misaligned compass or heading sensor. Plan step 4 (sideslip), finding A4.",
+  "description": "A 140 m cargo ship whose heading reads 32 deg off its course from the moment it is first seen sails for 4 h in the Gulf of Finland: a 60 deg course change, then a slow-down from 12 to 5 kn. The offset never changes, so the 24 h heading statistic has not learnt it yet in the first 6 h. A second ship crabs 15 deg in a cross-current for 40 min, a normal leeway.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000261, "name": "OFFSET CARGO", "ship_type": 70, "length_m": 140,
+     "lat": 59.75, "lon": 23.2,
+     "legs": [
+       {"min": 90, "sog": 12, "cog": 80, "hdg_offset": 32, "nav": 0},
+       {"min": 6, "sog": 12, "cog": 80, "cog_to": 140, "hdg_offset": 32},
+       {"min": 60, "sog": 12, "cog": 140, "hdg_offset": 32},
+       {"min": 10, "sog": 12, "sog_to": 5, "cog": 140, "hdg_offset": 32},
+       {"min": 74, "sog": 5, "cog": 140, "hdg_offset": 32}
+     ]},
+    {"mmsi": 230000262, "name": "LEEWAY COASTER", "ship_type": 70, "length_m": 90,
+     "lat": 59.9, "lon": 24.6,
+     "legs": [
+       {"min": 30, "sog": 8, "cog": 260, "nav": 0},
+       {"min": 3, "sog": 8, "cog": 260, "hdg_offset": 0, "hdg_offset_to": 15},
+       {"min": 40, "sog": 8, "cog": 260, "hdg_offset": 15},
+       {"min": 3, "sog": 8, "cog": 260, "hdg_offset": 15, "hdg_offset_to": 0},
+       {"min": 30, "sog": 8, "cog": 260}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-sideslip", "codes": ["SIDESLIP"], "max": 0,
+     "why": "a heading offset present from first sight and unchanged through a turn and a slow-down is a sensor error, and 15 deg of leeway is normal; neither is a drag"}
+  ]
+}

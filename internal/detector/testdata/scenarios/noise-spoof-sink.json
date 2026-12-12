@@ -1,0 +1,42 @@
+{
+  "name": "noise-spoof-sink",
+  "kind": "noise",
+  "plan": "Noise: GNSS spoofing sink at 57.68N 32.53E. Findings B1, B3.",
+  "description": "Three ships eastbound in the eastern Gulf of Finland, 40 min apart (too sparse for CORRELATED_POSITION_JUMPS), each have their reported position captured by the inland spoofing sink for an hour with a spoofed 75 kn SOG; fixes at the sink thin out to one every 25 min. Then their real positions return.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 273000201, "name": "SINK ONE", "ship_type": 70, "length_m": 140,
+     "lat": 59.95, "lon": 26.6,
+     "legs": [
+       {"min": 30, "sog": 10, "cog": 90, "nav": 0},
+       {"min": 10, "sog": 10, "cog": 90, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 75}},
+       {"min": 50, "sog": 10, "cog": 90, "step_s": 1500, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 75}},
+       {"min": 40, "sog": 10, "cog": 90}
+     ]},
+    {"mmsi": 273000202, "name": "SINK TWO", "ship_type": 80, "length_m": 180, "offset_min": 40,
+     "lat": 59.9, "lon": 26.4,
+     "legs": [
+       {"min": 30, "sog": 11, "cog": 85, "nav": 0},
+       {"min": 10, "sog": 11, "cog": 85, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 76}},
+       {"min": 50, "sog": 11, "cog": 85, "step_s": 1500, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 76}},
+       {"min": 40, "sog": 11, "cog": 85}
+     ]},
+    {"mmsi": 273000203, "name": "SINK THREE", "ship_type": 52, "length_m": 30, "offset_min": 80,
+     "lat": 60.0, "lon": 26.9,
+     "legs": [
+       {"min": 30, "sog": 9, "cog": 100, "nav": 0},
+       {"min": 10, "sog": 9, "cog": 100, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 74}},
+       {"min": 50, "sog": 9, "cog": 100, "step_s": 1500, "spoof": {"lat": 57.68, "lon": 32.53, "jitter_m": 800, "sog": 74}},
+       {"min": 40, "sog": 9, "cog": 100}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "spoofed positions and SOG must not produce gap, speed or other priority findings"},
+    {"id": "noted-once-per-vessel", "codes": ["TELEPORT", "POSITION_OUTLIER", "INTERFERENCE_EPISODE"],
+     "per_vessel": true, "min": 1, "max": 1,
+     "why": "each vessel's visit to the sink is one interference episode"},
+    {"id": "zone", "codes": ["INTERFERENCE_ZONE"], "min": 1, "max": 1,
+     "why": "three MMSIs jumping to the same point within 24 h make one known-sink zone finding (code name provisional)"}
+  ]
+}

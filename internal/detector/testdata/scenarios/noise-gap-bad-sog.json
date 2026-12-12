@@ -1,0 +1,21 @@
+{
+  "name": "noise-gap-bad-sog",
+  "kind": "noise",
+  "plan": "Noise: gap with an implausible reported SOG. Findings B3, B5.",
+  "description": "A 15 m SAR boat (LIFEGUARD 002 pattern) in the Bothnian Bay barely moves but reports 62 kn SOG. It goes silent for 17 h and reappears 3 km away reporting 53 kn.",
+  "start": "2026-03-01T08:00:00Z",
+  "vessels": [
+    {"mmsi": 230000231, "name": "BAD SOG SAR", "ship_type": 51, "length_m": 15,
+     "lat": 63.7791, "lon": 20.3066,
+     "legs": [
+       {"min": 30, "sog": 0.2, "cog": 330, "report_sog": 62, "nav": 0},
+       {"min": 1020, "to": {"lat": 63.8019, "lon": 20.2618}, "dark": true},
+       {"min": 30, "sog": 0.2, "cog": 330, "report_sog": 53}
+     ]}
+  ],
+  "expect": [
+    {"id": "no-priority", "codes": ["@priority"], "max": 0,
+     "why": "a pre-gap SOG above the vessel's v_max must not drive a projection, and 3 km in 17 h is not a deviation",
+     "pending": {"*": "step 5: DarkGap dead-reckons the reported 62 kn over 17 h (about 1,950 km) and flags GAP_PROJECTION_DEVIATION"}}
+  ]
+}

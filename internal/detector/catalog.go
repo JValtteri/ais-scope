@@ -34,6 +34,9 @@ type Band struct {
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
 	gapCfg := DefaultDarkGapConfig()
+	adCfg := DefaultAnchorDropConfig()
+	ssCfg := DefaultSideslipConfig()
+	landCfg := CoarseLandConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -71,12 +74,27 @@ func Catalog() []Category {
 			Name:    "Sharp speed change",
 			Codes:   []string{"SPEED_SPIKE", "SPEED_DROP", "SPEED_INCONSISTENT_WITH_TRACK"},
 			Status:  "active",
-			Summary: "Compares median SOG before and after a point against what the ship type can physically accelerate to.",
+			Summary: "Compares median SOG before and after a point against what the vessel can physically change speed by under its own power.",
 			Thresholds: []Threshold{
 				{"Window", "5 min before/after, median of 5 samples"},
-				{"Trigger", "ΔSOG ≥ min(12 kn, acceleration limit × 5)"},
+				{"Trigger", "ΔSOG ≥ min(12 kn, speed-change limit × 5)"},
+				{"Speed-change limit", "330 / length kn/min, clamped to 0.75–6; without a length by type"},
 				{"Type limits", "tanker 1.5, cargo 2.0, passenger 5.0, high-speed 8.0, tug 6.0, fishing 4.0, other 4.0 kn/min"},
-				{"Guards", "SOG > 2 kn before; ROT < 20°/min; outside ports"},
+				{"Guards", "SOG > 2 kn before; ROT < 20°/min; outside ports; a drop into nav status 1 is left to anchor drop"},
+			},
+		},
+		{
+			ID:      AnchorDropDetector,
+			Name:    "Anchor dropped while underway",
+			Codes:   []string{AnchorDropCode},
+			Status:  "active",
+			Summary: "A sudden stop in open water that the vessel then confirms as anchoring: it reports being at anchor or its heading swings to the wind or current.",
+			Thresholds: []Threshold{
+				{"Cruising", "highest 5-min median SOG in the 20 min before ≥ " + num(adCfg.MinCruiseSOGKn) + " kn"},
+				{"Stop", "from 80% of cruising speed to < " + num(adCfg.MaxStopSOGKn) + " kn within 15 min, then 3 fixes below it"},
+				{"Deceleration", "≥ " + num(adCfg.MinDecelRatio*100) + "% of the vessel's speed-change limit (330 / length kn/min, or by type)"},
+				{"Corroboration", "nav status 1, or heading swing ≥ " + num(adCfg.MinSwingDeg) + "°, within 30 min of the stop"},
+				{"Harbour distance", "≥ " + num(adCfg.MinHarbourDistM) + " m, outside port/anchorage mask"},
 			},
 		},
 		{
@@ -84,14 +102,15 @@ func Catalog() []Category {
 			Name:    "Sustained heading/course mismatch",
 			Codes:   []string{"SIDESLIP", "HEADING_OFFSET_PERSISTENT"},
 			Status:  "active",
-			Summary: "Looks for a vessel moving sideways relative to its bow for longer than currents or a turn can explain.",
+			Summary: "Looks for an anchor-drag episode: a vessel moving sideways relative to its bow, above its own usual offset, for longer than currents or a turn can explain. One finding per episode.",
 			Thresholds: []Threshold{
-				{"Window", "≥ 5 fixes in 10 min"},
-				{"Crab angle", "median |COG − heading| ≥ 30° for ≥ 10 min"},
-				{"Lateral offset", "≥ 500 m"},
-				{"Speed", "SOG ≥ 4 kn; heading offset suppressed below 1 kn"},
-				{"Underway only", "no heading offset while anchored, moored, or aground"},
-				{"Turn exclusion", "ROT < 20°/min and |ΔCOG| < 30°"},
+				{"Divergence", "trailing " + num(ssCfg.TrailWindow.Minutes()) + "-min median |COG − heading − baseline| ≥ " + num(ssCfg.MinCrabDeg) + "°"},
+				{"Baseline", "the vessel's 24 h heading offset, once it covers ≥ " + num(ssCfg.ConstantBiasDuration.Hours()) + " h with std < " + num(ssCfg.ConstantBiasStdDeg) + "°"},
+				{"Onset", "≥ " + num(ssCfg.OnsetClean.Minutes()) + " min of heading within " + num(ssCfg.CleanCrabDeg) + "° of course just before"},
+				{"Episode", "≥ " + num(ssCfg.MinDuration.Minutes()) + " min, ≥ " + num(ssCfg.MinLateralM) + " m sideways; ends after " + num(ssCfg.EndQuiet.Minutes()) + " min without divergence, or reported at " + num(ssCfg.MaxEpisode.Minutes()) + " min if still going"},
+				{"Speed", "SOG > " + num(ssCfg.MinDragSOGKn) + " kn"},
+				{"Underway only", "not while anchored, moored, aground, or in port"},
+				{"Turn exclusion", "ROT < " + num(ssCfg.MaxROTDegMin) + "°/min and |ΔCOG| < " + num(ssCfg.MaxCOGChangeDeg) + "° over the trail"},
 				{"Persistent bias", "std < 5° for > 6 h (lower severity)"},
 			},
 		},
@@ -115,11 +134,11 @@ func Catalog() []Category {
 			Status:  "active",
 			Summary: "Checks the sampled path against a buffered land mask; a single bad fix is treated as an outlier instead.",
 			Thresholds: []Threshold{
-				{"Sampling", "every 200 m with a 300 m inland buffer"},
-				{"Fix rule", "≥ 3 fixes ≥ 1 km inland"},
-				{"Path rule", "≥ 2 km inland continuously"},
+				{"Sampling", "every " + num(landCfg.SampleStepM) + " m with a " + num(landCfg.BufferM/1000) + " km inland buffer"},
+				{"Fix rule", "≥ " + num(float64(landCfg.MinInlandFixes)) + " fixes ≥ " + num(landCfg.MinInlandFixM/1000) + " km inland"},
+				{"Path rule", "≥ " + num(landCfg.MinInlandPathM/1000) + " km inland continuously"},
 				{"Single fix", "downgraded to POSITION_OUTLIER"},
-				{"Land mask", "requires a validated coastline; silent without one"},
+				{"Land mask", "bundled map coastline minus lakes; coarse, so only points far inland count"},
 			},
 		},
 		{
@@ -163,6 +182,8 @@ func Catalog() []Category {
 				{"Anchored vessel", "majority at-anchor/moored/aground status suppresses"},
 				{"Significant change", "speed ≥ 2 kn, course ≥ 30°, or sideslip ≥ 30°"},
 				{"Speed drop", "≥ 70% within 3 min or 6 kn → 2 kn"},
+				{"Controlled approach", "range closing < 3 kn over the minute before CPA suppresses (kept when unmeasurable)"},
+				{"Service craft", "AIS types 50–55 within 15 km of a harbour excluded"},
 				{"Stale track", "allowed only below 0.5 kn"},
 				{"Track end", "within 500 m and no fix for ≥ 30 min (strengthens, not triggers)"},
 				{"Port penalty", "confidence reduced within 1 km of port"},
@@ -173,12 +194,14 @@ func Catalog() []Category {
 			Name:    "Encounter",
 			Codes:   []string{EncounterCode},
 			Status:  "active",
-			Summary: "A low-speed meeting away from harbour: the vessels stay close, then separate long enough to end the encounter. Collisions are reported separately.",
+			Summary: "A low-speed meeting away from harbour: the vessels stay close, then separate long enough to end the encounter. The evidence kind says rendezvous (both slow alongside) or interdiction (one came in fast, the other stopped). Collisions are reported separately.",
 			Thresholds: []Threshold{
 				{"Harbour distance", "≥ 5000 m"},
-				{"Speed", "both SOG < 5 kn throughout"},
+				{"Speed", "both SOG < 5 kn while close; the departure may be at any speed"},
 				{"Close phase", "within 100 m for ≥ 15 min"},
 				{"End condition", "> 500 m apart for ≥ 45 min"},
+				{"Interdiction", "in the 20 min before: one vessel ≥ 15 kn and ≥ 1.5× the other's top speed; the other ≥ 3 kn, then median ≤ 1 kn while close"},
+				{"Service craft", "AIS types 50–55 within 15 km of a harbour excluded"},
 				{"Collision", "no suspected collision for the same close approach"},
 			},
 		},

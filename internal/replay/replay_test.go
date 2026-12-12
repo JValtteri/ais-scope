@@ -2,6 +2,7 @@ package replay
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -76,8 +77,10 @@ func TestRunRebuildsIncidentsAndFlagCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored[1].FlagCode == "" {
-		t.Fatalf("flag code not restored: %+v", stored[1].FlagCode)
+	// The interference episode (step 6) is carried by the fix it is
+	// decided on: here the last one, at the end of the history.
+	if stored[2].FlagCode == "" {
+		t.Fatalf("flag code not restored: %+v", stored)
 	}
 }
 
@@ -163,5 +166,75 @@ func TestRunDryRunDoesNotWrite(t *testing.T) {
 	}
 	if len(anomalies) != 1 || anomalies[0].Code != "OLD_RULE" {
 		t.Fatalf("dry run modified anomalies: %+v", anomalies)
+	}
+}
+
+func TestRunDryRunReportCountsWithoutWriting(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), 100<<20, 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	start := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := st.UpsertFixes(ctx, []core.Fix{
+		testFix(60, start), testFix(61, start.Add(time.Minute)), testFix(61, start.Add(2*time.Minute)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := core.Anomaly{
+		MMSI: 230000001, Code: "GAP_PROJECTION_DEVIATION", DetectorVersion: "old-v0",
+		StartedAt: start, EndedAt: start.Add(time.Minute), IncidentID: 7,
+		Evidence: []byte(`{"from_lat":60,"from_lon":24,"to_lat":60.01,"to_lon":24,"gap_s":9000,"sog_before_kn":62}`),
+	}
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{old}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Run(ctx, st, Options{DryRun: true, Report: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := res.Report
+	if rep == nil || !rep.DryRun {
+		t.Fatalf("report = %+v", rep)
+	}
+	if got := rep.Stored.Codes["GAP_PROJECTION_DEVIATION"]; got != (CodeCount{Findings: 1, Vessels: 1, Incidents: 1}) {
+		t.Fatalf("stored code count = %+v", got)
+	}
+	for _, name := range []string{PatternPriority, PatternGapOver2h, PatternGapBadSOG,
+		PatternGapMovedUnder5km, PatternGapFailsSanity} {
+		if rep.Stored.Patterns[name].Findings != 1 {
+			t.Errorf("stored pattern %s = %+v, want 1", name, rep.Stored.Patterns[name])
+		}
+	}
+	if rep.Reevaluated.Findings != res.Findings || len(rep.Reevaluated.Codes) == 0 {
+		t.Fatalf("reevaluated counts = %+v, result findings %d", rep.Reevaluated, res.Findings)
+	}
+
+	anomalies, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anomalies) != 1 || anomalies[0].DetectorVersion != "old-v0" {
+		t.Fatalf("dry run with report modified anomalies: %+v", anomalies)
+	}
+}
+
+func TestCountFindsSharedJumpSink(t *testing.T) {
+	jump := func(mmsi int64, fromLat, fromLon float64) core.Anomaly {
+		return core.Anomaly{MMSI: mmsi, Code: "TELEPORT", Evidence: []byte(fmt.Sprintf(
+			`{"from_lat":%f,"from_lon":%f,"to_lat":57.68,"to_lon":32.53,"distance_m":350000}`, fromLat, fromLon))}
+	}
+	findings := []core.Anomaly{
+		jump(1, 60.0, 27.0), jump(2, 60.1, 27.2), jump(3, 59.9, 26.8), jump(3, 59.9, 26.9),
+	}
+	c := Count(findings, nil)
+	if len(c.Sinks) != 1 || c.Sinks[0].Vessels != 3 || c.Sinks[0].JumpEnds != 4 {
+		t.Fatalf("sinks = %+v", c.Sinks)
+	}
+	if c.Patterns[PatternJumpTouchesSink].Findings != 4 || c.Patterns[PatternJumpRepeat].Findings != 1 {
+		t.Fatalf("patterns = %+v", c.Patterns)
 	}
 }

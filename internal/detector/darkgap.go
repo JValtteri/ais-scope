@@ -94,6 +94,17 @@ func (d *DarkGap) Evaluate(fixes []core.Fix) []core.Anomaly {
 
 // EvaluateWith is Evaluate with explicitly injected coverage and port masks.
 func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port PortFunc) []core.Anomaly {
+	return d.evaluate(fixes, coverage, port, nil)
+}
+
+// EvaluateReporting is Evaluate for a track whose spoofed fixes were removed
+// (Interference): reported(a, b) says the vessel transmitted between a and
+// b, so that interval is not a blackout.
+func (d *DarkGap) EvaluateReporting(fixes []core.Fix, reported func(a, b core.Fix) bool) []core.Anomaly {
+	return d.evaluate(fixes, d.coverage, d.port, reported)
+}
+
+func (d *DarkGap) evaluate(fixes []core.Fix, coverage CoverageFunc, port PortFunc, reported func(a, b core.Fix) bool) []core.Anomaly {
 	tr := sortedFixes(fixes)
 	out := []core.Anomaly{}
 	n := d.cfg.RecentFixes
@@ -101,6 +112,9 @@ func (d *DarkGap) EvaluateWith(fixes []core.Fix, coverage CoverageFunc, port Por
 		a, b := tr[i], tr[i+1]
 		gap := b.EventTS.Sub(a.EventTS)
 		if gap <= d.gapThreshold(tr, i) {
+			continue
+		}
+		if reported != nil && reported(a, b) {
 			continue
 		}
 		if d.atBerth(a, b, port) {

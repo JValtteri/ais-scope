@@ -1,7 +1,6 @@
 package detector
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -19,13 +18,39 @@ type Batch struct {
 	Encounter  *Encounter
 	Teleport   Teleport
 
+	// Interference, when set, has already observed every fix in the
+	// tracks; its spoofed fixes are kept from every rule (identity loses
+	// only those in a zone or far inland).
+	Interference *Interference
+
 	// Port and Harbour can be supplied by deployments with an authoritative
 	// port/anchorage dataset. The built-in harbour points remain the fallback.
 	Port    PortFunc
 	Harbour HarbourFunc
 
-	seen map[string]bool
+	// History makes the pair detectors cover each pair's whole overlap
+	// instead of the window before its newest fix. Re-evaluation sets it,
+	// because it sees the whole stored history in one snapshot.
+	History bool
+
+	// seen holds the findings already returned, keyed by identity, with the
+	// newest fix time of the snapshot that produced them. Entries older than
+	// seenRetention are dropped so the map cannot grow without bound.
+	seen map[seenKey]time.Time
 }
+
+type seenKey struct {
+	code      string
+	mmsi      int64
+	related   int64
+	startedAt int64
+	endedAt   int64
+}
+
+// seenRetention bounds Batch.seen. It matches Encounter.prune: a day is far
+// longer than any pair window (10 min collision, 2 h encounter), so a finding
+// still inside a live window is never forgotten and re-emitted.
+const seenRetention = 24 * time.Hour
 
 func NewDefaultBatch() *Batch {
 	return &Batch{
@@ -36,7 +61,7 @@ func NewDefaultBatch() *Batch {
 		Teleport:   NewTeleport(DefaultTeleportConfig()),
 		Port:       NoPort,
 		Harbour:    HarbourDistanceM,
-		seen:       map[string]bool{},
+		seen:       map[seenKey]time.Time{},
 	}
 }
 
@@ -70,9 +95,11 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		harbour = HarbourDistanceM
 	}
 	out := []core.Anomaly{}
-	for _, a := range b.Identity.EvaluateFleet(tracks, vessels) {
+	raw := tracks
+	for _, a := range b.Identity.EvaluateFleet(b.Interference.FilterTracks(tracks, true), vessels) {
 		out = append(out, a)
 	}
+	tracks = b.Interference.FilterTracks(tracks, false)
 
 	teleports := []core.Anomaly{}
 	for mmsi, fixes := range tracks {
@@ -84,23 +111,46 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 		}
 	}
 	out = append(out, b.Correlated.EvaluateAnomalies(teleports)...)
-	collisions := b.Collision.EvaluateCandidates(tracks)
+	var collisions []core.Anomaly
+	if b.History {
+		collisions = b.Collision.EvaluateHistory(tracks, vessels)
+	} else {
+		collisions = b.Collision.EvaluateCandidates(tracks, vessels)
+	}
 	out = append(out, collisions...)
 	if b.Encounter != nil {
-		out = append(out, b.Encounter.EvaluateCandidates(tracks, port, harbour, collisions)...)
+		if b.History {
+			out = append(out, b.Encounter.EvaluateHistory(tracks, vessels, port, harbour, collisions)...)
+		} else {
+			out = append(out, b.Encounter.EvaluateCandidates(tracks, vessels, port, harbour, collisions)...)
+		}
 	}
 
+	now := latestFixTime(raw)
+	if b.seen == nil {
+		b.seen = map[seenKey]time.Time{}
+	}
+	b.pruneSeen(now.Add(-seenRetention))
 	unique := []core.Anomaly{}
 	for _, a := range out {
-		key := fmt.Sprintf("%s:%d:%d:%d:%d", a.Code, a.MMSI, a.RelatedMMSI,
-			a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli())
-		if b.seen[key] {
+		key := seenKey{a.Code, a.MMSI, a.RelatedMMSI, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+		if _, ok := b.seen[key]; ok {
+			b.seen[key] = now
 			continue
 		}
-		b.seen[key] = true
+		b.seen[key] = now
 		unique = append(unique, a)
 	}
 	return unique
+}
+
+// pruneSeen forgets findings last produced by a snapshot older than before.
+func (b *Batch) pruneSeen(before time.Time) {
+	for key, at := range b.seen {
+		if at.Before(before) {
+			delete(b.seen, key)
+		}
+	}
 }
 
 // EvaluateCandidates compares nearby tracks using a spatial grid instead of
@@ -108,7 +158,7 @@ func (b *Batch) Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Ves
 // window, so a close approach cannot be missed by the bucket boundary. The
 // snapshot's newest fix is the clock for the track-age gate, which keeps
 // historical replay re-evaluable while dropping tracks that stopped long ago.
-func (d *SuspectedCollision) EvaluateCandidates(tracks map[int64][]core.Fix) []core.Anomaly {
+func (d *SuspectedCollision) EvaluateCandidates(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
 	out := []core.Anomaly{}
 	now := latestFixTime(tracks)
 	port := d.port
@@ -117,7 +167,7 @@ func (d *SuspectedCollision) EvaluateCandidates(tracks map[int64][]core.Fix) []c
 	}
 	for _, pair := range nearbyPairs(tracks, pairCellM) {
 		out = append(out, d.evaluatePair(
-			tracks[pair[0]], tracks[pair[1]], Covered, port, d.harbour, now)...)
+			tracks[pair[0]], tracks[pair[1]], Covered, port, d.harbour, now, serviceCraftPair(vessels, pair))...)
 	}
 	return out
 }

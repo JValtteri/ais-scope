@@ -86,8 +86,8 @@ func TestLoadKeepsHistoryOnDisk(t *testing.T) {
 	if stats.RAMPositions != 1 || stats.ReplayFixes != 50 {
 		t.Fatalf("RAM positions %d, replay fixes %d; want 1 and 50", stats.RAMPositions, stats.ReplayFixes)
 	}
-	if got := len(reloaded.recent[230000001]); got != recentWindow {
-		t.Fatalf("recent window = %d, want %d", got, recentWindow)
+	if got := reloaded.hires.tracks[230000001].fixes.Len(); got != 50 {
+		t.Fatalf("high-resolution ring = %d fixes, want 50", got)
 	}
 	track, err := reloaded.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 1000)
 	if err != nil || len(track) != 50 {

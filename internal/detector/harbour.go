@@ -37,6 +37,24 @@ var builtInHarbours = []harbour{
 	{"Oulu", 65.010, 25.470},
 	{"Luleå", 65.580, 22.150},
 	{"Visby", 57.640, 18.300},
+	// Gulf of Finland, west to east. Without these the coast between Turku
+	// and Helsinki and the whole eastern gulf were 50–90 km from a "harbour".
+	{"Hanko", 59.820, 22.970},
+	{"Inkoo", 60.040, 24.000},
+	{"Helsinki Vuosaari", 60.210, 25.190},
+	{"Sköldvik", 60.300, 25.550},
+	{"Loviisa Valko", 60.420, 26.270},
+	{"Kotka Mussalo", 60.440, 26.900},
+	{"Hamina", 60.560, 27.120},
+	{"Paldiski", 59.350, 24.060},
+	{"Muuga", 59.490, 24.960},
+	{"Kunda", 59.520, 26.540},
+	{"Sillamäe", 59.410, 27.740},
+	{"Ust-Luga", 59.680, 28.400},
+	{"Vysotsk", 60.630, 28.570},
+	{"Primorsk", 60.350, 28.620},
+	{"Vyborg", 60.710, 28.730},
+	{"St Petersburg", 59.880, 30.210},
 }
 
 // NoHarbours is useful in tests that want to isolate every other encounter

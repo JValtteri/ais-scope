@@ -302,13 +302,20 @@ card may say "AIS gap" and explain coverage.
 
 ### 5.3 `speed_change` — sharp speed change while underway
 
-**Question:** did reported SOG change faster than this vessel type can physically
-accelerate or decelerate?
+**Question:** did reported SOG change faster than this vessel can physically
+accelerate or decelerate under its own power?
 
 **Preprocessing:** median-filter SOG with a 5-sample window to remove single-sample
 glitches; drop sentinel values.
 
-**Type limits (`a_max`, kn/min):**
+**Speed-change limit (`a_max`, kn/min), `speed_change-v0.2`:** with a known length
+`L` (AIS dimensions, metres), `a_max = clamp(330 / L, 0.75, 6)`. Stopping distance
+scales with size: a 330 m VLCC sheds about 1 kn/min in a crash stop, a 100 m coaster
+about 3.3. Without a length the type limit applies. Live, the traffic buffer keeps
+each tracked vessel's type and length from the metadata polls (restored from the
+store on restart); re-evaluation reads them from the store.
+
+**Type limits (fallback without a length):**
 
 | Group | Limit |
 |---|---|
@@ -330,7 +337,13 @@ flag if Δsog ≥ threshold
     and sog_before > 2 kn                       # was making way, so a stop is real
     and not inside a port/anchorage polygon     # exclude berthing and anchoring
     and ROT < 20 °/min at the transition
+    and (a rise, or no fix in the after-window reports nav status 1)
 ```
+
+A drop into a stop that the vessel reports as "at anchor" is left to
+`anchor_drop` (5.3a), so one event is not reported twice. A 10 kn → 1.5 kn anchor
+drop of a 120 m ship (8.5 kn in 5 min) stays below this trigger (12 kn); it is the
+anchor-drop rule that catches it.
 
 **Corroboration:** compute the same change from positions (displacement over the
 window). If the track shows it, the change is physically real: `corroborated=true`.
@@ -358,62 +371,144 @@ side; −0.25 if ROT is high or the vessel is in a port; cap 0.9.
 
 ---
 
-### 5.4 `sideslip` — sustained heading/course mismatch
+### 5.3a `anchor_drop` — anchor dropped while underway
+
+**Question:** did the vessel stop abruptly in open water and then behave like a ship
+at anchor? This is the user's priority 2 (`anchor_drop-v0.1`, plan step 4, finding
+A5). It runs live on the high-resolution ring; stored history (10-min fixes) cannot
+show it, so `ANCHOR_DROP` is one of `replay.KeptCodes`.
+
+**Preprocessing:** a *trailing* 3-sample median of SOG (`trailingMedianSOG`). It
+never looks ahead, so every value the rule uses at a fix depends only on that fix
+and earlier ones, and a live window decides the finding on the same fix as a full
+re-run.
+
+**Rule**, for each stop `s` (the first fix whose filtered SOG falls below 2 kn):
+
+```
+cruise   = highest 5-min median SOG in the 20 min before s   ≥ 5 kn
+u        = last fix before s with SOG ≥ 0.8 × cruise, at most 15 min before s
+decel    = (sog_u − sog_s) / (t_s − t_u)                     kn/min
+ratio    = decel / a_max                                     ≥ 0.4  (a_max as in 5.3)
+underway before u: no majority of nav status 1/5/6 in the 5 min before u
+s outside the port/anchorage mask and ≥ 5 km from the nearest harbour
+stopped: median SOG of s.. < 2 kn over ≥ 3 fixes, none ≥ 3 kn (else under way again)
+corroborated within 30 min of s by
+    nav status 1 (at anchor) on any fix, or
+    the heading swinging ≥ 30° (to the wind or current)
+```
+
+The finding runs from `u` to the deciding fix: the first fix at which the stop is
+confirmed and corroborated. Without corroboration nothing is reported. Routine
+arrival at an anchorage sheds speed over 15–30 min (≈ 0.4 kn/min, a fifth of a
+180 m ship's ability), so it fails the deceleration ratio; the
+`noise-anchorage-arrival` fixture holds this.
+
+**Severity:** `0.55 + 0.25 × clamp((ratio − 0.4) / 1.1, 0, 1)`, +0.10 when both nav
+status and a swing corroborate (only when both arrive on the same fix), cap 0.9.
+Step 7 replaces this with rarity-based significance.
+
+**Confidence:** 0.6; +0.1 for nav status, +0.05 for a swing alone, +0.2 for both.
+
+**Evidence:** `cruise_sog_kn`, `sog_before_kn`, `sog_after_kn`, `drop_duration_min`,
+`deceleration_kn_min`, `decel_limit_kn_min`, `decel_ratio`, `nav_status_anchor`,
+`heading_swing_deg`, `corroboration` (`nav_status`, `heading_swing`,
+`nav_status_and_heading_swing`), `stopped_at`, `harbour_distance_m`, `length_m`,
+`ship_type`.
+
+**UI summary:** "Stopped from 10.0 to 1.5 kn in 4 min away from harbour (77% of the
+vessel's stopping ability), then reported at anchor."
+
+---
+
+### 5.4 `sideslip` — anchor drag / sustained heading-course mismatch
 
 **Question:** is the vessel moving significantly sideways relative to where its bow
-points, for longer than currents or a turn can explain?
+points, beyond its own usual offset, for longer than currents or a turn can
+explain? The target is an anchor dragged while underway (the Eagle S pattern):
+COG holds while the heading sits well off it, at a few knots, for tens of
+minutes. Version `sideslip-v0.2` (plan step 4).
 
 **Definitions:**
 
 ```
-crab_deg = wrap180(cog - heading)
-lateral_offset_m ≈ distance_over_window × sin(|crab|)
+rel_crab_deg = wrap180(cog - heading - baseline_offset)
+trail        = the fixes in the 5 min ending at a fix
+dragged_m    = path length over the episode
+lateral_m    = dragged_m × sin(median |rel_crab|)
 ```
 
-**Validity:** heading not null and not 511; SOG ≥ 4 kn; at least 5 fixes in a
-10-minute window; not inside a port polygon; ROT < 20 °/min and |ΔCOG| < 30° over
-the window (exclude turns).
+`baseline_offset` is the vessel's constant heading offset from the 24 h
+heading-offset statistic (step 2, finding A4): used once it covers ≥ 6 h with a
+spread < 5°, otherwise 0. A drag widens the spread, so it cannot teach the
+baseline to hide itself unless it lasts most of a day. Reevaluate builds the
+same statistic along the track, so each fix is judged against the baseline
+known at its time.
 
-**Flag:**
+**Per-fix state** (from the trail; a fix whose trail is cut off by the start
+of the input is not judged): trail median SOG > 2 kn; not in port; no majority
+of nav status 1/5/6; no |ROT| ≥ 10 °/min and |ΔCOG| < 30° over the trail; at
+least 3 fixes with heading. Then the trail median |rel_crab| makes the fix
+*drag* (≥ 20°), *clean* (< 10°) or in between.
+
+**Episode:**
 
 ```
-median(|crab_deg|) ≥ 30°
-and duration ≥ 10 min
-and lateral_offset_m ≥ 500
+onset:  a run of clean fixes spanning ≥ 10 min (≥ 3 fixes) that ends
+        ≤ 10 min before the first drag fix
+ends:   on the first fix ≥ 10 min after the last drag fix
+report: duration (first to last drag fix) ≥ 15 min
+        and ≥ 5 drag fixes and lateral_m ≥ 500
 ```
 
-Why 30°? At 10 kn with a 1 kn cross-current, the current-induced crab is about 5.7°;
-severe leeway is typically < 10°. A sustained 30° is far outside normal
-environmental effects in the Baltic. It indicates a heading sensor error, a drifting
-vessel reporting speed, or manipulated heading/COG.
+One finding per episode. It is decided causally: on the fix that ends the
+episode, or, if the episode is still running, on the fix at which it reaches
+90 min (evidence `ongoing: true`; the rest of that episode is not reported
+again). The finding runs from the first drag fix to the last (or the 90 min
+fix), so it is decided after its own end: `DecidedLate` lets the live path
+emit it once, keyed by start and end. The onset rule keeps a vessel whose
+heading is offset from the moment it is first seen (a compass error the
+baseline has not learnt) quiet, and stops a live ring from finding an episode
+again once its onset has left the ring; the 90 min cap keeps onset plus
+episode inside the ~3 h ring, so live and reevaluate decide the same finding.
+An episode still open at the end of the data, or whose vessel goes silent and
+never reports again, is not reported.
+
+Why 20° above the vessel's own offset? At 10 kn with a 1 kn cross-current the
+current-induced crab is about 5.7°; severe leeway is typically < 10°. The
+anchor-drag fixture drags at 25–35°.
 
 **Variants:**
 
-- **Constant bias**: standard deviation of `crab_deg` < 5° and duration > 6 h. Code
-  `HEADING_OFFSET_PERSISTENT`, severity 0.35, confidence 0.6, note "possible compass
-  or installation error". Not a strong suspicion.
-- **Varying / large**: code `SIDESLIP`, severity 0.45–0.95 by angle and offset.
+- **Constant bias** (reevaluate only): standard deviation of `crab_deg` < 5° and
+  duration > 6 h over the whole track. Code `HEADING_OFFSET_PERSISTENT`,
+  severity 0.35, confidence 0.6, note "possible compass or installation error".
+  Not a strong suspicion. The live path does not emit it.
+- **Drag episode**: code `SIDESLIP`, severity 0.45–0.95 by duration and
+  distance dragged.
 
 **Severity:**
 
 ```
-ang_score    = clamp((median_abs_crab - 30) / 45, 0, 1)
-offset_score = clamp(lateral_offset_m / 3000, 0, 1)
-severity = min(0.95, 0.45 + 0.35 × ang_score + 0.20 × offset_score)
+duration_score = clamp(duration_h / 2, 0, 1)
+distance_score = clamp(dragged_m / 20000, 0, 1)
+ang_score      = clamp((median_abs_rel_crab - 20) / 40, 0, 1)
+severity = min(0.95, 0.45 + 0.25 × duration_score + 0.20 × distance_score + 0.05 × ang_score)
 ```
 
-At the 30° threshold with a 1.5 km lateral offset this yields ≈ 0.55 (medium);
-at 60° with a 3 km offset it is ≈ 0.88 (critical).
+A 15 min drag at 7 kn (3.2 km) gives ≈ 0.51; the 58 min, 12.6 km fixture drag
+≈ 0.71; a 2 h, 20 km drag ≈ 0.90+. Proximity to seabed cables and pipelines
+should raise it further once such a dataset is added.
 
-**Confidence:** base 0.6; +0.15 if heading is present on every fix; +0.10 if
-`pos_accuracy`; −0.2 if COG/heading are quantized or missing in part of the window;
-cap 0.9.
+**Confidence:** base 0.6; +0.15 if heading is present on every episode fix,
+otherwise −0.2; +0.10 if `pos_accuracy` on every fix.
 
-**Evidence:** median/max crab angle, signed mean, duration, SOG, lateral offset,
-ROT, heading availability, constant-bias flag.
+**Evidence:** median/max relative crab angle, signed mean, duration, median SOG,
+distance dragged, lateral offset, heading availability, `ongoing`,
+`baseline_offset_deg` when a baseline was used, start and end positions.
 
-**UI summary:** "Heading 090° vs course 128° for 23 min at 9.4 kn (≈ 1.1 km lateral
-offset)."
+**UI summary:** "Heading and course differ by 30° for 58 min at 6.8 kn: dragged
+12.6 km, ≈ 6.3 km sideways."
 
 **Optional improvement:** subtract Copernicus CMEMS surface currents to get a
 through-water course before computing crab; this reduces false positives in strong
@@ -461,15 +556,23 @@ same window, count only the stronger one in the vessel score (ADR-009 consequenc
 **Question:** does the track pass over land in a way that cannot be explained by a
 canal, map error, or a single bad fix?
 
-**Land mask:** Natural Earth 10m land polygons (public domain), with inland water
-removed, buffered inward by 300 m to tolerate coastline generalization. OSM canals
-and fairways are whitelisted: Kiel Canal, Saimaa Canal, Göta Canal, and any
-`waterway=canal`/`fairway` within 500 m (optional refinement).
+**Land mask (`land-v0.2`):** `serve` and `reevaluate` load the bundled map
+coastline `web/data/baltic_land.geojson` minus the lakes in
+`web/data/inland_water.geojson` (flags `-land-mask`, `-water-mask`; `""`
+disables the rule). It is rasterised once at 0.005° × 0.01° (about 550 m,
+1 MB), so a point test is O(1) on the Pi. That outline is coarse: about
+4,400 vertices for the Baltic, Helsinki South Harbour 600 m and Turku harbour
+4.8 km "inland", the Bothnian coast off by more than 10 km. With it the rule
+uses `CoarseLandConfig`: only depth ≥ 20 km counts. That still catches the
+spoofing sink at 57.68 N 32.53 E, hundreds of km inland (finding B6). A
+validated coastline (Natural Earth 10m with canals whitelisted) could use the
+original thresholds below.
 
-**Rule:** sample the segment every 200 m; flag if either
+**Rule:** sample the segment every 1 km (coarse mask; 200 m with a validated
+one); flag if either
 
-- ≥ 3 consecutive fixes are ≥ 1 km inland, or
-- the sampled path spends ≥ 2 km inland continuously.
+- ≥ 3 consecutive fixes are ≥ 20 km inland (1 km), or
+- the sampled path spends ≥ 20 km inland continuously (2 km).
 
 **Suppression:** a single fix inland → `POSITION_OUTLIER` low severity, not `LAND`.
 Coordinates inside a known lake/port basin are not land.
@@ -586,6 +689,28 @@ B) course change: |ΔCOG| ≥ 30° between adjacent fixes near CPA
 C) sideslip change: |Δ(COG − heading)| ≥ 30° between adjacent fixes near CPA
 ```
 
+**Controlled approach (`suspected_collision-v0.3`):** a ship that hits another
+closes the range at about its own speed until contact; one that is brought
+alongside (pilot boarding, a patrol stopping a ship, a planned rendezvous) has
+shed nearly all of it by then. The detector measures the mean range closing rate
+over the `approach_lookback` (60 s) before CPA, from positions interpolated on the
+whole supplied tracks (the approach can start before the pair window), between
+fixes at most 180 s apart:
+
+```
+approach_closing_kn = max(0, range(cpa_time − 60 s) − cpa_m) / 60 s
+approach_closing_kn < 3 kn  →  suppress (controlled alongside approach)
+```
+
+3 kn sits between the two cases: a ship that runs into another at 5 kn or more
+closes at about that speed in its last minute, while a vessel stopping alongside from 20 kn with a 4-min
+deceleration closes the last minute at about 2–3 kn, and two ships already lying
+alongside that then depart close at well under 1 kn. When the rate cannot be
+measured (a fix gap over 180 s at the lookback time, or CPA within a minute of
+the first fix), the finding is kept and `approach_closing_kn` is `"unknown"`.
+The decision is local to the collision detector: the encounter finding that
+would describe the same meeting comes only after 45 min of separation.
+
 Excess deceleration beyond 2× the type limit and a silent track end within
 500 m of the other vessel are corroborating evidence, not standalone triggers.
 A majority of at-anchor/moored/aground status in the pre-CPA window suppresses a
@@ -626,8 +751,12 @@ it is now a required gate.
 - A majority of at-anchor/moored/aground reports on either vessel: suppress.
 - Either vessel's newest fix more than 120 min older than the snapshot: suppress,
   while keeping replay relative to the newest fix in the historic snapshot.
-- One vessel is a tug/pilot/towing vessel in a normal operation: downweight and
-  require the stronger kinematic trigger; do not suppress automatically.
+- One vessel is service craft (AIS type 50–55: pilot, SAR, tug, port tender,
+  anti-pollution, law enforcement) and the CPA is within 15 km of a harbour
+  (`ServiceCraftHarbourM`, the harbour approach where pilots board and tugs
+  make fast): suppress. Farther out the normal rule applies.
+- The range closed at < 3 kn over the last minute before CPA (controlled
+  alongside approach, see above): suppress.
 - Routine ferry berthing, close passing in a narrow channel, or a race: suppress
   when the kinematic trigger is absent.
 - A single position outlier that creates a false close approach: remove via the
@@ -636,7 +765,7 @@ it is now a required gate.
   limitation in the evidence card.
 
 **Evidence:** both MMSIs, CPA and time, observed vs interpolated flag, projected
-positions at CPA, closing speed, pre/post SOG, deceleration, course change,
+positions at CPA, closing speed, approach closing rate, pre/post SOG, deceleration, course change,
 track-end flag, distance to port, coverage fraction, and both track segments.
 The UI summary is "Two vessels came within 84 m at 14:32 UTC; one lost 11 kn in
 40 s. AIS cannot confirm contact."
@@ -646,18 +775,71 @@ or "accident" in the primary label.
 
 ---
 
+### 5.9a `encounter` — rendezvous or interdiction at sea
+
+**Question:** did two vessels meet alongside, away from harbour, and what kind of
+meeting was it?
+
+**Stage:** cross-vessel, same candidate pairs as `suspected_collision`. Live, it
+runs on the high-resolution ring (step 2) over the 2 h pair window plus the
+20 min approach window before it; re-evaluation covers each pair's whole history.
+Both tracks are resampled every 30 s; a fix gap over 5 min makes a sample unusable.
+
+**Rule (`encounter-v0.2`):**
+
+```
+close phase:  ≤ 100 m apart and both SOG < 5 kn, for ≥ 15 min
+separation:   > 500 m apart for ≥ 45 min after the close phase (any speed)
+every sample from close start to separation start usable, not in port,
+  and ≥ 5 km from a harbour
+no SUSPECTED_COLLISION for the pair within the encounter (±5 min)
+service craft (AIS 50–55) within 15 km of a harbour: excluded
+```
+
+v0.1 also required both vessels below 5 kn until they were 500 m apart, so a
+meeting that ended with a normal departure at 10 kn was never reported. Only the
+close phase must be slow now.
+
+**Kind** (evidence `kind`), read from the 20 min before the close phase:
+
+```
+interdiction: one vessel's top SOG ≥ 15 kn and ≥ 1.5 × the other's top SOG,
+              the other's top SOG ≥ 3 kn (it was under way),
+              and the other's median SOG while close ≤ 1 kn (it stopped)
+rendezvous:   everything else: both slow and alongside
+```
+
+Interdiction needs positive evidence; a meeting whose approach is not in the
+window (fix gaps, the pair first seen alongside) is a rendezvous. Evidence has
+`approach_max_sog_kn` (per vessel, `"unknown"` without approach samples),
+`close_median_sog_kn`, and for an interdiction `approaching_mmsi` and
+`stopped_mmsi`.
+
+**Severity / confidence:** rendezvous 0.35, interdiction 0.5; confidence 0.6.
+The finding is emitted once the separation is complete, 45 min after it starts.
+
+**Exclusions:** the harbour distance uses the injected port mask and harbour
+function; the built-in fallback list now includes the Gulf of Finland ports
+(Hanko, Inkoo, Vuosaari, Sköldvik, Loviisa, Kotka Mussalo, Hamina, Paldiski,
+Muuga, Kunda, Sillamäe, Ust-Luga, Primorsk, Vysotsk, Vyborg, St Petersburg), so
+pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
+
+---
+
 ### 5.10 Detector summary table
 
 | ID | Code(s) | Primary input | Key threshold | Typical severity |
 |---|---|---|---|---|
 | `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
 | `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `TELEPORT`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) with > 1.5 kn speed delta; > 50 kn becomes teleport | 0.3–0.95 |
-| `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ type acceleration × 5 min | 0.21–0.65 |
-| `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading | ≥ 30° for ≥ 10 min | 0.35–0.95 |
+| `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ min(12 kn, a_max × 5 min), a_max by length or type | 0.21–0.65 |
+| `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
+| `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading, 24 h offset baseline | ≥ 20° above baseline for ≥ 15 min, > 2 kn, ≥ 500 m sideways, after a normal-heading onset; one per episode | 0.35–0.95 |
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
-| `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
+| `land` | `LAND_CROSSING` | land mask | ≥ 20 km inland on the coarse mask, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
-| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change | 0.60–0.95 |
+| `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
+| `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
 | `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
@@ -746,13 +928,14 @@ buffer and persisted on graceful shutdown.
 | MMSI reuse | all | Identity epochs, simultaneous-position detector |
 | Clock skew | `dark_gap`, `speed_change` | `event_ts` vs `received_at`, quality flag |
 | Duplicate/out-of-order | all | Dedupe and sort before detectors |
-| Current / leeway | `sideslip` | 30° threshold, lateral offset, optional CMEMS correction |
-| Compass bias | `sideslip` | Constant-bias variant, lower severity |
+| Current / leeway | `sideslip` | 20° above baseline, lateral offset, optional CMEMS correction |
+| Compass bias | `sideslip` | 24 h offset baseline, onset rule, constant-bias variant |
 | Legitimate fast craft | `teleport` | Type-aware max speed and 50 kn floor |
 | Berthing / lock / narrow channel | `suspected_collision` | Hard 500 m port exclusion, CPA + kinematic requirement, routine-close-pass suppression |
 | Anchored vessels swinging | `suspected_collision` | 3 kn median pre-speed, majority at-anchor/moored status suppression |
 | Stale stored track | `suspected_collision` | 120 min snapshot-relative age gate; no fallback to the whole track |
-| Tug / pilot / towing operation | `suspected_collision` | Downweight and require stronger kinematics; never treat proximity alone as a flag |
+| Tug / pilot / towing operation | `suspected_collision`, `encounter` | AIS types 50–55 within 15 km of a harbour excluded; farther out, never treat proximity alone as a flag |
+| Vessel brought alongside under control (pilot boarding, interdiction, rendezvous) | `suspected_collision` | Range closing < 3 kn over the minute before CPA suppresses |
 | Single position glitch creating a pair | `suspected_collision` | Clean and outlier-filter tracks before pairing |
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
 | AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
@@ -810,12 +993,19 @@ speed_change:
   threshold_cap_kn: 12
 
 sideslip:
-  min_sog_kn: 4
-  min_duration_min: 10
+  min_drag_sog_kn: 2
+  baseline_sample_sog_kn: 4
+  trail_window_min: 5
+  min_crab_deg: 20
+  clean_crab_deg: 10
+  min_duration_min: 15
+  max_episode_min: 90
+  onset_clean_min: 10
+  onset_gap_min: 10
+  end_quiet_min: 10
   min_fixes: 5
-  max_crab_deg: 30
   min_lateral_offset_m: 500
-  max_rot_deg_min: 20
+  max_rot_deg_min: 10
   max_cog_change_deg: 30
   persistent_bias_std_deg: 5
   persistent_bias_min_h: 6
@@ -826,11 +1016,11 @@ motion_inconsistent:
   speed_error_kn: 3
   direction_error_deg: 30
 
-land:
-  sample_step_m: 200
-  min_inland_km: 1
+land:              # CoarseLandConfig, for the bundled map coastline
+  sample_step_m: 1000
+  min_inland_km: 20
   min_inland_fixes: 3
-  land_buffer_m: 300
+  land_buffer_m: 20000
 
 identity:
   simultaneous_radius_km: 50
@@ -858,6 +1048,26 @@ suspected_collision:
   track_end_min: 30
   port_buffer_km: 1
   max_interpolation_s: 60
+  approach_lookback_s: 60       # range closing rate measured over this
+  min_approach_closing_kn: 3    # below: controlled alongside approach, suppress
+  service_craft_harbour_km: 15  # types 50-55 this close to a harbour: suppress
+
+encounter:
+  pair_window_min: 120
+  sample_step_s: 30
+  max_fix_gap_min: 5
+  min_harbour_distance_m: 5000
+  close_distance_m: 100
+  min_close_min: 15
+  max_close_sog_kn: 5           # close phase only
+  end_distance_m: 500
+  min_end_min: 45
+  approach_window_min: 20
+  fast_approach_kn: 15          # interdiction: approacher top SOG
+  fast_approach_ratio: 1.5      #   and at least this times the other's
+  underway_kn: 3                #   the other was under way
+  stop_sog_kn: 1                #   and stopped (median while close)
+  service_craft_harbour_km: 15
 
 scoring:
   weights:
@@ -920,7 +1130,11 @@ in the Gulf of Finland and poor in the Danish straits is not ready.
 
 ### 9.4 Regression protection
 
-- Synthetic scenarios in `data/scenarios/` for unit tests.
+- Synthetic scenarios in `internal/detector/testdata/scenarios/` for golden
+  tests (`go test ./internal/detector/scenario/`); see the step 1 status in
+  `docs/plans/detect-rule-tuning.md` for the format and pending markers.
+- `ais-scope reevaluate -dry-run -report=json` on a database copy for
+  per-code and per-pattern counts against the stored baseline.
 - A downsampled "golden day" fixture for end-to-end detector counts.
 - A CI job that fails if the flag count for the golden day changes by more than a
   set tolerance without an explicit config version bump.
@@ -996,7 +1210,6 @@ not a determination of wrongdoing."
 | Detector | Idea | Why later |
 |---|---|---|
 | Route deviation | Learn common routes (density/HMM/map-matching); flag large deviations | Needs route baselines and labels |
-| Rendezvous / at-sea transfer | Two vessels < 500 m for > 2 h, SOG < 1, away from ports | High false-positive rate without tuning |
 | Dark rendezvous | A gap starts/ends near another vessel's track | Requires correlating gaps and tracks |
 | Unusual loitering | Stop in an area with no anchorage and no port | Needs good anchorage polygons |
 | Draft inconsistency | Draft changes without a port call | Requires reliable static messages |
@@ -1034,5 +1247,7 @@ not a determination of wrongdoing."
 | Duplicate/out-of-order fixes | No flags |
 | Clock skew + 30 min gap | Gap flagged with low confidence or suppressed |
 
-The exact fixtures live in `data/scenarios/*.yaml`; the expected detection codes and
-minimum severity are asserted in unit tests. See [TESTING.md](TESTING.md).
+The scenarios in this table are unit tests in `internal/detector/*_test.go`.
+The priority-event and noise-pattern fixtures live in
+`internal/detector/testdata/scenarios/*.json`, with expected codes and counts
+asserted by `internal/detector/scenario`. See [TESTING.md](TESTING.md).

@@ -107,6 +107,10 @@ CREATE INDEX IF NOT EXISTS anomaly_mmsi_idx ON anomaly(mmsi);
 const fixColumns = `mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
     nav_status, pos_accuracy, raim, msg_type, source, flag_code`
 
+// flaggedMMSI selects every vessel named by a finding, as subject or as the
+// other vessel of a pair.
+const flaggedMMSI = `SELECT mmsi FROM anomaly UNION SELECT related_mmsi FROM anomaly WHERE related_mmsi <> 0`
+
 // DefaultFlaggedRetention keeps tracks with review flags for a year; unflagged
 // history uses the shorter retention supplied to Open.
 const DefaultFlaggedRetention = 365 * 24 * time.Hour
@@ -1060,10 +1064,12 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err erro
 	if n, _ := res.RowsAffected(); n > 0 {
 		s.addCounts(0, -int(n))
 	}
+	// The other vessel of a pair finding is protected too: its evidence
+	// window is half of the finding's evidence.
 	res, err = s.db.ExecContext(ctx, `
 DELETE FROM position
-WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
-   OR (mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)`,
+WHERE (mmsi IN (`+flaggedMMSI+`) AND event_ts < ?)
+   OR (mmsi NOT IN (`+flaggedMMSI+`) AND event_ts < ?)`,
 		flaggedCutoff, unflaggedCutoff)
 	if err != nil {
 		return 0, err
@@ -1082,7 +1088,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 		res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position
-  WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)
+  WHERE mmsi NOT IN (`+flaggedMMSI+`)
   ORDER BY event_ts LIMIT MAX(1, (SELECT COUNT(*) FROM position) / 10)
 )`)
 		if err != nil {
@@ -1128,7 +1134,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 // share the boundary time may survive; a mirror that keeps them only holds
 // slightly more than disk. A failed lookup records nothing.
 func (s *Store) noteCapCutoff(ctx context.Context, all bool) {
-	where := "WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)"
+	where := "WHERE mmsi NOT IN (" + flaggedMMSI + ")"
 	if all {
 		where = ""
 	}
@@ -1150,7 +1156,8 @@ ORDER BY event_ts LIMIT 1 OFFSET MAX(1, (SELECT COUNT(*) FROM position) / 10) - 
 // PruneCutoffs reports what Prune(now) keeps: positions of unflagged tracks
 // at or after unflagged, and of tracks with a stored finding at or after
 // flagged. Both include deletions forced by the size cap so far. A track
-// counts as flagged while the anomaly table holds a finding for it.
+// counts as flagged while the anomaly table holds a finding naming it, as
+// subject or as the related vessel of a pair.
 func (s *Store) PruneCutoffs(now time.Time) (unflagged, flagged time.Time) {
 	now = now.UTC()
 	u := now.Add(-s.unflaggedRetention()).UnixMilli()

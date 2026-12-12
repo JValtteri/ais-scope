@@ -365,7 +365,7 @@ func TestAnomalyCooldownIsSharedBetweenFamilies(t *testing.T) {
 	}
 }
 
-func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
+func TestSimultaneousJumpsAreOneInterferenceZone(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "traffic.db"), 100<<20, 24*time.Hour)
 	if err != nil {
@@ -396,22 +396,32 @@ func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 	for _, a := range anomalies {
 		codes[a.Code] = true
 	}
-	if !codes["TELEPORT"] || !codes["CORRELATED_POSITION_JUMPS"] {
-		t.Fatalf("detector codes = %v, want teleport and correlated jumps", codes)
+	// Three vessels jumping to one point at once is GNSS interference: the
+	// jumps' far ends are spoofed, so neither the teleport rule nor the
+	// batch's correlated-jump rule sees them, and the point becomes one
+	// regional zone finding (plan step 6).
+	if !codes["INTERFERENCE_ZONE"] || codes["TELEPORT"] || codes["CORRELATED_POSITION_JUMPS"] {
+		t.Fatalf("detector codes = %v, want only the interference zone", codes)
 	}
 }
 
 func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	ctx := context.Background()
-	// 600 history fixes need ~43 KiB, the detector window and replay index
-	// about 22 KiB, so the budget forces the history to lose its oldest fixes.
-	cfg := Config{MaxRAMBytes: 48 << 10, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
-	b, _ := newTestBuffer(t, cfg, &stubDetector{})
 	const n = 600
 	fixes := make([]core.Fix, 0, n)
 	for i := 0; i < n; i++ {
 		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
 	}
+	// 600 history fixes need ~43 KiB, the newest fix and replay index about
+	// 22 KiB, so the budget forces the history to lose its oldest fixes. The
+	// high-resolution ring counts towards the budget but is never evicted,
+	// so the budget leaves room for it on top.
+	ring := newHires()
+	for _, f := range fixes {
+		ring.add(f, true)
+	}
+	cfg := Config{MaxRAMBytes: 48<<10 + ring.bytes, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
+	b, _ := newTestBuffer(t, cfg, &stubDetector{})
 	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(n*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
