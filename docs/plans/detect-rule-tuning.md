@@ -374,7 +374,7 @@ A real run on a throwaway copy kept the 8 kept-code rows byte for byte. A
 second run was a no-op: 244 rows, 0 flag-code updates. Runtime on the
 reference DB is about 9 s.
 
-## Step 4 status: priority detectors (in progress)
+## Step 4 status: priority detectors (done 2026-12-12)
 
 - **Anchor drop: done.** New detector `anchor_drop` (code `ANCHOR_DROP`,
   `anchor_drop-v0.1`, in `PriorityCodes` and `KeptCodes`). Rule: cruise
@@ -436,6 +436,23 @@ reference DB is about 9 s.
   pass in both modes; all their step-4 pending markers are gone. Whether
   SUSPECTED_COLLISION may fire for an interdiction is settled: it does not
   when the approach was controlled.
+
+### Reference DB after step 4 (dry-run on a fresh copy, compared with the step-1 baseline)
+
+| | baseline | after step 3 | after step 4 |
+|---|---|---|---|
+| reevaluated findings | 228 | 241 | 240 |
+| SUSPECTED_COLLISION (findings / vessels) | 0 | 13 / 12 | 12 / 11 |
+| priority_event pattern | 121 / 60 | 134 / 66 | 133 / 65 |
+| written | 228 | 244 | 243 |
+
+Every other code, pattern, sink and the 8 kept rows are unchanged; no
+ANCHOR_DROP, SIDESLIP or ENCOUNTER on the reference DB. The removed
+collision is the type-50 pilot-boat pair at 59.81 N 22.91 E (service craft
+3.6 km from Hanko). The 12 left are all at the 57.67 N 32.53 E spoofing
+sink, for step 6: every one has `approach_closing_kn: "unknown"`, because
+the sparse stored fixes give no bracket ≤ 180 s a minute before CPA, so the
+controlled-approach rule cannot judge them.
 
 ## Targets
 
