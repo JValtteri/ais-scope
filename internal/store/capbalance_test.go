@@ -131,3 +131,57 @@ func TestStatsReportsFlaggedShareAndUnflaggedHorizon(t *testing.T) {
 		t.Fatalf("unflagged horizon = %v h, want 2", stats.UnflaggedHorizonH)
 	}
 }
+
+// The size cap deletes the oldest findings first, whatever their severity,
+// and clears the position flags that only those findings backed.
+func TestCapStepDeletesOldestFindingFirstAndClearsItsFlags(t *testing.T) {
+	st, now := capPressureStore(t)
+	ctx := context.Background()
+	oldHigh := testAnomaly(flaggedVessel, now.Add(-1950*time.Hour), "TELEPORT")
+	oldHigh.Severity = 0.9
+	if _, err := st.UpsertAnomalies(ctx, []core.Anomaly{oldHigh}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`UPDATE position SET flag_code='TELEPORT' WHERE mmsi=? AND event_ts < ?`,
+	} {
+		if _, err := st.db.ExecContext(ctx, q, flaggedVessel, now.Add(-1949*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE position SET flag_code='MOTION_SPEED' WHERE mmsi=? AND event_ts >= ?`,
+		flaggedVessel, now.Add(-1949*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.capStep(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	found, err := st.Anomalies(ctx, time.Time{}, time.Time{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := map[string]bool{}
+	for _, a := range found {
+		codes[a.Code] = true
+	}
+	if codes["TELEPORT"] || !codes["MOTION_SPEED"] {
+		t.Fatalf("findings after one step = %v, want the oldest (TELEPORT) gone, MOTION_SPEED kept", codes)
+	}
+	var stale int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM position WHERE flag_code LIKE '%TELEPORT%'`).Scan(&stale); err != nil {
+		t.Fatal(err)
+	}
+	if stale != 0 {
+		t.Fatalf("%d positions still flagged TELEPORT after its finding was deleted", stale)
+	}
+	var kept int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM position WHERE flag_code='MOTION_SPEED'`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept == 0 {
+		t.Fatal("flags of surviving findings were cleared too")
+	}
+}

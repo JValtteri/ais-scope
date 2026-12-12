@@ -12,6 +12,7 @@ const (
 	AnchorDropDetector = "anchor_drop"
 	AnchorDropVersion  = "anchor_drop-v0.1"
 	AnchorDropCode     = "ANCHOR_DROP"
+	SpeedDropCode      = "SPEED_DROP"
 )
 
 // AnchorDropConfig describes a vessel that stops abruptly in open water and

@@ -68,3 +68,14 @@ func TestBBoxValid(t *testing.T) {
 		}
 	}
 }
+
+func TestMetresPerSecInvertsKnots(t *testing.T) {
+	if got := MetresPerSec(1); math.Abs(got-0.514444) > 1e-5 {
+		t.Fatalf("MetresPerSec(1) = %v, want 0.514444", got)
+	}
+	for _, kn := range []float64{0, 3.5, 12, 50} {
+		if got := Knots(MetresPerSec(kn)); math.Abs(got-kn) > 1e-9 {
+			t.Fatalf("Knots(MetresPerSec(%v)) = %v", kn, got)
+		}
+	}
+}

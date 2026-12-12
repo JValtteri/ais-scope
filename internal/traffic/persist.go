@@ -171,6 +171,7 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 				b.persist.inflight = persistBatch{}
 				b.persist.queued.retract = append(batch.retract, b.persist.queued.retract...)
 				b.persist.queued.relabel = append(batch.relabel[i:], b.persist.queued.relabel...)
+				b.capQueuedLocked()
 				b.mu.Unlock()
 				return fmt.Errorf("relabel superseded flags: %w", rerr)
 			}
@@ -183,6 +184,7 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 			b.mu.Lock()
 			b.persist.inflight = persistBatch{}
 			b.persist.queued.retract = append(batch.retract, b.persist.queued.retract...)
+			b.capQueuedLocked()
 			b.mu.Unlock()
 			return fmt.Errorf("retract superseded flags: %w", derr)
 		}
@@ -201,6 +203,13 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 		retract:   append(batch.retract, newer.retract...),
 		relabel:   append(batch.relabel, newer.relabel...),
 	}
+	b.capQueuedLocked()
+	return fmt.Errorf("persist flagged traffic: %w", err)
+}
+
+// capQueuedLocked drops the oldest queued writes beyond the caps, so a store
+// that stays down cannot grow the queue without bound. Callers hold b.mu.
+func (b *Buffer) capQueuedLocked() {
 	if n := len(b.persist.queued.fixes) - maxUnsavedFixes; n > 0 {
 		b.log.Printf("persist queue full: dropping %d unsaved flagged fixes", n)
 		b.persist.queued.fixes = append([]core.Fix(nil), b.persist.queued.fixes[n:]...)
@@ -209,7 +218,14 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 		b.log.Printf("persist queue full: dropping %d unsaved flag events", n)
 		b.persist.queued.anomalies = append([]core.Anomaly(nil), b.persist.queued.anomalies[n:]...)
 	}
-	return fmt.Errorf("persist flagged traffic: %w", err)
+	if n := len(b.persist.queued.retract) - maxUnsavedAnomalies; n > 0 {
+		b.log.Printf("persist queue full: dropping %d unsaved retractions", n)
+		b.persist.queued.retract = append([]core.Anomaly(nil), b.persist.queued.retract[n:]...)
+	}
+	if n := len(b.persist.queued.relabel) - maxUnsavedAnomalies; n > 0 {
+		b.log.Printf("persist queue full: dropping %d unsaved flag relabels", n)
+		b.persist.queued.relabel = append([]flagRelabel(nil), b.persist.queued.relabel[n:]...)
+	}
 }
 
 // unsavedFixesLocked returns one vessel's queued and in-flight fixes, oldest

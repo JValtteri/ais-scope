@@ -295,7 +295,7 @@ func (h *hiresStore) supersededStops(a core.Anomaly, oldest time.Time) []core.An
 	var out []core.Anomaly
 	kept := t.stops[:0]
 	for _, k := range t.stops {
-		b := core.Anomaly{MMSI: a.MMSI, Code: "SPEED_DROP", DetectorVersion: k.version,
+		b := core.Anomaly{MMSI: a.MMSI, Code: detector.SpeedDropCode, DetectorVersion: k.version,
 			StartedAt: time.UnixMilli(k.start).UTC(), EndedAt: time.UnixMilli(k.end).UTC()}
 		if detector.Supersedes(a, b) {
 			out = append(out, b)

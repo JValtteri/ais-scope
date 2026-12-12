@@ -109,7 +109,7 @@ func (s *Set) darkGap(fixes []core.Fix, class VesselClass) []core.Anomaly {
 // Live, the caller retracts a SPEED_DROP it emitted before the ANCHOR_DROP
 // that supersedes it.
 func Supersedes(a, b core.Anomaly) bool {
-	return a.Code == AnchorDropCode && b.Code == "SPEED_DROP" && a.MMSI == b.MMSI &&
+	return a.Code == AnchorDropCode && b.Code == SpeedDropCode && a.MMSI == b.MMSI &&
 		!b.StartedAt.After(a.EndedAt) && !a.StartedAt.After(b.EndedAt)
 }
 

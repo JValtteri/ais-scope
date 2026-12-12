@@ -161,6 +161,36 @@ func TestDarkGapImpliedTeleportSpeedBecomesTeleport(t *testing.T) {
 	}
 }
 
+func TestTeleportGapStartingOutsideCoverageIsIgnored(t *testing.T) {
+	tr := eastThen(4, 59, 27, 12, 90)
+	start := tr[4]
+	notAtStart := func(lat, lon float64, at time.Time) bool {
+		return core.DistanceM(lat, lon, start.Lat, start.Lon) > 3000
+	}
+	if dets := NewDarkGap(DefaultDarkGapConfig()).WithCoverage(notAtStart).Evaluate(tr); len(dets) != 0 {
+		t.Fatalf("a teleport-implied gap starting outside coverage produced %v", codes(dets))
+	}
+}
+
+func TestDarkGapEvidenceReportsCoverageHonestly(t *testing.T) {
+	a := wantCode(t, NewDarkGap(DefaultDarkGapConfig()).Evaluate(eastThen(4, 59, 27, 12, 90)), "TELEPORT")
+	ev := evidence(t, a)
+	if ev["start_covered"] != true || ev["coverage_ok"] != true {
+		t.Fatalf("uncovered flags on a covered start: %v", ev)
+	}
+	// A route that is mostly uncovered, with the start covered: the teleport
+	// stays, but coverage_ok says the route was not.
+	tr := eastThen(4, 59, 27, 12, 90)
+	start := tr[4]
+	nearStart := func(lat, lon float64, at time.Time) bool {
+		return core.DistanceM(lat, lon, start.Lat, start.Lon) < 3000
+	}
+	a = wantCode(t, NewDarkGap(DefaultDarkGapConfig()).WithCoverage(nearStart).Evaluate(tr), "TELEPORT")
+	if ev := evidence(t, a); ev["coverage_ok"] != false {
+		t.Fatalf("coverage_ok = %v on an uncovered route, want false", ev["coverage_ok"])
+	}
+}
+
 func TestIngestOutagesFromFixTimes(t *testing.T) {
 	// 40 fixes a minute for six hours, with an hour from 02:00 in which only
 	// two stragglers arrive, and a night lull at half the usual rate.

@@ -57,7 +57,7 @@ func (b *Buffer) liveFindingsLocked(f core.Fix, batchFindings []core.Anomaly) []
 	// drops a SPEED_DROP decided after the ANCHOR_DROP.
 	for _, a := range found {
 		switch a.Code {
-		case "SPEED_DROP":
+		case detector.SpeedDropCode:
 			b.hires.rememberStop(a, oldest)
 		case detector.AnchorDropCode:
 			for _, old := range b.hires.supersededStops(a, oldest) {
@@ -103,7 +103,7 @@ func (b *Buffer) seedLocked(metadata map[int64]core.Vessel) {
 			if detector.DecidedLate(a) {
 				b.hires.acceptLate(mmsi, a, window[0].EventTS)
 			}
-			if a.Code == "SPEED_DROP" {
+			if a.Code == detector.SpeedDropCode {
 				b.hires.rememberStop(a, window[0].EventTS)
 			}
 		}

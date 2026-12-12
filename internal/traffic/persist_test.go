@@ -175,3 +175,26 @@ func TestPersistQueueIsBounded(t *testing.T) {
 		t.Fatalf("oldest kept = %s, want the oldest rows dropped", first)
 	}
 }
+
+func TestRetractAndRelabelQueuesAreBounded(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newTestBuffer(t, Config{}, &stubDetector{})
+	b.persist.write = func(context.Context, []core.Fix, []core.Anomaly) error { return errors.New("full") }
+	b.mu.Lock()
+	b.queueFixesLocked(testFix(60, testStart))
+	for i := 0; i < maxUnsavedAnomalies+10; i++ {
+		b.persist.queued.retract = append(b.persist.queued.retract, core.Anomaly{MMSI: int64(i + 1), Code: "SPEED_DROP"})
+		b.persist.queued.relabel = append(b.persist.queued.relabel, flagRelabel{mmsi: int64(i + 1)})
+	}
+	b.mu.Unlock()
+	_ = b.persistQueued(ctx)
+	if n := len(b.persist.queued.retract); n != maxUnsavedAnomalies {
+		t.Fatalf("retract queue = %d, want %d", n, maxUnsavedAnomalies)
+	}
+	if n := len(b.persist.queued.relabel); n != maxUnsavedAnomalies {
+		t.Fatalf("relabel queue = %d, want %d", n, maxUnsavedAnomalies)
+	}
+	if got := b.persist.queued.retract[0].MMSI; got != 11 {
+		t.Fatalf("oldest retract kept = %d, want the oldest dropped", got)
+	}
+}
