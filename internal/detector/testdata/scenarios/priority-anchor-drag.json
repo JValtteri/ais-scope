@@ -20,7 +20,6 @@
     {"id": "sideslip", "codes": ["SIDESLIP"], "min": 1,
      "why": "a sustained 25-35 deg COG-heading divergence over 13 km at 7 kn is a sideslip"},
     {"id": "one-episode", "codes": ["SIDESLIP"], "max": 1,
-     "why": "one drag is one finding whose severity grows with duration and distance dragged",
-     "pending": {"*": "step 4: sideslip emits one finding per 10 min window, so a 60 min drag gives 5-7 findings"}}
+     "why": "one drag is one finding whose severity grows with duration and distance dragged"}
   ]
 }

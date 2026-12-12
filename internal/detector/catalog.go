@@ -35,6 +35,7 @@ func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
 	gapCfg := DefaultDarkGapConfig()
 	adCfg := DefaultAnchorDropConfig()
+	ssCfg := DefaultSideslipConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -100,14 +101,15 @@ func Catalog() []Category {
 			Name:    "Sustained heading/course mismatch",
 			Codes:   []string{"SIDESLIP", "HEADING_OFFSET_PERSISTENT"},
 			Status:  "active",
-			Summary: "Looks for a vessel moving sideways relative to its bow for longer than currents or a turn can explain.",
+			Summary: "Looks for an anchor-drag episode: a vessel moving sideways relative to its bow, above its own usual offset, for longer than currents or a turn can explain. One finding per episode.",
 			Thresholds: []Threshold{
-				{"Window", "≥ 5 fixes in 10 min"},
-				{"Crab angle", "median |COG − heading| ≥ 30° for ≥ 10 min"},
-				{"Lateral offset", "≥ 500 m"},
-				{"Speed", "SOG ≥ 4 kn; heading offset suppressed below 1 kn"},
-				{"Underway only", "no heading offset while anchored, moored, or aground"},
-				{"Turn exclusion", "ROT < 20°/min and |ΔCOG| < 30°"},
+				{"Divergence", "trailing " + num(ssCfg.TrailWindow.Minutes()) + "-min median |COG − heading − baseline| ≥ " + num(ssCfg.MinCrabDeg) + "°"},
+				{"Baseline", "the vessel's 24 h heading offset, once it covers ≥ " + num(ssCfg.ConstantBiasDuration.Hours()) + " h with std < " + num(ssCfg.ConstantBiasStdDeg) + "°"},
+				{"Onset", "≥ " + num(ssCfg.OnsetClean.Minutes()) + " min of heading within " + num(ssCfg.CleanCrabDeg) + "° of course just before"},
+				{"Episode", "≥ " + num(ssCfg.MinDuration.Minutes()) + " min, ≥ " + num(ssCfg.MinLateralM) + " m sideways; ends after " + num(ssCfg.EndQuiet.Minutes()) + " min without divergence, or reported at " + num(ssCfg.MaxEpisode.Minutes()) + " min if still going"},
+				{"Speed", "SOG > " + num(ssCfg.MinDragSOGKn) + " kn"},
+				{"Underway only", "not while anchored, moored, aground, or in port"},
+				{"Turn exclusion", "ROT < " + num(ssCfg.MaxROTDegMin) + "°/min and |ΔCOG| < " + num(ssCfg.MaxCOGChangeDeg) + "° over the trail"},
 				{"Persistent bias", "std < 5° for > 6 h (lower severity)"},
 			},
 		},

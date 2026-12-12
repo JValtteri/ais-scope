@@ -57,9 +57,12 @@ func (s *Set) EvaluateLive(window []core.Fix, base HeadingBaseline, class Vessel
 // fixes newer than its own end arrive. Live, such a finding is accepted on
 // the fix that completes it, not only on the fix it ends on, and the caller
 // must remember it so it is emitted once (finding A6). A dark gap ends on
-// the first fix after the gap but needs RecentFixes fixes after it.
+// the first fix after the gap but needs RecentFixes fixes after it. A
+// sideslip episode ends on its last diverging fix but is decided EndQuiet
+// later, once the divergence is known to be over.
 func DecidedLate(a core.Anomaly) bool {
-	return a.DetectorVersion == DarkGapVersion
+	return a.DetectorVersion == DarkGapVersion ||
+		(a.DetectorVersion == SideslipVersion && a.Code == "SIDESLIP")
 }
 
 // Pair-candidate prefilter.

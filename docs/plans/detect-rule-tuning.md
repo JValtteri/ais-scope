@@ -194,7 +194,8 @@ ferries leaving coverage) must rank low.
 | priority-anchor-drop | one ANCHOR_DROP (step 4), no SPEED_DROP | P | P |
 | | no SIDESLIP at anchor | P | P |
 | priority-anchor-drag | SIDESLIP fires | P | P |
-| | one finding per drag | S step 4 (7 now) | S step 4 (7 now) |
+| | one finding per drag | P (step 4) | P (step 4) |
+| noise-compass-offset | no SIDESLIP | P (step 4) | P (step 4) |
 | priority-blackout-cover | one GAP finding | P (step 2) | P |
 | | no teleport | P | P |
 | noise-spoof-sink | no priority code | S step 6 (SPEED_SPIKE, +GAP since step 2) | S step 6 (+GAP) |
@@ -387,8 +388,24 @@ reference DB is about 9 s.
   each tracked vessel's type/length from the metadata polls (restored in
   `Load`) and also fills missing batch metadata from it. New noise fixture
   `noise-anchorage-arrival` (25-min slow-down) must stay quiet.
-- Sideslip/drag episodes, rendezvous vs interdiction, collision
-  controlled-approach suppression: not started.
+- **Sideslip / anchor drag: done.** `sideslip-v0.2`. Rule: each fix is
+  judged from its 5-min trail (median SOG > 2 kn, no |ROT| ≥ 10 °/min or
+  ≥ 30° COG change, underway, not in port); trail median |COG − heading −
+  baseline| ≥ 20° is drag, < 10° clean. The baseline is the step-2 24 h
+  heading-offset statistic (reevaluate builds it along the track). An
+  episode needs a ≥ 10-min clean onset, ends 10 min after its last drag
+  fix, and is reported once if ≥ 15 min and ≥ 500 m sideways, or at 90 min
+  if still running. Severity rises with duration (to 2 h) and distance
+  dragged (to 20 km). The finding is `DecidedLate` (keyed by start/end), so
+  live and full give the same single finding; the onset rule keeps an
+  episode from being found again once its onset leaves the ring, and keeps a
+  compass offset quiet before the baseline knows it. The live path no longer
+  emits `HEADING_OFFSET_PERSISTENT` (reevaluate only). New noise fixture
+  `noise-compass-offset` (32° offset from first sight through a turn and a
+  slow-down, plus 15° leeway) must stay quiet; v0.1 gave 45 findings there.
+  Not done: proximity to seabed infrastructure (no dataset yet).
+- Rendezvous vs interdiction, collision controlled-approach suppression:
+  not started.
 
 ## Targets
 

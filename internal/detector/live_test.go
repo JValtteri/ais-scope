@@ -32,35 +32,34 @@ func TestSideslipBaselineSuppressesConstantOffset(t *testing.T) {
 	for _, f := range history {
 		stats.Add(f)
 	}
-	window := history[len(history)-30:]
-	at := window[len(window)-1].EventTS
+	at := history[len(history)-1].EventTS
 	base := stats.Baseline(at)
 	if base.Covered < 6*time.Hour || base.StdDeg > 1 || base.MeanDeg < 34 || base.MeanDeg > 36 {
 		t.Fatalf("baseline = %+v", base)
 	}
-	if !hasCode(d.Evaluate(window), "SIDESLIP") {
-		t.Fatal("without the baseline a 35° offset over 30 min is sideslip")
-	}
+	window := history[len(history)-LiveWindowFixes:]
 	if found := d.EvaluateWithBaseline(window, base); hasCode(found, "SIDESLIP") {
-		t.Fatalf("constant 35° offset still flagged: %v", codes(found))
+		t.Fatalf("constant 35° offset flagged: %v", codes(found))
 	}
 
-	// A vessel whose heading normally matches its course is still flagged
-	// when it starts crabbing, and the finding records the baseline.
-	straight := crabTrack(8*60, 0, 20, 0)
-	stats = &HeadingStats{}
-	for _, f := range straight {
-		stats.Add(f)
+	// With the offset known, the same vessel is flagged when its heading
+	// swings a further 35° off its course: 20 min normal (35°), 30 min at
+	// 70°, 20 min normal. Without the baseline the vessel never shows a
+	// normal heading, so the drag has no onset.
+	end := history[len(history)-1]
+	drag := crabTrack(30, end.EventTS.Sub(t0).Seconds()+60, end.Lon+0.0093, 70)
+	tail := crabTrack(20, drag[len(drag)-1].EventTS.Sub(t0).Seconds()+60, drag[len(drag)-1].Lon+0.0093, 35)
+	window = append(append(append([]core.Fix{}, history[len(history)-60:]...), drag...), tail...)
+	if found := d.EvaluateWithBaseline(window, HeadingBaseline{}); hasCode(found, "SIDESLIP") {
+		t.Fatalf("drag without a baseline or onset flagged: %v", codes(found))
 	}
-	last := straight[len(straight)-1]
-	drag := crabTrack(30, last.EventTS.Sub(t0).Seconds()+60, last.Lon, 35)
-	for _, f := range drag {
-		stats.Add(f)
+	found := d.EvaluateWithBaseline(window, base)
+	a := wantCode(t, found, "SIDESLIP")
+	if got := evidence(t, a)["baseline_offset_deg"]; got == nil {
+		t.Fatalf("finding does not record the baseline: %v", evidence(t, a))
 	}
-	base = stats.Baseline(drag[len(drag)-1].EventTS)
-	found := d.EvaluateWithBaseline(drag, base)
-	if !hasCode(found, "SIDESLIP") {
-		t.Fatalf("drag on a straight-heading vessel not flagged (baseline %+v): %v", base, codes(found))
+	if len(found) != 1 {
+		t.Fatalf("one drag gave %v", codes(found))
 	}
 }
 

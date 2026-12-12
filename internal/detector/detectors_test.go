@@ -178,12 +178,70 @@ func TestSteadySpeedIsNotFlagged(t *testing.T) {
 }
 
 func TestSustainedSideslipIsFlagged(t *testing.T) {
-	tr := trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))
+	tr := dragTrack(20, 30, 20, 38)
 	dets := NewSideslip(DefaultSideslipConfig()).Evaluate(tr)
+	if len(dets) != 1 {
+		t.Fatalf("one drag gave %v, want one SIDESLIP", codes(dets))
+	}
 	a := wantCode(t, dets, "SIDESLIP")
 	ev := evidence(t, a)
 	if math.Abs(ev["median_crab_deg"].(float64)-38) > 1 {
 		t.Fatalf("crab = %v, want ~38", ev["median_crab_deg"])
+	}
+	if !DecidedLate(a) {
+		t.Fatal("a drag episode is decided after its last diverging fix")
+	}
+}
+
+// dragTrack is an eastbound track at 10 kn, one fix a minute: before
+// minutes on a normal heading, drag minutes with the heading crabDeg off
+// the course, then after minutes on a normal heading again.
+func dragTrack(before, drag, after int, crabDeg float64) []core.Fix {
+	tr := trackMovingEast(before, 60, 0, 59, 20, 10, 90)
+	last := tr[len(tr)-1]
+	tr = append(tr, trackMovingEast(drag, 60, float64(before)*60, 59, last.Lon+0.0093, 10, 90, withHDG(90-crabDeg))...)
+	last = tr[len(tr)-1]
+	return append(tr, trackMovingEast(after, 60, float64(before+drag)*60, 59, last.Lon+0.0093, 10, 90)...)
+}
+
+func TestSideslipOneFindingPerEpisode(t *testing.T) {
+	d := NewSideslip(DefaultSideslipConfig())
+	short := wantCode(t, d.Evaluate(dragTrack(20, 30, 20, 30)), "SIDESLIP")
+	long := wantCode(t, d.Evaluate(dragTrack(20, 75, 20, 30)), "SIDESLIP")
+	if long.Severity <= short.Severity {
+		t.Fatalf("75 min drag severity %.2f not above 30 min drag %.2f", long.Severity, short.Severity)
+	}
+
+	// A drag longer than MaxEpisode is reported once while it still runs,
+	// and the live path (a sliding ring) decides the same single finding.
+	tr := dragTrack(20, 150, 20, 30)
+	full := d.Evaluate(tr)
+	if len(full) != 1 || evidence(t, full[0])["ongoing"] != true {
+		t.Fatalf("150 min drag gave %v, want one ongoing SIDESLIP", codes(full))
+	}
+	seen := map[[2]int64]bool{}
+	live := []core.Anomaly{}
+	for i := range tr {
+		from := max(0, i+1-LiveWindowFixes)
+		for _, a := range d.EvaluateWithBaseline(tr[from:i+1], HeadingBaseline{}) {
+			key := [2]int64{a.StartedAt.Unix(), a.EndedAt.Unix()}
+			if !seen[key] {
+				seen[key] = true
+				live = append(live, a)
+			}
+		}
+	}
+	if len(live) != 1 || !live[0].StartedAt.Equal(full[0].StartedAt) || !live[0].EndedAt.Equal(full[0].EndedAt) {
+		t.Fatalf("live gave %v, full %v", live, full)
+	}
+}
+
+func TestSideslipNeedsOnset(t *testing.T) {
+	// Offset from the first fix: a compass error the baseline has not
+	// learnt yet, not a drag.
+	tr := trackMovingEast(120, 60, 0, 59, 20, 10, 90, withHDG(55))
+	if dets := NewSideslip(DefaultSideslipConfig()).Evaluate(tr); hasCode(dets, "SIDESLIP") {
+		t.Fatalf("offset from first sight produced %v", codes(dets))
 	}
 }
 
@@ -675,7 +733,7 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 		extra string
 	}{
 		{"speed", NewSpeedChange(DefaultSpeedChangeConfig()).Evaluate(speed), "SPEED_DROP", ""},
-		{"sideslip", NewSideslip(DefaultSideslipConfig()).Evaluate(trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))), "SIDESLIP", ""},
+		{"sideslip", NewSideslip(DefaultSideslipConfig()).Evaluate(dragTrack(20, 30, 20, 38)), "SIDESLIP", ""},
 		{"land", NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(landTrack), "LAND_CROSSING", ""},
 		{"identity", NewIdentity(DefaultIdentityConfig()).Evaluate(simultaneous), "MMSI_SIMULTANEOUS_POSITIONS", ""},
 		{"collision", NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION", "cpa_lat"},
@@ -699,7 +757,7 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 }
 
 func TestDefaultSetAggregatesDetectors(t *testing.T) {
-	tr := trackMovingEast(40, 30, 0, 59, 20, 10, 128, withHDG(90))
+	tr := dragTrack(20, 30, 20, 38)
 	dets := NewDefaultSet().Evaluate(tr)
 	wantCode(t, dets, "SIDESLIP")
 	if len(dets) == 0 {

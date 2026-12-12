@@ -421,62 +421,94 @@ vessel's stopping ability), then reported at anchor."
 
 ---
 
-### 5.4 `sideslip` — sustained heading/course mismatch
+### 5.4 `sideslip` — anchor drag / sustained heading-course mismatch
 
 **Question:** is the vessel moving significantly sideways relative to where its bow
-points, for longer than currents or a turn can explain?
+points, beyond its own usual offset, for longer than currents or a turn can
+explain? The target is an anchor dragged while underway (the Eagle S pattern):
+COG holds while the heading sits well off it, at a few knots, for tens of
+minutes. Version `sideslip-v0.2` (plan step 4).
 
 **Definitions:**
 
 ```
-crab_deg = wrap180(cog - heading)
-lateral_offset_m ≈ distance_over_window × sin(|crab|)
+rel_crab_deg = wrap180(cog - heading - baseline_offset)
+trail        = the fixes in the 5 min ending at a fix
+dragged_m    = path length over the episode
+lateral_m    = dragged_m × sin(median |rel_crab|)
 ```
 
-**Validity:** heading not null and not 511; SOG ≥ 4 kn; at least 5 fixes in a
-10-minute window; not inside a port polygon; ROT < 20 °/min and |ΔCOG| < 30° over
-the window (exclude turns).
+`baseline_offset` is the vessel's constant heading offset from the 24 h
+heading-offset statistic (step 2, finding A4): used once it covers ≥ 6 h with a
+spread < 5°, otherwise 0. A drag widens the spread, so it cannot teach the
+baseline to hide itself unless it lasts most of a day. Reevaluate builds the
+same statistic along the track, so each fix is judged against the baseline
+known at its time.
 
-**Flag:**
+**Per-fix state** (from the trail; a fix whose trail is cut off by the start
+of the input is not judged): trail median SOG > 2 kn; not in port; no majority
+of nav status 1/5/6; no |ROT| ≥ 10 °/min and |ΔCOG| < 30° over the trail; at
+least 3 fixes with heading. Then the trail median |rel_crab| makes the fix
+*drag* (≥ 20°), *clean* (< 10°) or in between.
+
+**Episode:**
 
 ```
-median(|crab_deg|) ≥ 30°
-and duration ≥ 10 min
-and lateral_offset_m ≥ 500
+onset:  a run of clean fixes spanning ≥ 10 min (≥ 3 fixes) that ends
+        ≤ 10 min before the first drag fix
+ends:   on the first fix ≥ 10 min after the last drag fix
+report: duration (first to last drag fix) ≥ 15 min
+        and ≥ 5 drag fixes and lateral_m ≥ 500
 ```
 
-Why 30°? At 10 kn with a 1 kn cross-current, the current-induced crab is about 5.7°;
-severe leeway is typically < 10°. A sustained 30° is far outside normal
-environmental effects in the Baltic. It indicates a heading sensor error, a drifting
-vessel reporting speed, or manipulated heading/COG.
+One finding per episode. It is decided causally: on the fix that ends the
+episode, or, if the episode is still running, on the fix at which it reaches
+90 min (evidence `ongoing: true`; the rest of that episode is not reported
+again). The finding runs from the first drag fix to the last (or the 90 min
+fix), so it is decided after its own end: `DecidedLate` lets the live path
+emit it once, keyed by start and end. The onset rule keeps a vessel whose
+heading is offset from the moment it is first seen (a compass error the
+baseline has not learnt) quiet, and stops a live ring from finding an episode
+again once its onset has left the ring; the 90 min cap keeps onset plus
+episode inside the ~3 h ring, so live and reevaluate decide the same finding.
+An episode still open at the end of the data, or whose vessel goes silent and
+never reports again, is not reported.
+
+Why 20° above the vessel's own offset? At 10 kn with a 1 kn cross-current the
+current-induced crab is about 5.7°; severe leeway is typically < 10°. The
+anchor-drag fixture drags at 25–35°.
 
 **Variants:**
 
-- **Constant bias**: standard deviation of `crab_deg` < 5° and duration > 6 h. Code
-  `HEADING_OFFSET_PERSISTENT`, severity 0.35, confidence 0.6, note "possible compass
-  or installation error". Not a strong suspicion.
-- **Varying / large**: code `SIDESLIP`, severity 0.45–0.95 by angle and offset.
+- **Constant bias** (reevaluate only): standard deviation of `crab_deg` < 5° and
+  duration > 6 h over the whole track. Code `HEADING_OFFSET_PERSISTENT`,
+  severity 0.35, confidence 0.6, note "possible compass or installation error".
+  Not a strong suspicion. The live path does not emit it.
+- **Drag episode**: code `SIDESLIP`, severity 0.45–0.95 by duration and
+  distance dragged.
 
 **Severity:**
 
 ```
-ang_score    = clamp((median_abs_crab - 30) / 45, 0, 1)
-offset_score = clamp(lateral_offset_m / 3000, 0, 1)
-severity = min(0.95, 0.45 + 0.35 × ang_score + 0.20 × offset_score)
+duration_score = clamp(duration_h / 2, 0, 1)
+distance_score = clamp(dragged_m / 20000, 0, 1)
+ang_score      = clamp((median_abs_rel_crab - 20) / 40, 0, 1)
+severity = min(0.95, 0.45 + 0.25 × duration_score + 0.20 × distance_score + 0.05 × ang_score)
 ```
 
-At the 30° threshold with a 1.5 km lateral offset this yields ≈ 0.55 (medium);
-at 60° with a 3 km offset it is ≈ 0.88 (critical).
+A 15 min drag at 7 kn (3.2 km) gives ≈ 0.51; the 58 min, 12.6 km fixture drag
+≈ 0.71; a 2 h, 20 km drag ≈ 0.90+. Proximity to seabed cables and pipelines
+should raise it further once such a dataset is added.
 
-**Confidence:** base 0.6; +0.15 if heading is present on every fix; +0.10 if
-`pos_accuracy`; −0.2 if COG/heading are quantized or missing in part of the window;
-cap 0.9.
+**Confidence:** base 0.6; +0.15 if heading is present on every episode fix,
+otherwise −0.2; +0.10 if `pos_accuracy` on every fix.
 
-**Evidence:** median/max crab angle, signed mean, duration, SOG, lateral offset,
-ROT, heading availability, constant-bias flag.
+**Evidence:** median/max relative crab angle, signed mean, duration, median SOG,
+distance dragged, lateral offset, heading availability, `ongoing`,
+`baseline_offset_deg` when a baseline was used, start and end positions.
 
-**UI summary:** "Heading 090° vs course 128° for 23 min at 9.4 kn (≈ 1.1 km lateral
-offset)."
+**UI summary:** "Heading and course differ by 30° for 58 min at 6.8 kn: dragged
+12.6 km, ≈ 6.3 km sideways."
 
 **Optional improvement:** subtract Copernicus CMEMS surface currents to get a
 through-water course before computing crab; this reduces false positives in strong
@@ -717,7 +749,7 @@ or "accident" in the primary label.
 | `dark_gap` | `GAP_PROJECTION_DEVIATION`, `GAP_COURSE_CHANGE`, `GAP_IMPOSSIBLE_SPEED`, `TELEPORT`, `GAP_AT_BERTH`, `GAP_UNCOVERED` | gap + projection | error > max(20 km, 25% of prediction) with > 1.5 kn speed delta; > 50 kn becomes teleport | 0.3–0.95 |
 | `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ min(12 kn, a_max × 5 min), a_max by length or type | 0.21–0.65 |
 | `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
-| `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading | ≥ 30° for ≥ 10 min | 0.35–0.95 |
+| `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading, 24 h offset baseline | ≥ 20° above baseline for ≥ 15 min, > 2 kn, ≥ 500 m sideways, after a normal-heading onset; one per episode | 0.35–0.95 |
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
 | `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
@@ -810,8 +842,8 @@ buffer and persisted on graceful shutdown.
 | MMSI reuse | all | Identity epochs, simultaneous-position detector |
 | Clock skew | `dark_gap`, `speed_change` | `event_ts` vs `received_at`, quality flag |
 | Duplicate/out-of-order | all | Dedupe and sort before detectors |
-| Current / leeway | `sideslip` | 30° threshold, lateral offset, optional CMEMS correction |
-| Compass bias | `sideslip` | Constant-bias variant, lower severity |
+| Current / leeway | `sideslip` | 20° above baseline, lateral offset, optional CMEMS correction |
+| Compass bias | `sideslip` | 24 h offset baseline, onset rule, constant-bias variant |
 | Legitimate fast craft | `teleport` | Type-aware max speed and 50 kn floor |
 | Berthing / lock / narrow channel | `suspected_collision` | Hard 500 m port exclusion, CPA + kinematic requirement, routine-close-pass suppression |
 | Anchored vessels swinging | `suspected_collision` | 3 kn median pre-speed, majority at-anchor/moored status suppression |
@@ -874,12 +906,19 @@ speed_change:
   threshold_cap_kn: 12
 
 sideslip:
-  min_sog_kn: 4
-  min_duration_min: 10
+  min_drag_sog_kn: 2
+  baseline_sample_sog_kn: 4
+  trail_window_min: 5
+  min_crab_deg: 20
+  clean_crab_deg: 10
+  min_duration_min: 15
+  max_episode_min: 90
+  onset_clean_min: 10
+  onset_gap_min: 10
+  end_quiet_min: 10
   min_fixes: 5
-  max_crab_deg: 30
   min_lateral_offset_m: 500
-  max_rot_deg_min: 20
+  max_rot_deg_min: 10
   max_cog_change_deg: 30
   persistent_bias_std_deg: 5
   persistent_bias_min_h: 6
