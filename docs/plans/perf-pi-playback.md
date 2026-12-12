@@ -87,11 +87,70 @@ Distinct-bucket playback is measured at two levels:
 | Step 1 baseline, 2026-12-12 | x86 (Ryzen 3 4450U) | 11.4 ms/bucket, worst 23 ms | 36.7 ms/bucket, worst 95 ms | 138×200, 62×429; p50 70 ms, p90 94 ms, p99 151 ms; WAL grew to 4.4 MB | 66×200, 134×429; p50 0.6 ms (429s), p90 67 ms, max 127 ms |
 | Step 2 (replay index), 2026-12-12 | x86 (Ryzen 3 4450U) | 0.40–0.45 ms/bucket, worst 2.4 ms | 0.90 ms/bucket, worst 8.6 ms | 138×200, 62×429; p50 27 ms, p90 35 ms, p99 44 ms; WAL unchanged | 61×200, 139×429; p50 0.8 ms (429s), p90 26 ms, max 30 ms; WAL unchanged |
 | Step 3 (batched frames), 2026-12-12 | x86 (Ryzen 3 4450U) | — | — | `--frames`: 18 requests (10 frames + 8 health), 0×429, 0 stalls; frames p50 52 ms, p95 84 ms; 308 KB gzip per 20-frame batch | `--frames --no-pace`: 10×200; p50 62 ms, max 80 ms |
-| Steps 1–3 | Pi 3B+ | not measured yet | | | |
+| Steps 4–6, 2026-12-12 | x86 (Ryzen 3 4450U) | — | — | before → after: `--frames` 18 requests, 0×429, frames p50 60→61 ms, p95 80→86 ms (unchanged, noise); legacy paced 138×200 / 62×429 both before and after (200 distinct buckets are all cache misses, so all are still charged) | — |
+| Steps 1–6 | Pi 3B+ | not measured yet | | | |
 
 After step 2 the HTTP time is mostly JSON encoding and gzip of the
 ~1,000-vessel, 18-field payload (P9, step 3). The 429 share is unchanged
 because the rate limiter is step 4.
+
+`/health` on the reference DB copy (x86, 20 sequential curls): **70 ms p50,
+74 ms max before steps 4–6**; after, 0.5 ms p50 / 1.0 ms max for cached hits
+and 0.7–1.3 ms when the cache has expired and the body is rebuilt.
+
+### Steps 4–6 notes
+
+- Step 4 (`internal/api/limits.go`): a request still needs a token to be
+  admitted, but the token is refunded when the handler calls `markFree`:
+  a response-cache hit (200 or 304) and a cached `/health`. Only cache misses
+  use up the budget. Rate and burst are unchanged, and so is the
+  heavy-endpoint semaphore. The legacy one-`/vessels`-per-bucket playback
+  still gets 62 of 200 requests rejected, because every distinct bucket is a
+  miss. The UI no longer plays back that way (step 3). Seeking while paused
+  still uses it, but at human pace. Weighting misses by cost was not needed.
+- Step 5 (`internal/traffic/persist.go`, `store.PersistBatch`): `applyFix`
+  no longer writes. It queues the flagged fix, its anomalies and, on a first
+  flag, the promoted RAM history. `Ingest` writes the queue in one
+  transaction after the fix loop, outside `Buffer.mu`, and before `Prune` as
+  before. `Flush` drains the queue first, so a newer RAM copy of a fix wins.
+  - Visibility: `Fixes` and `Anomalies` merge the queued and in-flight rows,
+    and now read RAM before SQLite, so a row moving to disk is always seen
+    in one of the two.
+  - Failure: a failed batch goes back to the front of the queue, and the
+    next snapshot or `Flush` retries it. Writers are serialized, so batches
+    commit in queue order. Upserts are idempotent, so a retry cannot
+    duplicate rows. While the disk keeps failing, the queue is capped at
+    50k fixes and 10k anomalies, oldest dropped and logged. Ingest returns
+    the error and does not bump the version, as before.
+  - Crash: a crash before the commit loses that snapshot's flagged rows,
+    the same as a crash before the old per-fix writes. `Load` clears the
+    queue, because after `ResetIncidents` queued rows would carry stale
+    incident ids.
+  - Merge note for `detect/rule-tuning`: `writeFixesLocked` and
+    `writeAnomaliesLocked` are gone. Persist evidence windows with
+    `queueFixesLocked` and `queueAnomaliesLocked` under the lock; they are
+    then written in the same snapshot transaction.
+  - Queued fixes are not counted in `ramBytes`; the queue is empty between
+    snapshots.
+- Step 6 (`internal/api/health.go`, `Store.Stats`, `Buffer.Stats`):
+  - Store row counts are counted once at `Open`, then kept from upsert
+    results and prune deletes. Upserts are now an `INSERT … DO NOTHING`
+    plus an `UPDATE` when the row exists, because a single upsert reports
+    one change either way. Vessel MMSIs are kept as a set. Writes by
+    another process to the same file are only picked up on the next `Open`.
+  - The span now uses two scalar `MIN`/`MAX` subqueries. A combined
+    `SELECT MIN(), MAX()` makes SQLite scan the whole index.
+  - `Buffer.Stats` keeps a history fix counter and the newest live fix time,
+    and takes the span from the replay index's oldest and newest fix (the
+    index tracks `oldest`; trim recomputes it).
+  - `/health` is cached for 5 s, the UI poll interval, and is rebuilt
+    earlier when the data version changes. Concurrent polls coalesce.
+- `make test-frontend`: the earlier failure on `replay-frames.test.html`
+  that printed no results was most likely the fixed port 18191. A concurrent
+  run from another worktree served its own `web/`, so the page came back as
+  a 404 with no results block. The page passed 20 of 20 runs on its own
+  port. The script now picks a free port, checks that its own server is the
+  one answering, and prints the page dump when it holds no results.
 
 ### Step 3 notes
 
