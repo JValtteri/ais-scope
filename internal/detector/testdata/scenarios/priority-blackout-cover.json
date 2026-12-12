@@ -16,8 +16,7 @@
   ],
   "expect": [
     {"id": "gap", "codes": ["GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE"], "min": 1, "max": 1,
-     "why": "reappearing 40 km off the reachable route after 3 h dark in coverage must be one GAP finding",
-     "pending": {"live": "step 2: DarkGap needs 5 fixes after the gap but ends its finding on the first one, and the live buffer keeps only findings that end on the newest fix, so live gap findings are always dropped (finding A6)"}},
+     "why": "reappearing 40 km off the reachable route after 3 h dark in coverage must be one GAP finding"},
     {"id": "no-teleport", "codes": ["TELEPORT", "POSITION_OUTLIER", "GAP_IMPOSSIBLE_SPEED"], "max": 0,
      "why": "the reappearance is reachable at 15 kn; it is not a jump"}
   ]

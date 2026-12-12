@@ -403,13 +403,18 @@ func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 
 func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	ctx := context.Background()
-	// Room for roughly three fixes in history.
-	cfg := Config{MaxRAMBytes: 3 * approxFixOverhead, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
-	b, _ := newTestBuffer(t, cfg, &stubDetector{})
 	fixes := make([]core.Fix, 0, 20)
 	for i := 0; i < 20; i++ {
 		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
 	}
+	// The high-resolution ring counts towards the budget but is never
+	// evicted, so leave room for it plus roughly three fixes in history.
+	ring := newHires()
+	for _, f := range fixes {
+		ring.add(f)
+	}
+	cfg := Config{MaxRAMBytes: ring.bytes + 3*approxFixOverhead, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
+	b, _ := newTestBuffer(t, cfg, &stubDetector{})
 	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(20*time.Minute)); err != nil {
 		t.Fatal(err)
 	}

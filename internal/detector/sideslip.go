@@ -86,8 +86,22 @@ func (d *Sideslip) notUnderway(fixes []core.Fix) bool {
 // Evaluate finds sustained crab angles. A long, stable offset is reported as
 // a possible compass installation error instead of a strong suspicion.
 func (d *Sideslip) Evaluate(fixes []core.Fix) []core.Anomaly {
+	return d.evaluate(fixes, 0, false)
+}
+
+// EvaluateWithBaseline is Evaluate for a live window that is shorter than
+// ConstantBiasDuration. base is the vessel's long heading-offset statistic;
+// when it shows a constant offset, crab angles are measured from that offset
+// instead of from zero, so a misaligned compass does not read as sideslip
+// (finding A4).
+func (d *Sideslip) EvaluateWithBaseline(fixes []core.Fix, base HeadingBaseline) []core.Anomaly {
+	offset, ok := base.constantOffset(d.cfg)
+	return d.evaluate(fixes, offset, ok)
+}
+
+func (d *Sideslip) evaluate(fixes []core.Fix, offset float64, hasOffset bool) []core.Anomaly {
 	tr := sortedFixes(fixes)
-	if len(tr) < d.cfg.MinFixes || d.notUnderway(tr) {
+	if len(tr) < d.cfg.MinFixes {
 		return []core.Anomaly{}
 	}
 	if bias, std, signed := d.constantBias(tr); bias {
@@ -105,10 +119,15 @@ func (d *Sideslip) Evaluate(fixes []core.Fix) []core.Anomaly {
 			continue
 		}
 		window := windowEndingAt(tr, i, d.cfg.Window, d.cfg.MinFixes)
-		if len(window) < d.cfg.MinFixes {
+		// Underway is judged per window: over a long track a vessel that was
+		// moored for hours would otherwise never be checked once it sails.
+		if len(window) < d.cfg.MinFixes || d.notUnderway(window) {
 			continue
 		}
 		crabs, signedCrabs := crabAngles(window)
+		if hasOffset {
+			crabs, signedCrabs = relativeCrabs(signedCrabs, offset)
+		}
 		if len(crabs) < d.cfg.MinFixes {
 			continue
 		}
@@ -133,7 +152,11 @@ func (d *Sideslip) Evaluate(fixes []core.Fix) []core.Anomaly {
 		if lateralM < d.cfg.MinLateralM {
 			continue
 		}
-		out = append(out, d.finding(window, medianAbs, signedCrabs, sog, lateralM, duration, false))
+		finding := d.finding(window, medianAbs, signedCrabs, sog, lateralM, duration, false)
+		if hasOffset {
+			finding = withEvidence(finding, "baseline_offset_deg", round(offset, 2))
+		}
+		out = append(out, finding)
 		lastEnd = last.EventTS
 	}
 	return out
@@ -155,6 +178,16 @@ func (d *Sideslip) constantBias(tr []core.Fix) (bool, float64, float64) {
 		return false, 0, 0
 	}
 	return true, std, mean(signed)
+}
+
+// relativeCrabs re-measures signed crab angles from a baseline offset.
+func relativeCrabs(signed []float64, offset float64) (abs, rel []float64) {
+	for _, v := range signed {
+		r := core.Wrap180(v - offset)
+		rel = append(rel, r)
+		abs = append(abs, math.Abs(r))
+	}
+	return abs, rel
 }
 
 func crabAngles(fixes []core.Fix) (abs, signed []float64) {

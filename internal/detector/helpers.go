@@ -302,3 +302,17 @@ func detectorIDFromVersion(version string) string {
 	}
 	return version
 }
+
+// withEvidence adds one key to a finding's evidence.
+func withEvidence(a core.Anomaly, key string, value any) core.Anomaly {
+	evidence := map[string]any{}
+	if len(a.Evidence) > 0 && json.Unmarshal(a.Evidence, &evidence) != nil {
+		return a
+	}
+	evidence[key] = value
+	raw, err := json.Marshal(evidence)
+	if err == nil {
+		a.Evidence = raw
+	}
+	return a
+}

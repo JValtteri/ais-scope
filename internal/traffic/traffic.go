@@ -41,10 +41,7 @@ const (
 
 	approxFixOverhead     = 192
 	approxAnomalyOverhead = 256
-	// recentWindow holds enough raw fixes for the 5–10 minute detector
-	// windows (sideslip, motion, speed, and dark gap need several samples).
-	recentWindow = 32
-	loadLimit    = 1_000_000
+	loadLimit             = 1_000_000
 )
 
 // Config controls storage resolution and the RAM budget. Zero values use the
@@ -163,8 +160,8 @@ type Buffer struct {
 	latest map[int64]core.Fix
 	// history holds normal fixes that earned a slot in the 10-minute series.
 	history map[int64][]core.Fix
-	// recent is a short raw window used to detect flags on the incoming fix.
-	recent map[int64][]core.Fix
+	// hires is the high-resolution raw window the detectors run on (hires.go).
+	hires *hiresStore
 
 	lastRecorded map[int64]time.Time
 	// savedCode and savedAt describe the most recent fix actually written to
@@ -207,7 +204,7 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 		now:             time.Now,
 		latest:          map[int64]core.Fix{},
 		history:         map[int64][]core.Fix{},
-		recent:          map[int64][]core.Fix{},
+		hires:           newHires(),
 		lastRecorded:    map[int64]time.Time{},
 		savedCode:       map[int64]string{},
 		savedAt:         map[int64]time.Time{},
@@ -249,7 +246,6 @@ func (b *Buffer) Load(ctx context.Context) error {
 	defer b.mu.Unlock()
 	b.latest = map[int64]core.Fix{}
 	b.history = map[int64][]core.Fix{}
-	b.recent = map[int64][]core.Fix{}
 	b.lastRecorded = map[int64]time.Time{}
 	b.savedCode = map[int64]string{}
 	b.savedAt = map[int64]time.Time{}
@@ -306,11 +302,6 @@ func (b *Buffer) Load(ctx context.Context) error {
 		last := fixes[len(fixes)-1]
 		b.latest[mmsi] = last
 		b.lastRecorded[mmsi] = last.EventTS
-		start := len(fixes) - recentWindow
-		if start < 0 {
-			start = 0
-		}
-		b.recent[mmsi] = append([]core.Fix{}, fixes[start:]...)
 		b.pendingCode[mmsi] = last.FlagCode
 		b.cleanSince[mmsi] = last.FlagCode == ""
 		// The last persisted fix defines the throttle window after a restart,
@@ -318,6 +309,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 		b.savedCode[mmsi] = last.FlagCode
 		b.savedAt[mmsi] = last.EventTS
 	}
+	b.seedLocked(byMMSI)
 	b.enforceLimitLocked()
 	b.enforceTrackLimitLocked()
 
@@ -403,11 +395,14 @@ func (b *Buffer) runBatch(fixes []core.Fix, vessels []core.Vessel) []core.Anomal
 	if b.batchDetector == nil || len(fixes) == 0 {
 		return nil
 	}
-	tracks := map[int64][]core.Fix{}
-	b.mu.RLock()
-	for mmsi, recent := range b.recent {
-		tracks[mmsi] = append(tracks[mmsi], recent...)
+	var now time.Time
+	for _, f := range fixes {
+		if f.EventTS.After(now) {
+			now = f.EventTS
+		}
 	}
+	b.mu.RLock()
+	tracks := b.hires.fleet(now, b.cfg.Source)
 	b.mu.RUnlock()
 	for _, f := range fixes {
 		tracks[f.MMSI] = append(tracks[f.MMSI], f)
@@ -445,16 +440,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 		return result, nil
 	}
 
-	window := append(append([]core.Fix{}, b.recent[mmsi]...), f)
-	if len(window) > recentWindow {
-		window = window[len(window)-recentWindow:]
-	}
-	found := []core.Anomaly{}
-	for _, a := range append(b.detector.Evaluate(window), batchFindings...) {
-		if a.EndedAt.Equal(f.EventTS) {
-			found = append(found, a)
-		}
-	}
+	found := b.liveFindingsLocked(f, batchFindings)
 	found = b.applyCooldown(mmsi, found, f.EventTS)
 	result.Anomalies = len(found)
 
@@ -544,7 +530,6 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	}
 
 	b.latest[mmsi] = f
-	b.recent[mmsi] = window
 	b.enforceLimitLocked()
 	return result, nil
 }
@@ -605,6 +590,7 @@ func (b *Buffer) writeFixesLocked(ctx context.Context, fixes []core.Fix) error {
 	if err != nil {
 		return fmt.Errorf("persist flagged traffic: %w", err)
 	}
+	b.hires.markPersisted(fixes)
 	return nil
 }
 
@@ -637,12 +623,13 @@ func (b *Buffer) flushHistoryLocked(ctx context.Context, mmsi int64) error {
 }
 
 // enforceLimitLocked drops the oldest normal fixes until the RAM budget is met.
-// The newest fix per track and pending flag results are never evicted.
+// The newest fix per track, the high-resolution rings and pending flag
+// results are never evicted, but the rings count towards the budget.
 func (b *Buffer) enforceLimitLocked() {
-	if b.cfg.MaxRAMBytes <= 0 || b.ramBytes <= b.cfg.MaxRAMBytes {
+	if b.cfg.MaxRAMBytes <= 0 || b.ramBytes+b.hires.bytes <= b.cfg.MaxRAMBytes {
 		return
 	}
-	for b.ramBytes > b.cfg.MaxRAMBytes {
+	for b.ramBytes+b.hires.bytes > b.cfg.MaxRAMBytes {
 		var oldestMMSI int64
 		var oldestTS time.Time
 		found := false
@@ -712,7 +699,7 @@ func (b *Buffer) dropTrackLocked(mmsi int64) {
 	}
 	delete(b.history, mmsi)
 	delete(b.latest, mmsi)
-	delete(b.recent, mmsi)
+	b.hires.drop(mmsi)
 	delete(b.lastRecorded, mmsi)
 	delete(b.savedCode, mmsi)
 	delete(b.savedAt, mmsi)
@@ -974,7 +961,7 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 func (b *Buffer) Stats(ctx context.Context) (Stats, error) {
 	stats := Stats{MaxRAMBytes: b.cfg.MaxRAMBytes, MaxTracks: b.cfg.MaxTracks}
 	b.mu.RLock()
-	stats.RAMBytes = b.ramBytes
+	stats.RAMBytes = b.ramBytes + b.hires.bytes
 	stats.Tracks = len(b.latest)
 	stats.PendingAnomalies = len(b.anomalies)
 	for _, fixes := range b.history {

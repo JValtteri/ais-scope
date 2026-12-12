@@ -10,15 +10,21 @@ import (
 )
 
 // RunLive emulates the live evaluation path of traffic.Buffer without its
-// store and sampling: fixes arrive in polls of the given interval; each poll
-// first runs the fleet Batch over every vessel's recent window plus the new
-// fixes, then each new fix runs the per-vessel Set over its window (at most
-// window fixes, ending with the fix). Only findings that end on the new fix
-// are kept, as the buffer does, and replay.Finalise applies the cooldown.
+// store and sampling. Fixes arrive in polls of the given interval. Each
+// vessel has a ring of its newest `window` raw fixes (traffic's
+// high-resolution ring) and a heading-offset statistic. Each poll first
+// runs the fleet Batch over every vessel's newest detector.LiveShortFixes
+// fixes, or its last detector.LivePairSpan if detector.PairCandidates marks
+// it, plus the new fixes; then each new fix runs Set.EvaluateLive over its
+// ring ending with the fix. A finding is kept when it ends on the new fix,
+// or, if detector.DecidedLate, the first time it appears. replay.Finalise
+// applies the cooldown.
 //
-// It deliberately mirrors traffic.Buffer.Ingest/runBatch/applyFix instead of
-// calling it, so this harness does not depend on traffic internals that
-// another branch is changing. Keep the two in step.
+// It deliberately mirrors traffic.Buffer (Ingest, runBatch, applyFix and
+// hires.go) instead of calling it, so this harness does not depend on
+// traffic internals that another branch is changing. Keep the two in step.
+// The ring here is a plain []core.Fix; traffic stores it compactly, which
+// rounds speeds and angles to 0.1.
 func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window int, poll time.Duration) []core.Anomaly {
 	all := []core.Fix{}
 	for _, fixes := range tracks {
@@ -36,7 +42,9 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 
 	set := detector.NewDefaultSet()
 	batch := detector.NewDefaultBatch()
-	recent := map[int64][]core.Fix{}
+	ring := map[int64][]core.Fix{}
+	heading := map[int64]*detector.HeadingStats{}
+	late := map[int64]map[[3]int64]map[string]bool{}
 	found := []core.Anomaly{}
 
 	pollEnd := all[0].EventTS.Truncate(poll).Add(poll)
@@ -52,18 +60,47 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 			continue
 		}
 
-		// runBatch: recent windows plus the snapshot, findings aligned with
-		// each vessel's newest snapshot fix.
-		fleet := map[int64][]core.Fix{}
-		for mmsi, r := range recent {
-			fleet[mmsi] = append([]core.Fix{}, r...)
-		}
+		// runBatch: each ring's short tail, or its pair span for pair
+		// candidates, plus the snapshot; findings aligned with each
+		// vessel's newest snapshot fix.
+		var now time.Time
 		latest := map[int64]time.Time{}
 		for _, f := range snapshot {
-			fleet[f.MMSI] = append(fleet[f.MMSI], f)
+			if f.EventTS.After(now) {
+				now = f.EventTS
+			}
 			if f.EventTS.After(latest[f.MMSI]) {
 				latest[f.MMSI] = f.EventTS
 			}
+		}
+		ids := make([]int64, 0, len(ring))
+		for mmsi := range ring {
+			ids = append(ids, mmsi)
+		}
+		long := detector.PairCandidates(now, ids, func(mmsi int64, at time.Time) (float64, float64, time.Time, bool) {
+			r := ring[mmsi]
+			k := sort.Search(len(r), func(x int) bool { return r[x].EventTS.After(at) })
+			if k == 0 {
+				return 0, 0, time.Time{}, false
+			}
+			return r[k-1].Lat, r[k-1].Lon, r[k-1].EventTS, true
+		})
+		fleet := map[int64][]core.Fix{}
+		cutoff := now.Add(-detector.LivePairSpan)
+		for mmsi, r := range ring {
+			from := len(r) - detector.LiveShortFixes
+			if long[mmsi] {
+				if k := sort.Search(len(r), func(x int) bool { return !r[x].EventTS.Before(cutoff) }); k < from {
+					from = k
+				}
+			}
+			if from < 0 {
+				from = 0
+			}
+			fleet[mmsi] = append([]core.Fix{}, r[from:]...)
+		}
+		for _, f := range snapshot {
+			fleet[f.MMSI] = append(fleet[f.MMSI], f)
 		}
 		byMMSI := map[int64][]core.Anomaly{}
 		for _, a := range batch.Evaluate(fleet, vessels) {
@@ -73,21 +110,39 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 			}
 		}
 
-		// applyFix: per-vessel window ending with the new fix.
+		// applyFix: the ring plus the new fix, then the fix joins the ring.
 		for _, f := range snapshot {
-			w := append(append([]core.Fix{}, recent[f.MMSI]...), f)
-			if len(w) > window {
-				w = w[len(w)-window:]
+			w := append(append([]core.Fix{}, ring[f.MMSI]...), f)
+			r := append(ring[f.MMSI], f)
+			if len(r) > window {
+				r = r[len(r)-window:]
 			}
-			for _, a := range append(set.Evaluate(w), byMMSI[f.MMSI]...) {
-				if a.EndedAt.Equal(f.EventTS) {
+			ring[f.MMSI] = r
+			if heading[f.MMSI] == nil {
+				heading[f.MMSI] = &detector.HeadingStats{}
+			}
+			heading[f.MMSI].Add(f)
+			base := heading[f.MMSI].Baseline(f.EventTS)
+			for _, a := range append(set.EvaluateLive(w, base), byMMSI[f.MMSI]...) {
+				keep := a.EndedAt.Equal(f.EventTS)
+				if detector.DecidedLate(a) {
+					key := [3]int64{a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), 0}
+					if late[f.MMSI] == nil {
+						late[f.MMSI] = map[[3]int64]map[string]bool{}
+					}
+					if late[f.MMSI][key] == nil {
+						late[f.MMSI][key] = map[string]bool{}
+					}
+					keep = !late[f.MMSI][key][a.Code]
+					late[f.MMSI][key][a.Code] = true
+				}
+				if keep {
 					if a.MMSI == 0 {
 						a.MMSI = f.MMSI
 					}
 					found = append(found, a)
 				}
 			}
-			recent[f.MMSI] = w
 		}
 	}
 	return replay.Finalise(tracks, found)

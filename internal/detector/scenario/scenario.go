@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"ais-scope/internal/core"
+	"ais-scope/internal/detector"
 	"ais-scope/internal/replay"
 )
 
@@ -382,10 +383,9 @@ const (
 // Modes lists the evaluation modes in test order.
 var Modes = []string{ModeLive, ModeFull}
 
-// LiveWindow is the per-vessel window traffic.Buffer gives the detectors
-// (traffic.recentWindow). Plan step 2 replaces it with a ~3 h ring buffer;
-// update this constant (or import the buffer size) when that lands.
-const LiveWindow = 32
+// LiveWindow is the size of traffic.Buffer's per-vessel high-resolution
+// ring, about 3 h of raw fixes.
+const LiveWindow = detector.LiveWindowFixes
 
 // Run evaluates the fixture in the given mode.
 func Run(f Fixture, mode string) []core.Anomaly {

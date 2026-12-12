@@ -16,6 +16,6 @@
   "expect": [
     {"id": "no-priority", "codes": ["@priority"], "max": 0,
      "why": "a ferry crossing out of Finnish coverage and back is a coverage gap, not a blackout",
-     "pending": {"full": "step 5: DarkGap has no coverage mask (every gap counts as covered) and dead-reckons 17.7 kn over 7 h, giving GAP_PROJECTION_DEVIATION. Live passes only because of finding A6"}}
+     "pending": {"*": "step 5: DarkGap has no coverage mask (every gap counts as covered) and dead-reckons 17.7 kn over 7 h, giving GAP_PROJECTION_DEVIATION"}}
   ]
 }
