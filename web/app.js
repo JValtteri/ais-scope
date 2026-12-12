@@ -19,6 +19,7 @@ import {
   interpolateFrames, interpolationGapMs,
 } from "./replay-frames.js";
 import { cachedProjection } from "./geometry-cache.js";
+import { formatHash, parseHash } from "./url-state.js";
 import {
   createLoadTracker, describeThrottle, formatLoadingText,
 } from "./loading-status.js";
@@ -307,10 +308,76 @@ import {
     } catch (err) {
       console.warn("could not restore map state", err);
     }
+    // A shared link wins over the locally saved view.
+    const shared = parseHash(location.hash);
+    if (shared.view) {
+      const w = Math.min(W * 2, W / shared.view.zoom);
+      const c = project(shared.view.lon, shared.view.lat);
+      state.view = { x: c.x - w / 2, y: c.y - w * (H / W) / 2, w, h: w * (H / W) };
+    }
+    if (shared.mmsi !== null) state.selected = shared.mmsi;
+    state.sharedTime = shared.t;
     clampView();
   }
 
+  // --- shareable URL hash -----------------------------------------------------
+  // location.hash mirrors playhead, selection and map view (see url-state.js).
+  // It is rewritten with replaceState, at most twice a second, and only once
+  // the boot sequence has applied the hash it was loaded with.
+  const HASH_INTERVAL_MS = 500;
+  let hashReady = false;
+  let hashTimer = 0;
+  let hashWrittenAt = -Infinity;
+
+  function currentHash() {
+    const v = state.view;
+    const cx = v.x + v.w / 2;
+    const cy = v.y + v.h / 2;
+    const t = Number(el.slider.value) >= 1000 && !state.playback ? null : Date.parse(selectedTime());
+    return formatHash({
+      t: Number.isFinite(t) ? t : null,
+      mmsi: state.selected,
+      view: {
+        lon: BBOX.minLon + (cx / W) * (BBOX.maxLon - BBOX.minLon),
+        lat: BBOX.maxLat - (cy / H) * (BBOX.maxLat - BBOX.minLat),
+        zoom: W / v.w,
+      },
+    });
+  }
+
+  function writeHash() {
+    hashTimer = 0;
+    hashWrittenAt = performance.now();
+    const hash = currentHash();
+    if (hash !== location.hash) {
+      try {
+        history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      } catch (err) {
+        console.warn("could not update URL hash", err);
+      }
+    }
+  }
+
+  function scheduleHash() {
+    if (!hashReady || hashTimer) return;
+    const wait = Math.max(0, HASH_INTERVAL_MS - (performance.now() - hashWrittenAt));
+    hashTimer = setTimeout(writeHash, wait);
+  }
+
+  // Moves the slider to a hash time once the stored range is known.
+  function applySharedTime() {
+    const t = state.sharedTime;
+    state.sharedTime = null;
+    const { first, last } = state.range;
+    if (t !== null && first && last && last > first) {
+      setSliderValue(((t - first) / (last - first)) * 1000);
+    }
+    hashReady = true;
+    writeHash();
+  }
+
   function saveState() {
+    scheduleHash();
     try {
       localStorage.setItem(STATE_KEY, JSON.stringify({
         view: [state.view.x, state.view.y, state.view.w, state.view.h],
@@ -853,6 +920,7 @@ import {
   }
 
   function updateTimeLabel() {
+    scheduleHash();
     const historical = Number(el.slider.value) < 1000;
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
     el.timeLabel.classList.toggle("past", historical);
@@ -2679,7 +2747,10 @@ import {
       console.warn("threshold load failed", err);
     }),
   ])
-    .then(() => loadVessels())
+    .then(() => {
+      applySharedTime();
+      return loadVessels();
+    })
     .then(async () => {
       loadedVersion = state.dataVersion;
       if (state.selected !== null) {

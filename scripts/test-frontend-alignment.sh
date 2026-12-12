@@ -75,6 +75,7 @@ run_browser_test geometry-cache.test.html "projected geometry cache checks"
 run_browser_test loading-status.test.html "loading and throttle indicator checks"
 run_browser_test incident-priority.test.html "incident priority, ranking and vessel order checks"
 run_browser_test map-clarity.test.html "jump stub and incident cluster checks"
+run_browser_test url-state.test.html "URL hash state checks"
 # Loads index.html with a stubbed API at 1440x900 and 390x844: no horizontal
 # page scroll, one-row tabs and header, map >= 60 % of the viewport height.
 run_browser_test layout.test.html "desktop and phone layout checks"
