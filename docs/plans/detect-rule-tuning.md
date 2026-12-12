@@ -593,7 +593,7 @@ Left for later (not step 6 scope):
   off Paldiski, same geometry; it expects one `GAP_DEVIATION` with
   `deviation: off_corridor`.
 
-### Reference DB after step 5 (dry-run on a fresh copy, against `integrate/remaining` 77fd5ff on the same copy)
+### Reference DB after step 5 (dry-run on a fresh copy, against `integrate/remaining` b85e3b8, steps 1–4 and 6, on the same copy)
 
 The reference DB has changed since step 1 (now 1,214 vessels, 59,517
 positions, 662 stored rows, 368 kept), so the baseline here is the
@@ -601,15 +601,16 @@ integrate tip, not the step-1 table.
 
 | | before | after |
 |---|---|---|
-| reevaluated findings | 415 | 306 |
-| written | 630 | 521 |
+| reevaluated findings | 402 | 293 |
+| written | 617 | 508 |
 | GAP_PROJECTION_DEVIATION / GAP_COURSE_CHANGE | 89 / 48 vessels, 21 / 21 | 0 |
 | GAP_DEVIATION | — | 1 / 1 |
 | priority_event pattern | 236 / 103 | 127 / 51 |
-| gap_fails_sanity | 85 / 51 | 1 / 1 |
+| gap_fails_sanity | 86 / 52 | 1 / 1 |
 | gap_over_2h / gap_moved_under_5km | 75 / 45, 36 / 23 | 1 / 1, 0 |
 | gap_passenger_or_tug | 56 / 24 | 1 / 1 |
 | gap_no_coverage_mask | 110 / 62 | 0 |
+| gap_pre_sog_over_30kn / gap_touches_sink | 3 / 3, 2 / 2 | 0, 0 |
 
 Every other code, pattern and sink is unchanged. **Gap findings 110 → 1
 (−99 %)**; the target was −80 %. Why each of the 110 went (first rule that
