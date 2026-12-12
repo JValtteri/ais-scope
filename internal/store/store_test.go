@@ -414,6 +414,51 @@ func TestSizeCapPrunesOldestRowsAndShrinksFile(t *testing.T) {
 		t.Fatalf("stats = %+v, err = %v", stats, err)
 	}
 	requireCountsMatchTables(t, st, "size cap")
+	// PruneCutoffs reports the size-cap deletion: nothing older than the
+	// cutoff is left, and the cutoff moved past the retention cutoff.
+	unflagged, _ := st.PruneCutoffs(base.Add(4000 * time.Second))
+	var oldest int64
+	if err := st.db.QueryRow("SELECT MIN(event_ts) FROM position").Scan(&oldest); err != nil {
+		t.Fatal(err)
+	}
+	if !unflagged.After(base) || oldest < unflagged.UnixMilli() {
+		t.Fatalf("unflagged cutoff %s, oldest remaining %s", unflagged, time.UnixMilli(oldest).UTC())
+	}
+}
+
+func TestEachTrackStreamsVesselsInOrder(t *testing.T) {
+	st := newTestStore(t, 100<<20, 1000*time.Hour)
+	ctx := context.Background()
+	var fixes []core.Fix
+	for _, mmsi := range []int64{230000003, 230000001, 230000002} {
+		for i := 4; i >= 0; i-- {
+			fixes = append(fixes, sampleFix(mmsi, time.Duration(i)*time.Minute, 60, 24))
+		}
+	}
+	if _, err := st.UpsertFixes(ctx, fixes); err != nil {
+		t.Fatal(err)
+	}
+	var order []int64
+	n, err := st.EachTrack(ctx, 0, func(mmsi int64, track []core.Fix) error {
+		order = append(order, mmsi)
+		if len(track) != 5 {
+			t.Fatalf("%d: %d fixes", mmsi, len(track))
+		}
+		for i, f := range track {
+			if f.MMSI != mmsi || (i > 0 && !f.EventTS.After(track[i-1].EventTS)) {
+				t.Fatalf("%d: fix %d out of order: %+v", mmsi, i, f)
+			}
+		}
+		return nil
+	})
+	if err != nil || n != 15 || fmt.Sprint(order) != "[230000001 230000002 230000003]" {
+		t.Fatalf("rows %d, order %v, err %v", n, order, err)
+	}
+	// The row limit cuts the stream.
+	n, err = st.EachTrack(ctx, 7, func(int64, []core.Fix) error { return nil })
+	if err != nil || n != 7 {
+		t.Fatalf("limited rows = %d, err %v", n, err)
+	}
 }
 
 func TestDataSurvivesReopen(t *testing.T) {

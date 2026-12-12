@@ -9,6 +9,7 @@
 package traffic
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"log"
@@ -24,7 +25,11 @@ import (
 )
 
 const (
-	// DefaultMaxRAMBytes is the default budget for normal traffic in RAM.
+	// DefaultMaxRAMBytes is the default budget for the traffic held in RAM:
+	// the RAM-only history, pending flags, the live positions and detector
+	// windows, the replay index and the vessel metadata cache. Only the
+	// history and pending flags are evicted to meet it; the replay index has
+	// its own cap (ReplayIndexBytes) inside this total.
 	DefaultMaxRAMBytes = 100 << 20
 	// DefaultMaxTracks bounds the number of distinct vessels held in the live
 	// view. The newest fixes are not counted by the RAM budget, so a separate
@@ -39,8 +44,13 @@ const (
 	// simultaneous-position finding can trigger again for the same vessel.
 	DefaultAnomalyCooldown = 60 * time.Minute
 
-	approxFixOverhead     = 192
-	approxAnomalyOverhead = 256
+	// Per-item heap costs, measured with runtime.MemStats on amd64 (see
+	// TestRAMAccountingMatchesHeap). A core.Fix is 160 bytes plus up to five
+	// small heap objects for its optional fields. 32-bit ARM uses 4-byte
+	// pointers and slice/string headers, so these overestimate there.
+	approxLatestBytes     = 320 // one b.latest map entry
+	approxRecentFixBytes  = 230 // one fix in a b.recent window
+	approxAnomalyOverhead = 400 // plus the summary and evidence bytes
 	// recentWindow holds enough raw fixes for the 5–10 minute detector
 	// windows (sideslip, motion, speed, and dark gap need several samples).
 	recentWindow = 32
@@ -124,9 +134,15 @@ type Result struct {
 	AffectedMMSI       int
 }
 
-// Stats describes the RAM side of the live view.
+// Stats describes the RAM side of the live view. RAMBytes is the total the
+// budget counts: HistoryBytes (RAM-only history and pending flags),
+// LiveBytes (newest fixes and detector windows), ReplayBytes and
+// VesselCacheBytes.
 type Stats struct {
 	RAMBytes         int64
+	HistoryBytes     int64
+	LiveBytes        int64
+	VesselCacheBytes int64
 	MaxRAMBytes      int64
 	RAMPositions     int
 	Tracks           int
@@ -170,9 +186,13 @@ type Buffer struct {
 	// latest is the newest observed fix per MMSI. It replaces the previous
 	// temporary fix on every poll and is never used as a stored datapoint.
 	latest map[int64]core.Fix
-	// history holds normal fixes that earned a slot in the 10-minute series.
-	history map[int64][]core.Fix
+	// history holds RAM-only normal fixes that earned a slot in the 10-minute
+	// series, in the lossless pointer-free form of history.go. Fixes loaded
+	// from disk are not kept here; the replay index and SQLite serve them.
+	history map[int64]*histTrack
+	sources sourceTable
 	// recent is a short raw window used to detect flags on the incoming fix.
+	// Detectors read it as []core.Fix, so it keeps the full fixes.
 	recent map[int64][]core.Fix
 	// replay holds every recorded fix, persisted or RAM-only, in compact form
 	// so historical Latest lookups never touch SQLite.
@@ -200,11 +220,15 @@ type Buffer struct {
 
 	anomalies   []core.Anomaly
 	incidentSeq int64
-	ramBytes    int64
-	// ramFixes counts the fixes in history and newestLive is the newest
-	// fix time seen, so Stats (polled by /health) never walks the maps.
-	ramFixes   int
-	newestLive time.Time
+	// ramBytes is the evictable part of the RAM budget: history and pending
+	// anomalies. ramTotalLocked adds the rest.
+	ramBytes int64
+	// ramFixes counts the fixes in history, recentFixes those in the recent
+	// windows, and newestLive is the newest fix time seen, so Stats (polled
+	// by /health) never walks the maps.
+	ramFixes    int
+	recentFixes int
+	newestLive  time.Time
 
 	// version changes once per applied ingest snapshot. API handlers use it to
 	// generate ETags and to share cached responses until the next snapshot.
@@ -226,7 +250,7 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 		log:             log.Default(),
 		now:             time.Now,
 		latest:          map[int64]core.Fix{},
-		history:         map[int64][]core.Fix{},
+		history:         map[int64]*histTrack{},
 		recent:          map[int64][]core.Fix{},
 		lastRecorded:    map[int64]time.Time{},
 		savedCode:       map[int64]string{},
@@ -257,21 +281,20 @@ func Open(ctx context.Context, st *store.Store, cfg Config, opts ...Option) (*Bu
 
 // Load rebuilds RAM state from the persistent store. Flags and incidents keep
 // their persisted identities, so a restart does not split or merge incidents.
-// It also seeds the replay index with the stored history.
+// It seeds the replay index, the newest fix and the detector window of every
+// track from the stored history; the history itself stays on disk.
 func (b *Buffer) Load(ctx context.Context) error {
-	byMMSI, err := b.store.AllFixes(ctx, time.Time{}, time.Time{}, loadLimit)
-	if err != nil {
-		return fmt.Errorf("load positions: %w", err)
-	}
 	anomalies, err := b.store.Anomalies(ctx, time.Time{}, time.Time{}, loadLimit)
 	if err != nil {
 		return fmt.Errorf("load anomalies: %w", err)
 	}
 
+	// The tracks are streamed under the write lock: nothing may observe a
+	// half-loaded buffer, and Load runs at startup or on an explicit reset.
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.latest = map[int64]core.Fix{}
-	b.history = map[int64][]core.Fix{}
+	b.history = map[int64]*histTrack{}
 	b.recent = map[int64][]core.Fix{}
 	b.replay = newReplayIndex(b.cfg.ReplayIndexBytes)
 	b.vessels.reset()
@@ -288,6 +311,7 @@ func (b *Buffer) Load(ctx context.Context) error {
 	b.incidentSeq = 0
 	b.ramBytes = 0
 	b.ramFixes = 0
+	b.recentFixes = 0
 	b.newestLive = time.Time{}
 	b.resetPersistLocked()
 
@@ -322,44 +346,35 @@ func (b *Buffer) Load(ctx context.Context) error {
 		}
 	}
 
-	for mmsi, fixes := range byMMSI {
-		if len(fixes) == 0 {
-			continue
-		}
-		sort.Slice(fixes, func(i, j int) bool { return fixes[i].EventTS.Before(fixes[j].EventTS) })
-		b.history[mmsi] = append([]core.Fix{}, fixes...)
+	// EachTrack returns each vessel oldest first and reuses the slice, so
+	// everything kept here is copied out of it.
+	positions, err := b.store.EachTrack(ctx, loadLimit, func(mmsi int64, fixes []core.Fix) error {
 		b.replay.seed(mmsi, fixes)
-		for _, f := range fixes {
-			b.ramBytes += approxFixBytes(f)
-		}
-		b.ramFixes += len(fixes)
 		last := fixes[len(fixes)-1]
 		if last.EventTS.After(b.newestLive) {
 			b.newestLive = last.EventTS
 		}
 		b.latest[mmsi] = last
 		b.lastRecorded[mmsi] = last.EventTS
-		start := len(fixes) - recentWindow
-		if start < 0 {
-			start = 0
-		}
-		b.recent[mmsi] = append([]core.Fix{}, fixes[start:]...)
+		start := max(0, len(fixes)-recentWindow)
+		b.recent[mmsi] = append([]core.Fix(nil), fixes[start:]...)
+		b.recentFixes += len(fixes) - start
 		b.pendingCode[mmsi] = last.FlagCode
 		b.cleanSince[mmsi] = last.FlagCode == ""
 		// The last persisted fix defines the throttle window after a restart,
 		// whether it carried a flag or was a clean fix on an incident track.
 		b.savedCode[mmsi] = last.FlagCode
 		b.savedAt[mmsi] = last.EventTS
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("load positions: %w", err)
 	}
 	b.enforceLimitLocked()
 	b.enforceTrackLimitLocked()
 
-	positions := 0
-	for _, fixes := range byMMSI {
-		positions += len(fixes)
-	}
 	if positions >= loadLimit {
-		// AllFixes is ordered by MMSI, so a truncated load misses whole
+		// EachTrack is ordered by MMSI, so a truncated load misses whole
 		// vessels. Only times after the loaded data are complete in RAM;
 		// SQLite answers everything older.
 		b.replay.horizon = b.replay.newest + 1
@@ -439,6 +454,12 @@ func (b *Buffer) Ingest(ctx context.Context, fixes []core.Fix, vessels []core.Ve
 		return result, fmt.Errorf("prune: %w", err)
 	}
 	result.Pruned = pruned
+	// Keep the replay index in step with what disk keeps, so replay never
+	// shows positions the store has deleted.
+	unflaggedCut, flaggedCut := b.store.PruneCutoffs(now)
+	b.mu.Lock()
+	b.replay.prune(unflaggedCut.UnixMilli(), flaggedCut.UnixMilli(), b.flagged)
+	b.mu.Unlock()
 
 	state, err := b.store.IngestState(ctx, b.cfg.Source)
 	if err != nil {
@@ -549,7 +570,9 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	case signature != "":
 		if !b.flagged[mmsi] {
 			// The first flag promotes the whole RAM track to disk.
-			result.PersistedFixes += len(b.history[mmsi])
+			if h := b.history[mmsi]; h != nil {
+				result.PersistedFixes += h.len()
+			}
 			b.flushHistoryLocked(mmsi)
 			b.flagged[mmsi] = true
 		}
@@ -568,6 +591,9 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 			result.PersistedAnomalies += len(found)
 		} else {
 			b.anomalies = append(b.anomalies, found...)
+			for _, a := range found {
+				b.ramBytes += approxAnomalyBytes(a)
+			}
 			result.PendingAnomalies += len(found)
 		}
 	case b.flagged[mmsi]:
@@ -586,10 +612,17 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	default:
 		b.cleanSince[mmsi] = true
 		if !hasRecorded || !f.EventTS.Before(recordedAt.Add(b.cfg.NormalInterval)) {
-			b.history[mmsi] = append(b.history[mmsi], f)
+			h := b.history[mmsi]
+			if h == nil {
+				h = &histTrack{}
+				b.history[mmsi] = h
+				b.ramBytes += h.bytes()
+			}
+			before := h.bytes()
+			h.append(encodeStored(f, &b.sources))
+			b.ramBytes += h.bytes() - before
 			b.replay.add(f)
 			b.lastRecorded[mmsi] = f.EventTS
-			b.ramBytes += approxFixBytes(f)
 			b.ramFixes++
 			result.RAMFixes++
 		}
@@ -598,6 +631,7 @@ func (b *Buffer) applyFix(ctx context.Context, f core.Fix, batchFindings []core.
 	}
 
 	b.latest[mmsi] = f
+	b.recentFixes += len(window) - len(b.recent[mmsi])
 	b.recent[mmsi] = window
 	b.enforceLimitLocked()
 	return result, nil
@@ -655,52 +689,99 @@ func cooldownKey(a core.Anomaly) string {
 // a track first becomes flagged so its incident has the complete preceding
 // track.
 func (b *Buffer) flushHistoryLocked(mmsi int64) {
-	fixes := b.history[mmsi]
-	if len(fixes) == 0 {
+	h := b.history[mmsi]
+	if h == nil {
 		return
 	}
-	b.queueFixesLocked(fixes...)
-	for _, f := range fixes {
-		b.ramBytes -= approxFixBytes(f)
-	}
-	b.ramFixes -= len(fixes)
-	b.history[mmsi] = nil
+	b.queueFixesLocked(h.fixes(mmsi, &b.sources, 0)...)
+	b.dropHistoryLocked(mmsi)
 }
 
-// enforceLimitLocked drops the oldest normal fixes until the RAM budget is met.
-// The newest fix per track and pending flag results are never evicted.
+// dropHistoryLocked forgets one track's RAM history.
+func (b *Buffer) dropHistoryLocked(mmsi int64) {
+	h := b.history[mmsi]
+	if h == nil {
+		return
+	}
+	b.ramBytes -= h.bytes()
+	b.ramFixes -= h.len()
+	delete(b.history, mmsi)
+}
+
+// ramTotalLocked is everything the RAM budget counts.
+func (b *Buffer) ramTotalLocked() int64 {
+	return b.ramBytes + b.liveBytesLocked() + b.replay.bytes + b.vessels.bytes()
+}
+
+// liveBytesLocked approximates the newest fixes and the detector windows.
+func (b *Buffer) liveBytesLocked() int64 {
+	return int64(len(b.latest))*approxLatestBytes + int64(b.recentFixes)*approxRecentFixBytes
+}
+
+// enforceLimitLocked drops the oldest RAM-only normal fixes, then pending
+// anomalies, until the whole RAM total fits the budget. The newest fix per
+// track, the detector windows and the replay index (which has its own cap)
+// are never evicted here, so the total can stay above a budget too small for
+// them.
+//
+// Once over budget it evicts down to 15/16 of it, so a buffer running at the
+// budget evicts in batches instead of on every recorded fix. The oldest
+// fixes come off a heap of track heads: O(k log n) for k evictions over n
+// tracks, where a scan of all tracks per eviction cost ~1,000 map steps per
+// fix at 1,000 vessels.
 func (b *Buffer) enforceLimitLocked() {
-	if b.cfg.MaxRAMBytes <= 0 || b.ramBytes <= b.cfg.MaxRAMBytes {
+	if b.cfg.MaxRAMBytes <= 0 || b.ramTotalLocked() <= b.cfg.MaxRAMBytes {
 		return
 	}
-	for b.ramBytes > b.cfg.MaxRAMBytes {
-		var oldestMMSI int64
-		var oldestTS time.Time
-		found := false
-		for mmsi, fixes := range b.history {
-			if len(fixes) == 0 {
-				continue
-			}
-			if !found || fixes[0].EventTS.Before(oldestTS) {
-				found = true
-				oldestMMSI = mmsi
-				oldestTS = fixes[0].EventTS
-			}
-		}
-		if found {
-			fixes := b.history[oldestMMSI]
-			b.ramBytes -= approxFixBytes(fixes[0])
-			b.ramFixes--
-			b.history[oldestMMSI] = fixes[1:]
-			continue
-		}
-		if len(b.anomalies) > 0 {
-			b.ramBytes -= approxAnomalyBytes(b.anomalies[0])
-			b.anomalies = b.anomalies[1:]
-			continue
-		}
-		return
+	target := b.cfg.MaxRAMBytes - b.cfg.MaxRAMBytes/16
+	heads := make(trackHeads, 0, len(b.history))
+	for mmsi, h := range b.history {
+		heads = append(heads, trackHead{ts: h.first().ts, mmsi: mmsi, h: h})
 	}
+	heap.Init(&heads)
+	for b.ramTotalLocked() > target && len(heads) > 0 {
+		head := &heads[0]
+		if head.h.len() == 1 {
+			b.dropHistoryLocked(head.mmsi)
+			heap.Pop(&heads)
+			continue
+		}
+		before := head.h.bytes()
+		head.h.dropFirst()
+		b.ramBytes += head.h.bytes() - before
+		b.ramFixes--
+		head.ts = head.h.first().ts
+		heap.Fix(&heads, 0)
+	}
+	for b.ramTotalLocked() > target && len(b.anomalies) > 0 {
+		b.ramBytes -= approxAnomalyBytes(b.anomalies[0])
+		b.anomalies = b.anomalies[1:]
+	}
+}
+
+// trackHeads is a min-heap of history tracks by their oldest fix.
+type trackHead struct {
+	ts   int64
+	mmsi int64
+	h    *histTrack
+}
+
+type trackHeads []trackHead
+
+func (q trackHeads) Len() int { return len(q) }
+func (q trackHeads) Less(i, j int) bool {
+	if q[i].ts == q[j].ts {
+		return q[i].mmsi < q[j].mmsi
+	}
+	return q[i].ts < q[j].ts
+}
+func (q trackHeads) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *trackHeads) Push(x any)   { *q = append(*q, x.(trackHead)) }
+func (q *trackHeads) Pop() any {
+	old := *q
+	x := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return x
 }
 
 type trackAge struct {
@@ -739,12 +820,9 @@ func (b *Buffer) enforceTrackLimitLocked() {
 }
 
 func (b *Buffer) dropTrackLocked(mmsi int64) {
-	for _, f := range b.history[mmsi] {
-		b.ramBytes -= approxFixBytes(f)
-	}
-	b.ramFixes -= len(b.history[mmsi])
-	delete(b.history, mmsi)
+	b.dropHistoryLocked(mmsi)
 	delete(b.latest, mmsi)
+	b.recentFixes -= len(b.recent[mmsi])
 	delete(b.recent, mmsi)
 	delete(b.lastRecorded, mmsi)
 	delete(b.savedCode, mmsi)
@@ -769,8 +847,8 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 
 	flagCount := len(b.anomalies)
 	byKey := map[fixKey]core.Fix{}
-	for _, fixes := range b.history {
-		for _, f := range fixes {
+	for mmsi, h := range b.history {
+		for _, f := range h.fixes(mmsi, &b.sources, 0) {
 			byKey[fixKey{mmsi: f.MMSI, ts: f.EventTS.UnixMilli()}] = f
 		}
 	}
@@ -801,7 +879,7 @@ func (b *Buffer) Flush(ctx context.Context) (int, error) {
 		}
 	}
 
-	b.history = map[int64][]core.Fix{}
+	b.history = map[int64]*histTrack{}
 	b.anomalies = nil
 	b.ramBytes = 0
 	b.ramFixes = 0
@@ -824,7 +902,10 @@ func (b *Buffer) Fixes(ctx context.Context, mmsi int64, from, to time.Time, limi
 	// RAM is read before SQLite: a fix moving from the persist queue to disk
 	// is then always seen in one of the two.
 	b.mu.RLock()
-	history := b.history[mmsi]
+	var history []core.Fix
+	if h := b.history[mmsi]; h != nil {
+		history = h.fixes(mmsi, &b.sources, n)
+	}
 	unsaved := b.unsavedFixesLocked(mmsi)
 	live := make([]core.Fix, 0, len(history)+len(unsaved)+1)
 	live = append(live, history...)
@@ -1057,7 +1138,10 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 func (b *Buffer) Stats(ctx context.Context) (Stats, error) {
 	stats := Stats{MaxRAMBytes: b.cfg.MaxRAMBytes, MaxTracks: b.cfg.MaxTracks}
 	b.mu.RLock()
-	stats.RAMBytes = b.ramBytes
+	stats.HistoryBytes = b.ramBytes
+	stats.LiveBytes = b.liveBytesLocked()
+	stats.VesselCacheBytes = b.vessels.bytes()
+	stats.RAMBytes = b.ramTotalLocked()
 	stats.ReplayFixes = b.replay.fixes
 	stats.ReplayBytes = b.replay.bytes
 	stats.Tracks = len(b.latest)
@@ -1149,10 +1233,6 @@ func fixInBBox(f core.Fix, bbox core.BBox) bool {
 	return f.Lon >= bbox.MinLon && f.Lon <= bbox.MaxLon && f.Lat >= bbox.MinLat && f.Lat <= bbox.MaxLat
 }
 
-func approxFixBytes(f core.Fix) int64 {
-	return int64(approxFixOverhead + len(f.Source) + len(f.FlagCode))
-}
-
-func approxAnomalyBytes(_ core.Anomaly) int64 {
-	return approxAnomalyOverhead
+func approxAnomalyBytes(a core.Anomaly) int64 {
+	return int64(approxAnomalyOverhead + len(a.Summary) + len(a.Evidence))
 }

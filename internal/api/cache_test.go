@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	"ais-scope/internal/core"
 )
@@ -118,5 +120,33 @@ func TestHealthIsCachedUntilVersionChanges(t *testing.T) {
 	_, third := get(t, s, "/api/v1/health")
 	if third["store"].(map[string]any)["positions"] != float64(4) || third["data_version"] != float64(2) {
 		t.Fatalf("health after version bump = %+v", third)
+	}
+}
+
+func TestResponseCacheByteCap(t *testing.T) {
+	c := newResponseCache()
+	now := time.Now()
+	body := make([]byte, 700<<10) // a large replay-frames batch
+	for i := 0; i < 100; i++ {
+		c.put(strconv.Itoa(i), cacheEntry{status: 200, body: body, expires: now.Add(time.Duration(i) * time.Second)}, now)
+		total := 0
+		for _, e := range c.entries {
+			total += len(e.body)
+		}
+		if total != c.bytes || c.bytes > maxCacheBytes {
+			t.Fatalf("after %d puts: bytes = %d, sum = %d, cap %d", i+1, c.bytes, total, maxCacheBytes)
+		}
+	}
+	// The newest entry is kept; the ones closest to expiry went first.
+	if _, ok := c.get("99", now); !ok {
+		t.Fatal("newest entry was evicted")
+	}
+	if _, ok := c.get("1", now); ok {
+		t.Fatal("entry closest to expiry survived")
+	}
+	// A body too big to share is not cached at all.
+	c.put("huge", cacheEntry{status: 200, body: make([]byte, maxCacheBytes), expires: now.Add(time.Hour)}, now)
+	if _, ok := c.get("huge", now); ok {
+		t.Fatal("oversized body was cached")
 	}
 }

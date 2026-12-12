@@ -15,7 +15,11 @@ import (
 const (
 	cachedTTL       = 15 * time.Second
 	maxCacheEntries = 256
-	gzipMinBytes    = 512
+	// maxCacheBytes bounds the bodies held by the cache. Without it, 256
+	// entries of replay frames (~300 KB gzip, ~750 KB identity) could hold
+	// 75–190 MB on a 1 GB Pi.
+	maxCacheBytes = 16 << 20
+	gzipMinBytes  = 512
 )
 
 type cacheEntry struct {
@@ -33,6 +37,7 @@ type cacheEntry struct {
 type responseCache struct {
 	mu      sync.Mutex
 	entries map[string]cacheEntry
+	bytes   int // sum of len(body) over entries
 }
 
 func newResponseCache() *responseCache {
@@ -45,7 +50,7 @@ func (c *responseCache) get(key string, now time.Time) (cacheEntry, bool) {
 	entry, ok := c.entries[key]
 	if !ok || !now.Before(entry.expires) {
 		if ok {
-			delete(c.entries, key)
+			c.deleteLocked(key)
 		}
 		return cacheEntry{}, false
 	}
@@ -55,17 +60,40 @@ func (c *responseCache) get(key string, now time.Time) (cacheEntry, bool) {
 func (c *responseCache) put(key string, entry cacheEntry, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= maxCacheEntries {
+	if len(entry.body) > maxCacheBytes/4 {
+		return // too big to share; the handler already wrote it
+	}
+	c.deleteLocked(key)
+	full := func() bool {
+		return len(c.entries) >= maxCacheEntries || c.bytes+len(entry.body) > maxCacheBytes
+	}
+	if full() {
 		for k, old := range c.entries {
 			if !now.Before(old.expires) {
-				delete(c.entries, k)
+				c.deleteLocked(k)
 			}
 		}
-		if len(c.entries) >= maxCacheEntries {
-			c.entries = make(map[string]cacheEntry)
+		// Still full: drop the entries closest to expiry first.
+		for full() {
+			var victim string
+			var soonest time.Time
+			for k, old := range c.entries {
+				if victim == "" || old.expires.Before(soonest) {
+					victim, soonest = k, old.expires
+				}
+			}
+			c.deleteLocked(victim)
 		}
 	}
 	c.entries[key] = entry
+	c.bytes += len(entry.body)
+}
+
+func (c *responseCache) deleteLocked(key string) {
+	if old, ok := c.entries[key]; ok {
+		c.bytes -= len(old.body)
+		delete(c.entries, key)
+	}
 }
 
 // captureWriter collects a handler's response so it can be reused. Handlers

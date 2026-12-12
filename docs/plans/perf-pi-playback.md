@@ -98,6 +98,64 @@ because the rate limiter is step 4.
 74 ms max before steps 4–6**; after, 0.5 ms p50 / 1.0 ms max for cached hits
 and 0.7–1.3 ms when the cache has expired and the body is rebuilt.
 
+### Step 8 notes (memory)
+
+Reference DB copy on x86, `serve -poll 0`, VmRSS from `/proc/<pid>/status`
+after load, then after a `--frames --no-pace` and a legacy `--no-pace`
+playback run:
+
+| | RSS after load | RSS after playback (peak) | Accounted (`/health` `ram.bytes`) |
+|---|---|---|---|
+| Before (6801d60) | 231 MB | 198 MB (peak 259 MB) | 51.7 MB (history only; replay index not counted) |
+| After step 8 | 48 MB | 70 MB (peak 72 MB) | 12.7 MB (live 7.4, replay 5.1, vessel cache 0.2; no RAM-only history yet) |
+
+The remaining ~35 MB of RSS over the accounted total is fixed overhead: the
+Go runtime and GC headroom, the mapped binary, SQLite's page cache, and the
+response cache during playback. Synthetic load (`TestRAMAccountingMatchesHeap`,
+1,000 vessels × 70 h recorded at 10 min, 420k RAM-only history fixes):
+accounted 54.3 MiB vs. measured heap 57.6 MiB (ratio 1.06), test-process
+RSS 131 MiB. With a 24 MiB budget: accounted 22.7 MiB, heap 22.3 MiB, RSS
+65 MiB. `AIS_SCOPE_MEM_FULL=1` feeds the full 1 fix/min stream (4.2 M
+fixes, ~35 s); same numbers, because history keeps one fix per 10 min.
+
+- `Load` streams the stored tracks one vessel at a time
+  (`store.EachTrack`) into the replay index, `latest`, `recent` and the
+  incident state. The disk history is no longer copied into `history`, so
+  `Flush` after a restart writes only the newest fixes, and `/health`
+  `ram.positions` counts RAM-only fixes plus one per track.
+- `history` (`history.go`) holds RAM-only fixes as a pointer-free 72-byte
+  `storedFix` instead of a 160-byte `core.Fix` plus up to five heap
+  objects. It is lossless (full-precision floats, presence bits, nanosecond
+  times, interned source); `FlagCode` is not stored because history fixes
+  never carry one. Each track manages its own array, so eviction from the
+  front releases memory and the accounted bytes are the held bytes.
+- `recent` is unchanged (still `[]core.Fix`, same semantics), because the
+  detectors and `detect/rule-tuning` read it directly. It is counted in the
+  budget (~230 B per fix).
+- The RAM budget (`MaxRAMBytes`) now counts everything: history and pending
+  flags (evictable), newest fixes and detector windows, the replay index and
+  the vessel metadata cache. Only history and pending flags are evicted;
+  the replay index keeps its own 32 MiB cap inside the total. Eviction now
+  goes down to 15/16 of the budget through a heap of track heads, instead
+  of a scan over all tracks per evicted fix (that was ~1,000 map steps per
+  fix at the budget). Per-item constants were measured on amd64; they
+  overestimate on 32-bit ARM.
+- Pending (RAM-only) anomalies were evicted against `ramBytes` but never
+  added to it; they are now counted when queued.
+- The replay index is pruned after each `Store.Prune`, using
+  `Store.PruneCutoffs`: unflagged tracks lose fixes older than the
+  unflagged retention, flagged tracks (per `Buffer.flagged`) older than the
+  flagged retention, both raised by any size-cap deletion so far. RAM-only
+  history is pruned from the index the same way, so replay matches what
+  disk will hold. A track whose findings have expired from the anomaly
+  table still counts as flagged in RAM until restart, so the index can keep
+  slightly more than disk.
+- The response cache has a 16 MiB body cap (entries closest to expiry go
+  first; bodies over 4 MiB are not cached). Before, 256 entries of replay
+  frames could hold 75–190 MB.
+- Not done: the persist queue is still not counted (empty between
+  snapshots); 32-bit ARM RSS not measured.
+
 ### Steps 4–6 notes
 
 - Step 4 (`internal/api/limits.go`): a request still needs a token to be

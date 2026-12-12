@@ -213,3 +213,39 @@ func (x *replayIndex) asOf(ts int64, bbox core.BBox, overlay map[int64]core.Fix)
 	})
 	return out
 }
+
+// prune drops the fixes the store's retention has deleted: for each vessel,
+// everything before flaggedCut when flagged reports it, otherwise before
+// unflaggedCut. A vessel left with no fixes is removed. This keeps replay in
+// step with disk, including RAM-only history that would be pruned once it is
+// flushed. The horizon is unchanged: below a cutoff, SQLite holds the same
+// (pruned) set of vessels as the index.
+func (x *replayIndex) prune(unflaggedCut, flaggedCut int64, flagged map[int64]bool) {
+	if x.fixes == 0 || x.oldest >= max(unflaggedCut, flaggedCut) {
+		return
+	}
+	dropped := false
+	for mmsi, tr := range x.tracks {
+		cut := unflaggedCut
+		if flagged[mmsi] {
+			cut = flaggedCut
+		}
+		if f, ok := tr.series.First(); !ok || f.TS >= cut {
+			continue
+		}
+		dropped = true
+		before, n := tr.series.Bytes(), tr.series.Len()
+		tr.series.DropBefore(cut)
+		if tr.series.Len() == 0 {
+			x.bytes -= replayTrackOverhead + int64(len(tr.source)) + before
+			x.fixes -= n
+			delete(x.tracks, mmsi)
+			continue
+		}
+		x.bytes += tr.series.Bytes() - before
+		x.fixes += tr.series.Len() - n
+	}
+	if dropped {
+		x.refreshOldest()
+	}
+}

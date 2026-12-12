@@ -13,10 +13,10 @@ func walkStats(b *Buffer) (positions int, first, last time.Time) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	var s Stats
-	for _, fixes := range b.history {
-		positions += len(fixes)
-		for _, f := range fixes {
-			s = extendSpan(s, f.EventTS)
+	for _, h := range b.history {
+		positions += h.len()
+		for i := 0; i < h.len(); i++ {
+			s = extendSpan(s, h.at(i).eventTS())
 		}
 	}
 	for _, f := range b.latest {
@@ -33,7 +33,7 @@ func TestStatsCountersMatchFullWalk(t *testing.T) {
 	det := &stubDetector{flagFor: map[float64]string{61: "FLAG_A"}}
 	b, _ := newTestBuffer(t, Config{
 		NormalInterval: time.Minute, FlagInterval: time.Minute,
-		MaxRAMBytes: 40 * approxFixOverhead, MaxTracks: 6,
+		MaxRAMBytes: 44 << 10, MaxTracks: 6, // tight enough to evict history
 	}, det)
 	check := func(step string) {
 		t.Helper()

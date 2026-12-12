@@ -127,6 +127,13 @@ type Store struct {
 	positions int
 	anomalies int
 	vesselIDs map[int64]struct{}
+
+	// capCutoffUnflagged and capCutoffAll (Unix ms) are the newest event times
+	// the size cap has deleted below, for unflagged tracks and for all tracks.
+	// PruneCutoffs reports them so RAM mirrors of the history (the replay
+	// index) can drop the same rows. Guarded by countMu.
+	capCutoffUnflagged int64
+	capCutoffAll       int64
 }
 
 // Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
@@ -909,6 +916,49 @@ FROM position WHERE 1 = 1`
 	return out, nil
 }
 
+// EachTrack streams every stored position, one vessel at a time in MMSI
+// order, oldest first, stopping after maxRows rows. fn receives a slice that
+// is reused for the next vessel and must not keep it. It returns the number
+// of rows read. Unlike AllFixes it never holds more than one vessel's rows,
+// so a restart does not need a second copy of the whole history in RAM.
+func (s *Store) EachTrack(ctx context.Context, maxRows int, fn func(mmsi int64, fixes []core.Fix) error) (int, error) {
+	if maxRows <= 0 {
+		maxRows = 100000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fixColumns+`
+FROM position ORDER BY mmsi, event_ts LIMIT ?`, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var track []core.Fix
+	n := 0
+	for rows.Next() {
+		f, err := scanFix(rows)
+		if err != nil {
+			return n, err
+		}
+		n++
+		if len(track) > 0 && track[0].MMSI != f.MMSI {
+			if err := fn(track[0].MMSI, track); err != nil {
+				return n, err
+			}
+			clear(track)
+			track = track[:0]
+		}
+		track = append(track, f)
+	}
+	if err := rows.Err(); err != nil {
+		return n, err
+	}
+	if len(track) > 0 {
+		if err := fn(track[0].MMSI, track); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // Anomalies returns detector results in a time window.
 func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
 	if limit <= 0 {
@@ -1028,6 +1078,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 			return int(removedRows), err
 		}
 		// Prefer unflagged history when the hard cap forces an early deletion.
+		s.noteCapCutoff(ctx, false)
 		res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position
@@ -1042,6 +1093,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			// Only flagged history is left. The cap still wins, but drop the
 			// oldest findings first so the track loses its protected status in
 			// a predictable order.
+			s.noteCapCutoff(ctx, true)
 			res, err = s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position ORDER BY event_ts
@@ -1068,6 +1120,46 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			return int(removedRows), err
 		}
 	}
+}
+
+// noteCapCutoff records the newest event time the next size-cap deletion
+// removes, before it runs. The deletion takes the oldest tenth of the rows by
+// event time, so everything older than the returned row goes. Rows that
+// share the boundary time may survive; a mirror that keeps them only holds
+// slightly more than disk. A failed lookup records nothing.
+func (s *Store) noteCapCutoff(ctx context.Context, all bool) {
+	where := "WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)"
+	if all {
+		where = ""
+	}
+	var ts int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT event_ts FROM position `+where+`
+ORDER BY event_ts LIMIT 1 OFFSET MAX(1, (SELECT COUNT(*) FROM position) / 10) - 1`).Scan(&ts)
+	if err != nil {
+		return
+	}
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	if all {
+		s.capCutoffAll = max(s.capCutoffAll, ts)
+	}
+	s.capCutoffUnflagged = max(s.capCutoffUnflagged, ts)
+}
+
+// PruneCutoffs reports what Prune(now) keeps: positions of unflagged tracks
+// at or after unflagged, and of tracks with a stored finding at or after
+// flagged. Both include deletions forced by the size cap so far. A track
+// counts as flagged while the anomaly table holds a finding for it.
+func (s *Store) PruneCutoffs(now time.Time) (unflagged, flagged time.Time) {
+	now = now.UTC()
+	u := now.Add(-s.unflaggedRetention()).UnixMilli()
+	f := now.Add(-DefaultFlaggedRetention).UnixMilli()
+	s.countMu.Lock()
+	u = max(u, s.capCutoffUnflagged, s.capCutoffAll)
+	f = max(f, s.capCutoffAll)
+	s.countMu.Unlock()
+	return time.UnixMilli(u).UTC(), time.UnixMilli(f).UTC()
 }
 
 // cleanupLatest drops live-position rows whose history has been pruned away.

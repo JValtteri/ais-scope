@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"ais-scope/internal/core"
 	"ais-scope/internal/store"
@@ -22,6 +23,38 @@ type vesselCache struct {
 	// if no invalidation happened meanwhile, so an older read can never
 	// overwrite a newer write.
 	gen uint64
+	// size approximates the heap the entries hold, for the RAM budget. It is
+	// atomic so Buffer can read it under its own lock without taking mu.
+	size atomic.Int64
+}
+
+// vesselEntryOverhead approximates one cached entry: the map slot, the
+// core.Vessel value and its optional fields. The strings are added per entry.
+const vesselEntryOverhead = 260
+
+func vesselEntryBytes(e vesselEntry) int64 {
+	v := e.v
+	return int64(vesselEntryOverhead + len(v.Name) + len(v.CallSign) + len(v.Flag) +
+		len(v.Destination) + len(v.Source))
+}
+
+// bytes is the approximate heap held by the cache.
+func (c *vesselCache) bytes() int64 { return c.size.Load() }
+
+// setLocked stores an entry and keeps size current.
+func (c *vesselCache) setLocked(id int64, e vesselEntry) {
+	if old, ok := c.entries[id]; ok {
+		c.size.Add(-vesselEntryBytes(old))
+	}
+	c.entries[id] = e
+	c.size.Add(vesselEntryBytes(e))
+}
+
+func (c *vesselCache) deleteLocked(id int64) {
+	if old, ok := c.entries[id]; ok {
+		c.size.Add(-vesselEntryBytes(old))
+		delete(c.entries, id)
+	}
 }
 
 type vesselEntry struct {
@@ -65,7 +98,7 @@ func (c *vesselCache) get(ctx context.Context, st *store.Store, ids []int64) (ma
 			out[mmsi] = v
 		}
 		if store {
-			c.entries[mmsi] = vesselEntry{v: v, ok: ok}
+			c.setLocked(mmsi, vesselEntry{v: v, ok: ok})
 		}
 	}
 	c.mu.Unlock()
@@ -77,7 +110,7 @@ func (c *vesselCache) invalidate(vessels []core.Vessel) {
 	c.mu.Lock()
 	c.gen++
 	for _, v := range vessels {
-		delete(c.entries, v.MMSI)
+		c.deleteLocked(v.MMSI)
 	}
 	c.mu.Unlock()
 }
@@ -87,5 +120,6 @@ func (c *vesselCache) reset() {
 	c.mu.Lock()
 	c.gen++
 	c.entries = map[int64]vesselEntry{}
+	c.size.Store(0)
 	c.mu.Unlock()
 }
