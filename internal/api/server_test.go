@@ -389,3 +389,11 @@ func TestMapFlagsRegionalEmpty(t *testing.T) {
 		t.Fatalf("regional = %#v, want []", body["regional"])
 	}
 }
+
+func TestAnomalyJSONCarriesSignificance(t *testing.T) {
+	m := anomalyJSON(core.Anomaly{Code: "SUSPECTED_COLLISION", Confidence: 0.9}, true, "")
+	s, ok := m["significance"].(float64)
+	if !ok || s <= 0 || s > 1 {
+		t.Fatalf("significance = %v", m["significance"])
+	}
+}
