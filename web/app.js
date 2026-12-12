@@ -6,10 +6,20 @@ import {
 import {
   clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
 } from "./timeline.js";
-import { isHighPriorityIncident } from "./incident-priority.js";
-import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
-import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+import {
+  groupByFamily, groupIncidents, isHighPriorityIncident, leadIncident, rankFlagged,
+} from "./incident-priority.js";
+import {
+  DEFAULT_VESSEL_SORT, isStationarySmallCraft, normalizeVesselSort, sortVessels,
+} from "./vessel-order.js";
+import { createPlaybackClock, replaySnapshotMs } from "./replay-clock.js";
+import { createBatchPrefetcher, createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+import {
+  FrameStore, batchCount, batchIndexFor, batchRequest, decodeFrames, frameGrid,
+  interpolateFrames, interpolationGapMs,
+} from "./replay-frames.js";
 import { cachedProjection } from "./geometry-cache.js";
+import { formatHash, parseHash } from "./url-state.js";
 import {
   createLoadTracker, describeThrottle, formatLoadingText,
 } from "./loading-status.js";
@@ -80,6 +90,7 @@ import {
   ];
   const STATE_KEY = "ais-scope.view.v1";
   const REVIEW_KEY = "ais-scope.review.v1";
+  const LEGEND_KEY = "ais-scope.legend.v1";
   // Incident cards are collapsed by default so a vessel with a long review
   // history does not push the track lists off the bottom of the sidebar.
   const INCIDENT_PREVIEW = 3;
@@ -96,6 +107,10 @@ import {
   });
   const el = {
     health: document.getElementById("health"),
+    freshness: document.getElementById("freshness"),
+    freshnessText: document.getElementById("freshness-text"),
+    sidebar: document.getElementById("sidebar"),
+    sheetToggle: document.getElementById("sheet-toggle"),
     loadStatus: document.getElementById("load-status"),
     loadStatusText: document.getElementById("load-status-text"),
     throttleStatus: document.getElementById("throttle-status"),
@@ -110,13 +125,17 @@ import {
     timeLabel: document.getElementById("time-label"),
     timeTicks: document.getElementById("time-ticks"),
     play: document.getElementById("play"),
+    playSpeed: document.getElementById("play-speed"),
     latest: document.getElementById("live"),
     zoomIn: document.getElementById("zoom-in"),
     zoomOut: document.getElementById("zoom-out"),
     resetView: document.getElementById("reset-view"),
+    legendToggle: document.getElementById("legend-toggle"),
+    legendItems: document.getElementById("legend-items"),
     vesselCount: document.getElementById("vessel-count"),
     vesselList: document.getElementById("vessel-list"),
     vesselSearch: document.getElementById("vessel-search"),
+    vesselSort: document.getElementById("vessel-sort"),
     flaggedCount: document.getElementById("flagged-count"),
     flaggedCountLow: document.getElementById("flagged-count-low"),
     flaggedList: document.getElementById("flagged-list"),
@@ -151,6 +170,7 @@ import {
     filterSpeed: document.getElementById("filter-speed"),
     filterMaxAge: document.getElementById("filter-max-age"),
     filterFlagged: document.getElementById("filter-flagged"),
+    filterSmallCraft: document.getElementById("filter-small-craft"),
     filterReset: document.getElementById("filter-reset"),
     filterClose: document.getElementById("filter-close"),
     aboutToggle: document.getElementById("about-toggle"),
@@ -175,10 +195,12 @@ import {
     dataVersion: null,
     highlighted: null,
     activeTab: "vessels",
+    vesselSort: DEFAULT_VESSEL_SORT,
     incidentsExpanded: false,
     filters: {
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
       flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
+      hideSmallCraft: false,
     },
     playback: null,
     debounce: null,
@@ -241,6 +263,36 @@ import {
   }
 
   // --- persistence ----------------------------------------------------------
+  // The legend covers a large part of a phone-sized map, so it starts collapsed
+  // under 700 px until the user opens it; after that their choice is kept.
+  function setLegendOpen(open) {
+    el.legendItems.hidden = !open;
+    el.legendToggle.setAttribute("aria-expanded", String(open));
+    el.legendToggle.title = open ? "Hide map legend" : "Show map legend";
+  }
+
+  function restoreLegend() {
+    let saved = null;
+    try {
+      saved = localStorage.getItem(LEGEND_KEY);
+    } catch (err) {
+      console.warn("could not restore legend state", err);
+    }
+    const open = saved === "open" || (saved !== "closed" &&
+      !window.matchMedia("(max-width: 699px)").matches);
+    setLegendOpen(open);
+  }
+
+  el.legendToggle.addEventListener("click", () => {
+    const open = el.legendItems.hidden;
+    setLegendOpen(open);
+    try {
+      localStorage.setItem(LEGEND_KEY, open ? "open" : "closed");
+    } catch (err) {
+      console.warn("could not save legend state", err);
+    }
+  });
+
   function restoreState() {
     try {
       const saved = JSON.parse(localStorage.getItem(STATE_KEY) || "{}");
@@ -249,21 +301,89 @@ import {
         if (w > 0 && h > 0) state.view = { x, y, w, h };
       }
       if (Number.isFinite(saved.selected)) state.selected = saved.selected;
+      state.vesselSort = normalizeVesselSort(saved.vesselSort);
       if (Number.isFinite(saved.slider)) {
         el.slider.value = String(Math.max(0, Math.min(1000, saved.slider)));
       }
     } catch (err) {
       console.warn("could not restore map state", err);
     }
+    // A shared link wins over the locally saved view.
+    const shared = parseHash(location.hash);
+    if (shared.view) {
+      const w = Math.min(W * 2, W / shared.view.zoom);
+      const c = project(shared.view.lon, shared.view.lat);
+      state.view = { x: c.x - w / 2, y: c.y - w * (H / W) / 2, w, h: w * (H / W) };
+    }
+    if (shared.mmsi !== null) state.selected = shared.mmsi;
+    state.sharedTime = shared.t;
     clampView();
   }
 
+  // --- shareable URL hash -----------------------------------------------------
+  // location.hash mirrors playhead, selection and map view (see url-state.js).
+  // It is rewritten with replaceState, at most twice a second, and only once
+  // the boot sequence has applied the hash it was loaded with.
+  const HASH_INTERVAL_MS = 500;
+  let hashReady = false;
+  let hashTimer = 0;
+  let hashWrittenAt = -Infinity;
+
+  function currentHash() {
+    const v = state.view;
+    const cx = v.x + v.w / 2;
+    const cy = v.y + v.h / 2;
+    const t = Number(el.slider.value) >= 1000 && !state.playback ? null : Date.parse(selectedTime());
+    return formatHash({
+      t: Number.isFinite(t) ? t : null,
+      mmsi: state.selected,
+      view: {
+        lon: BBOX.minLon + (cx / W) * (BBOX.maxLon - BBOX.minLon),
+        lat: BBOX.maxLat - (cy / H) * (BBOX.maxLat - BBOX.minLat),
+        zoom: W / v.w,
+      },
+    });
+  }
+
+  function writeHash() {
+    hashTimer = 0;
+    hashWrittenAt = performance.now();
+    const hash = currentHash();
+    if (hash !== location.hash) {
+      try {
+        history.replaceState(null, "", `${location.pathname}${location.search}${hash}`);
+      } catch (err) {
+        console.warn("could not update URL hash", err);
+      }
+    }
+  }
+
+  function scheduleHash() {
+    if (!hashReady || hashTimer) return;
+    const wait = Math.max(0, HASH_INTERVAL_MS - (performance.now() - hashWrittenAt));
+    hashTimer = setTimeout(writeHash, wait);
+  }
+
+  // Moves the slider to a hash time once the stored range is known.
+  function applySharedTime() {
+    const t = state.sharedTime;
+    state.sharedTime = null;
+    const { first, last } = state.range;
+    if (t !== null && first && last && last > first) {
+      setSliderValue(((t - first) / (last - first)) * 1000);
+    }
+    hashReady = true;
+    writeHash();
+  }
+
   function saveState() {
+    scheduleHash();
     try {
       localStorage.setItem(STATE_KEY, JSON.stringify({
         view: [state.view.x, state.view.y, state.view.w, state.view.h],
         selected: state.selected,
         slider: Number(el.slider.value),
+        vesselSort: state.vesselSort,
       }));
     } catch (err) {
       console.warn("could not save map state", err);
@@ -734,10 +854,11 @@ import {
     const sourceError = health.ingest.last_error
       ? ` · <span class="source-error" title="${h(health.ingest.last_error)}">source error</span>`
       : "";
+    // Storage telemetry lives in the ⓘ popover; the header shows freshness only.
     el.health.innerHTML =
-      `${h(s.positions)} stored · ` +
-      `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags · ` +
-      `last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}` +
+      `<div>${h(s.positions)} stored · ` +
+      `${h(r.positions || 0)} in RAM · ${h(s.vessels)} vessels · ${h(s.anomalies)} flags</div>` +
+      `<div>Last ingest ${h(fmtTime(health.ingest.last_success_at))}${sourceError}</div>` +
       `<span class="usage-meter" title="Database ${pct.toFixed(0)}% of limit">` +
       `<span class="meter-label">DB</span>` +
       `<span class="db-meter"><span class="db-bar ${barClass}" style="width:${pct.toFixed(1)}%"></span></span>` +
@@ -746,6 +867,7 @@ import {
       `<span class="meter-label">RAM</span>` +
       `<span class="db-meter"><span class="ram-bar ${ramClass}" style="width:${ramPct.toFixed(1)}%"></span></span>` +
       `<span class="meter-value">${ramMB.toFixed(1)}/${ramCap.toFixed(0)} MiB</span></span>`;
+    updateFreshness(health.ingest.last_success_at, health.ingest.last_error);
     state.range.first = s.first_fix ? Date.parse(s.first_fix) : null;
     state.range.last = s.last_fix ? Date.parse(s.last_fix) : null;
     updateTimeLabel();
@@ -753,10 +875,34 @@ import {
     return health;
   }
 
+  // Header freshness dot: how long ago the last successful ingest ran.
+  function updateFreshness(lastSuccess, lastError) {
+    const ts = lastSuccess ? Date.parse(lastSuccess) : NaN;
+    const minutes = Number.isFinite(ts) ? Math.max(0, (Date.now() - ts) / 60000) : null;
+    let level = "stale";
+    let text = "No ingest yet";
+    if (minutes !== null) {
+      level = minutes <= 5 ? "fresh" : minutes <= 30 ? "lagging" : "stale";
+      text = minutes < 1 ? "Live" : minutes < 90 ? `${Math.round(minutes)} min old`
+        : minutes < 48 * 60 ? `${Math.round(minutes / 60)} h old` : `${Math.round(minutes / 1440)} d old`;
+    }
+    if (lastError) {
+      level = "error";
+      text = `${text} · source error`;
+    }
+    el.freshness.className = `freshness ${level}`;
+    el.freshnessText.textContent = text;
+    el.freshness.title = minutes === null
+      ? "No successful ingest recorded"
+      : `Last ingest ${fmtTime(lastSuccess)}${lastError ? ` — source error: ${lastError}` : ""}`;
+  }
+
   function selectedTime() {
     const { first, last } = state.range;
     if (!first || !last) return null;
-    const frac = Number(el.slider.value) / 1000;
+    // During playback the clock's fractional position is the playhead; the
+    // slider only has 1,000 integer steps.
+    const frac = (state.playback ? state.playback.value : Number(el.slider.value)) / 1000;
     return new Date(first + (last - first) * frac).toISOString();
   }
 
@@ -774,6 +920,7 @@ import {
   }
 
   function updateTimeLabel() {
+    scheduleHash();
     const historical = Number(el.slider.value) < 1000;
     el.timeLabel.textContent = `t = ${fmtTime(selectedTime())}`;
     el.timeLabel.classList.toggle("past", historical);
@@ -842,6 +989,7 @@ import {
     return api(`/api/v1/vessels?${query}`, { signal });
   }, (data) => {
     state.vessels = data.items || [];
+    rememberVesselMeta(state.vessels);
     refreshFilterOptions();
     renderVessels();
   });
@@ -851,6 +999,9 @@ import {
   }
 
   function loadVessels() {
+    // Playback draws from prefetched frames; a live refresh or a stray seek
+    // must not overwrite them with a single snapshot.
+    if (state.playback) return Promise.resolve();
     const key = vesselSnapshotKey();
     if (!key) {
       vesselLoader.reset();
@@ -864,6 +1015,9 @@ import {
   async function loadFlags() {
     return withLoad("incidents", "incidents", async () => {
       const data = await apiOnce("/api/v1/map/flags?limit=100");
+      for (const item of data.items || []) {
+        if (item.anomalies && item.anomalies.length) item.incidents = groupIncidents(item.anomalies);
+      }
       state.flagged = applyReviewStateToFlags(data).items || [];
       await withMapStatus("Rendering flagged tracks…", () => {
         renderFlagged();
@@ -880,24 +1034,35 @@ import {
   }
 
   // The API still sends every flag point for map highlighting, but the review
-  // list and timeline show only the first flag of each incident.
+  // list and timeline show one entry per incident, led by its most important
+  // code (loadFlags regroups item.incidents from item.anomalies).
   function incidentsOf(item) {
     if (item.incidents && item.incidents.length) return item.incidents;
-    return (item.anomalies || []).filter((a) => a.first_in_incident !== false);
+    return groupIncidents(item.anomalies);
+  }
+
+  function incidentCodesOf(a) {
+    return [a?.code, ...(a?.related_codes || [])].filter(Boolean);
+  }
+
+  // Secondary codes of one incident, shown as small chips after its title.
+  function relatedCodeChips(a) {
+    return (a?.related_codes || [])
+      .map((code) => ` <span class="code-chip">${h(code)}</span>`).join("");
   }
 
   function incidentCodes(items) {
     const codes = new Set();
     for (const item of items) {
       for (const a of incidentsOf(item)) {
-        if (a?.code) codes.add(a.code);
+        for (const code of incidentCodesOf(a)) codes.add(code);
       }
     }
     return [...codes].sort();
   }
 
   function hasIncidentCode(item, code) {
-    return !code || incidentsOf(item).some((a) => a?.code === code);
+    return !code || incidentsOf(item).some((a) => incidentCodesOf(a).includes(code));
   }
 
   function fillEventTypeOptions(select, codes, current) {
@@ -926,8 +1091,7 @@ import {
   // well as filtering keeps the three-card preview stable even if the API
   // ordering changes.
   function sortedIncidents(anomalies) {
-    return anomalies
-      .filter((a) => a.first_in_incident !== false)
+    return groupIncidents(anomalies)
       .sort((a, b) => incidentTime(b) - incidentTime(a));
   }
 
@@ -1074,6 +1238,7 @@ import {
       if (f.maxAgeMin !== null &&
           !(Number.isFinite(v.stale_s) && v.stale_s <= f.maxAgeMin * 60)) return false;
       if (f.flaggedOnly && !flagged.has(v.mmsi)) return false;
+      if (f.hideSmallCraft && v.mmsi !== state.selected && isStationarySmallCraft(v)) return false;
       return true;
     });
   }
@@ -1304,9 +1469,9 @@ import {
   // menu query instead.
   function renderVesselList(vessels = filteredVessels()) {
     const query = state.filters.vesselQuery.trim().toLowerCase();
-    const shown = query
+    const shown = sortVessels(query
       ? vessels.filter((v) => `${v.name || ""} ${v.mmsi}`.toLowerCase().includes(query))
-      : vessels;
+      : vessels, state.vesselSort);
     const loading = loadStatus.isPending("ships") && !state.vessels.length;
     el.vesselCount.textContent = loading ? "…" : String(shown.length);
     el.vesselCount.title = loading
@@ -1418,7 +1583,9 @@ import {
   // A track with any high-priority incident belongs in the high tab; the lower
   // tab keeps tracks whose incidents are all low priority. That way each vessel
   // appears once, under its most important finding. Each panel has its own event
-  // type dropdown so a reviewer can narrow the two lists independently.
+  // type dropdown so a reviewer can narrow the two lists independently. Both
+  // lists are ranked by significance (or severity) and recency; the lower one
+  // is also grouped by detector family (incident-priority.js).
   function renderFlaggedList() {
     const visible = filteredFlagged();
     const groups = {
@@ -1430,8 +1597,10 @@ import {
     state.filters.eventTypeLow = fillEventTypeOptions(
       el.flaggedTypeLow, incidentCodes(groups["flagged-low"]), state.filters.eventTypeLow);
     const shown = {
-      flagged: groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)),
-      "flagged-low": groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)),
+      flagged: rankFlagged(
+        groups.flagged.filter((item) => hasIncidentCode(item, state.filters.eventType)), incidentsOf),
+      "flagged-low": rankFlagged(
+        groups["flagged-low"].filter((item) => hasIncidentCode(item, state.filters.eventTypeLow)), incidentsOf),
     };
     const loading = loadStatus.isPending("incidents") && !state.flagged.length;
     for (const [tab, countEl] of [["flagged", el.flaggedCount], ["flagged-low", el.flaggedCountLow]]) {
@@ -1442,10 +1611,10 @@ import {
     el.flaggedList.setAttribute("aria-busy", String(loading));
     el.flaggedListLow.setAttribute("aria-busy", String(loading));
     renderFlaggedPanel(el.flaggedList, shown.flagged, "high");
-    renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower");
+    renderFlaggedPanel(el.flaggedListLow, shown["flagged-low"], "lower", true);
   }
 
-  function renderFlaggedPanel(list, items, priority) {
+  function renderFlaggedPanel(list, items, priority, byFamily = false) {
     list.replaceChildren();
     if (!items.length) {
       const empty = document.createElement("li");
@@ -1460,46 +1629,61 @@ import {
       list.append(empty);
       return;
     }
-    const ordered = [...items].sort((a, b) => Number(a.reviewed) - Number(b.reviewed));
-    for (const item of ordered) {
-      const flags = sortedIncidents(incidentsOf(item));
-      const latest = flags[0];
-      const li = document.createElement("li");
-      li.tabIndex = 0;
-      li.className = `${item.reviewed ? "reviewed" : "pending"}${item.mmsi === state.selected ? " selected" : ""}`;
-      li.innerHTML =
-        `<span class="severity">sev ${h(item.max_severity ?? "—")}</span> · ` +
-        (item.reviewed
-          ? `<span class="reviewed-label">✓ reviewed</span>`
-          : `<span class="severity">pending review</span>`) + `<br>` +
-        `<span class="flag">${h(item.flag_emoji)}</span> ` +
-        `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
-        `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
-        `<span class="flags">${flags.length} incident(s) · latest ` +
-        `<span class="incident-type">${h(latest?.code || "—")}</span> · ` +
-        `${h(fmtTime(latest?.ended_at || latest?.started_at))}</span>`;
-      const choose = () => {
-        if (item.mmsi === state.selected && state.track.length) {
-          if (latest) {
-            state.highlighted = { ...latest, mmsi: item.mmsi };
-            renderTrack();
-            focusIncident(latest);
-          } else {
-            fitTrack();
-          }
-          return;
-        }
-        selectFlagged(item, latest).catch((err) => console.warn("flagged track selection failed", err));
-      };
-      li.addEventListener("click", choose);
-      li.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          choose();
-        }
-      });
-      list.append(li);
+    const sections = byFamily ? groupByFamily(items, incidentsOf) : [{ items }];
+    for (const section of sections) {
+      if (section.label) {
+        const head = document.createElement("li");
+        head.className = "list-group-head";
+        const pending = section.items.filter((item) => !item.reviewed).length;
+        head.innerHTML = `${h(section.label)} <span class="count">${section.items.length}</span>` +
+          (pending !== section.items.length ? ` <span class="muted">${pending} pending</span>` : "");
+        list.append(head);
+      }
+      for (const item of section.items) list.append(flaggedRow(item));
     }
+  }
+
+  function flaggedRow(item) {
+    const incidents = incidentsOf(item);
+    const lead = leadIncident(incidents);
+    const significance = Number.isFinite(lead?.significance) ? lead.significance : null;
+    const li = document.createElement("li");
+    li.tabIndex = 0;
+    li.className = `${item.reviewed ? "reviewed" : "pending"}${item.mmsi === state.selected ? " selected" : ""}`;
+    li.innerHTML =
+      (significance !== null
+        ? `<span class="severity">sig ${h(significance)}</span> · `
+        : `<span class="severity">sev ${h(item.max_severity ?? "—")}</span> · `) +
+      (item.reviewed
+        ? `<span class="reviewed-label">✓ reviewed</span>`
+        : `<span class="severity">pending review</span>`) + `<br>` +
+      `<span class="flag">${h(item.flag_emoji)}</span> ` +
+      `<strong>${h(item.name || "(unnamed)")}</strong><br>` +
+      `<span class="mmsi">${h(item.mmsi)} · ${h(item.country_name || item.flag)}</span><br>` +
+      `<span class="flags">${incidents.length} incident(s) · top ` +
+      `<span class="incident-type">${h(lead?.code || "—")}</span>${relatedCodeChips(lead)} · ` +
+      `${h(fmtTime(lead?.ended_at || lead?.started_at))}</span>`;
+    const choose = () => {
+      if (item.mmsi === state.selected && state.track.length) {
+        if (lead) {
+          state.highlighted = { ...lead, mmsi: item.mmsi };
+          renderTrack();
+          focusIncident(lead);
+        } else {
+          fitTrack();
+        }
+        return;
+      }
+      selectFlagged(item, lead).catch((err) => console.warn("flagged track selection failed", err));
+    };
+    li.addEventListener("click", choose);
+    li.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        choose();
+      }
+    });
+    return li;
   }
 
   function markReviewed(mmsi) {
@@ -1742,6 +1926,7 @@ import {
     if (lastDetailMMSI !== vessel.mmsi) {
       lastDetailMMSI = vessel.mmsi;
       state.incidentsExpanded = false;
+      if (isPhoneLayout()) setSheetOpen(true);
       el.detail.scrollIntoView({ behavior: "smooth", block: "start" });
     }
     renderDetailFields();
@@ -1775,7 +1960,7 @@ import {
         ? (a.related_name ? `${a.related_name} (MMSI ${relatedMMSI})` : `MMSI ${relatedMMSI}`)
         : "";
       li.innerHTML =
-        `<span class="code">${h(a.code)}</span> · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
+        `<span class="code">${h(a.code)}</span>${relatedCodeChips(a)} · severity ${h(a.severity)} · confidence ${h(a.confidence)}` +
         (a.reviewed ? ` · <span class="reviewed-label">✓ reviewed</span>` : ` · <span class="severity">pending</span>`) + `<br>` +
         `${h(a.summary)}<br>` +
         (other
@@ -1947,6 +2132,13 @@ import {
       centerOn(pick.point);
       return;
     }
+    if (pick.kind === "cluster") {
+      // Zoom onto the grouped markers; the cluster splits at the new level.
+      const b = pick.bounds;
+      const spread = Math.max(b.maxX - b.minX, (b.maxY - b.minY) * W / H) * 1.6;
+      focusProjected(pick, Math.min(state.view.w / 2.5, Math.max(spread, MIN_VIEW_W)));
+      return;
+    }
     if (pick.kind === "incident") {
       selectVessel(pick.mmsi, false).then((detail) => {
         if (!detail) return;
@@ -2087,7 +2279,11 @@ import {
   el.zoomIn.addEventListener("click", () => zoomAt(1 / 1.3));
   el.zoomOut.addEventListener("click", () => zoomAt(1.3));
   el.resetView.addEventListener("click", resetView);
-  el.focusVessel.addEventListener("click", focusSelectedVessel);
+  el.focusVessel.addEventListener("click", () => {
+    focusSelectedVessel();
+    // On phones the sheet covers the map; drop it so the fitted track shows.
+    if (isPhoneLayout()) setSheetOpen(false);
+  });
   el.pointPrev.addEventListener("click", () => stepTrackPoint(-1));
   el.pointNext.addEventListener("click", () => stepTrackPoint(1));
   el.pointLatest.addEventListener("click", showLatestPoint);
@@ -2146,12 +2342,170 @@ import {
     return next;
   }
 
+  // --- batched playback ----------------------------------------------------
+  // Playback fetches /api/v1/replay/frames in batches (replay-frames.js) ahead
+  // of the playhead and interpolates between frames on every animation frame.
+  // Vessel metadata is fetched once per MMSI and kept across playbacks. Seeks
+  // while paused still use the single-snapshot loader above.
+  const playbackClock = createPlaybackClock();
+  const frameStore = new FrameStore();
+  const vesselMeta = new Map();
+  const metaPending = new Set();
+  const META_CHUNK = 500;
+  // Batches to keep loaded beyond the one under the playhead. One batch is
+  // ~4 s of playback at 1x, so two cover a slow Pi response even at 4x.
+  const PREFETCH_AHEAD = 2;
+  const LIST_REFRESH_MS = 500;
+  let playbackGrid = null;
+  let framesChanged = false;
+
+  const META_FIELDS = [
+    "name", "flag", "flag_emoji", "country_name", "ship_type", "ship_type_label",
+    "ship_type_group", "length_m", "source",
+  ];
+
+  function rememberVesselMeta(items) {
+    for (const item of items || []) {
+      const meta = {};
+      for (const key of META_FIELDS) meta[key] = item[key];
+      vesselMeta.set(item.mmsi, meta);
+    }
+  }
+
+  function placeholderMeta() {
+    return {
+      name: "", flag: "??", flag_emoji: "🏳", country_name: "", ship_type: null,
+      ship_type_label: "Not reported", ship_type_group: "unknown", length_m: null, source: "",
+    };
+  }
+
+  function requestMeta(frames) {
+    const missing = [];
+    for (const frame of frames) {
+      for (const mmsi of frame.mmsi) {
+        if (!vesselMeta.has(mmsi) && !metaPending.has(mmsi)) {
+          metaPending.add(mmsi);
+          missing.push(mmsi);
+        }
+      }
+    }
+    for (let i = 0; i < missing.length; i += META_CHUNK) {
+      const chunk = missing.slice(i, i + META_CHUNK);
+      api(`/api/v1/replay/vessels?mmsi=${chunk.join(",")}`)
+        .then((data) => {
+          rememberVesselMeta(data.items);
+          framesChanged = true;
+        })
+        .catch((err) => console.warn("vessel metadata failed", err))
+        .finally(() => { for (const mmsi of chunk) metaPending.delete(mmsi); });
+    }
+  }
+
+  const framePrefetcher = createBatchPrefetcher((index, signal) => {
+    const req = batchRequest(playbackGrid, index);
+    const query = new URLSearchParams({
+      bbox: `${BBOX.minLon},${BBOX.minLat},${BBOX.maxLon},${BBOX.maxLat}`,
+      from: new Date(req.from).toISOString(),
+      to: new Date(req.to).toISOString(),
+      step: String(req.step),
+      limit: "1000",
+    });
+    return api(`/api/v1/replay/frames?${query}`, { signal });
+  }, (index, data) => {
+    const frames = decodeFrames(data);
+    frameStore.add(frames);
+    requestMeta(frames);
+    framesChanged = true;
+  });
+
+  // Keeps frames from earlier playbacks while the stored range is unchanged,
+  // so replaying the same span costs no requests.
+  function preparePlaybackGrid() {
+    const grid = frameGrid(state.range.first, state.range.last);
+    if (!grid || !playbackGrid || grid.first !== playbackGrid.first || grid.last !== playbackGrid.last) {
+      framePrefetcher.reset();
+      frameStore.clear();
+    }
+    playbackGrid = grid;
+    return grid;
+  }
+
+  function playbackVessels(t) {
+    const pair = frameStore.bracket(t, playbackGrid);
+    if (!pair) return null;
+    const positions = interpolateFrames(pair.a, pair.b, t, interpolationGapMs(playbackGrid));
+    return positions.map((p) => ({ ...(vesselMeta.get(p.mmsi) || placeholderMeta()), ...p }));
+  }
+
+  function setBuffering(playback, waiting, now) {
+    if (playback.buffering === waiting) return;
+    playback.buffering = waiting;
+    if (waiting) {
+      playbackClock.pause(now);
+      loadStatus.start("ships", "ships");
+    } else {
+      playbackClock.resume(now);
+      loadStatus.finish("ships");
+    }
+  }
+
   function stopPlayback() {
-    if (state.playback) cancelAnimationFrame(state.playback.frame);
+    const playback = state.playback;
+    if (playback) {
+      cancelAnimationFrame(playback.frame);
+      if (playback.buffering) loadStatus.finish("ships");
+      playbackClock.pause(performance.now());
+    }
     state.playback = null;
     el.play.textContent = "Play";
     el.play.setAttribute("aria-label", "Play replay");
     saveState();
+  }
+
+  // Playback speed (the clock allows 0.25x-8x). It keeps the playhead where
+  // it is and changes the pace from now on.
+  function setPlaybackSpeed(speed) {
+    return playbackClock.setSpeed(speed, performance.now());
+  }
+  el.playSpeed.addEventListener("change", () => {
+    el.playSpeed.value = String(setPlaybackSpeed(Number(el.playSpeed.value)));
+  });
+  window.aisScopePlayback = { setSpeed: setPlaybackSpeed, get speed() { return playbackClock.speed; } };
+
+  function playbackStep(now) {
+    const playback = state.playback;
+    if (!playback) return;
+    const grid = playbackGrid;
+    const value = playbackClock.value(now);
+    playback.value = value;
+    setSliderValue(value);
+    const t = grid.first + (grid.last - grid.first) * (value / 1000);
+    const b = batchIndexFor(grid, t);
+    const wanted = [];
+    for (let i = b; i <= b + PREFETCH_AHEAD && i < batchCount(grid); i++) wanted.push(i);
+    framePrefetcher.ensure(wanted);
+
+    const vessels = playbackVessels(t);
+    setBuffering(playback, !vessels, now);
+    if (vessels) {
+      state.vessels = vessels;
+      if (framesChanged) {
+        framesChanged = false;
+        refreshFilterOptions();
+      }
+      if (now - playback.listAt >= LIST_REFRESH_MS) {
+        playback.listAt = now;
+        renderVesselList();
+      }
+      syncScene();
+    }
+    if (value >= 1000 && vessels) {
+      stopPlayback();
+      // Hand over to the authoritative snapshot at the end of the range.
+      loadVessels().catch(reportVesselError);
+      return;
+    }
+    playback.frame = requestAnimationFrame(playbackStep);
   }
 
   el.play.addEventListener("click", () => {
@@ -2160,28 +2514,18 @@ import {
       return;
     }
     if (!state.range.first || !state.range.last) return;
+    const grid = preparePlaybackGrid();
+    if (!grid) return;
+    clearTimeout(state.debounce);
+    vesselLoader.reset();
     if (Number(el.slider.value) >= 1000) setSliderValue(0);
     const from = Number(el.slider.value);
-    const startedAt = performance.now();
-    state.playback = { from, startedAt, frame: 0, snapshot: vesselSnapshotKey() };
+    const now = performance.now();
+    playbackClock.play(from, now);
+    state.playback = { value: from, frame: 0, buffering: false, listAt: -Infinity };
     el.play.textContent = "Pause";
     el.play.setAttribute("aria-label", "Pause replay");
-    loadVessels().catch(reportVesselError);
-    const step = (now) => {
-      if (!state.playback) return;
-      const value = setSliderValue(playbackSlider(from, now - startedAt));
-      const snapshot = vesselSnapshotKey();
-      if (snapshot !== state.playback.snapshot) {
-        state.playback.snapshot = snapshot;
-        loadVessels().catch(reportVesselError);
-      }
-      if (value >= 1000) {
-        stopPlayback();
-        return;
-      }
-      state.playback.frame = requestAnimationFrame(step);
-    };
-    state.playback.frame = requestAnimationFrame(step);
+    state.playback.frame = requestAnimationFrame(playbackStep);
   });
 
   el.latest.addEventListener("click", () => {
@@ -2222,6 +2566,7 @@ import {
     state.filters = {
       query: "", vesselQuery: "", eventType: "", eventTypeLow: "",
       flag: "", types: [], minSog: null, maxAgeMin: 60, flaggedOnly: false,
+      hideSmallCraft: false,
     };
     el.filterQuery.value = "";
     el.vesselSearch.value = "";
@@ -2230,6 +2575,7 @@ import {
     el.filterSpeed.value = "";
     syncMaxAgeSelect();
     el.filterFlagged.checked = false;
+    el.filterSmallCraft.checked = false;
     refreshFilterOptions();
     applyFilters();
   });
@@ -2272,6 +2618,46 @@ import {
     state.filters.flaggedOnly = el.filterFlagged.checked;
     applyFilters();
   });
+  el.filterSmallCraft.addEventListener("change", () => {
+    state.filters.hideSmallCraft = el.filterSmallCraft.checked;
+    applyFilters();
+  });
+  el.vesselSort.addEventListener("change", () => {
+    state.vesselSort = normalizeVesselSort(el.vesselSort.value);
+    saveState();
+    renderVesselList();
+  });
+
+  // --- phone bottom sheet ---------------------------------------------------
+  // Under 700 px the sidebar is a bottom sheet over the map (styles.css). It
+  // peeks with its first row visible and opens on demand or on a selection.
+  const phoneQuery = window.matchMedia("(max-width: 699px)");
+  function isPhoneLayout() {
+    return phoneQuery.matches;
+  }
+
+  function setSheetOpen(open) {
+    el.sidebar.classList.toggle("sheet-open", open);
+    el.sheetToggle.setAttribute("aria-expanded", String(open));
+    el.sheetToggle.textContent = open ? "Show map" : "Show list";
+    if (!open) el.sidebar.scrollTop = 0;
+  }
+
+  el.sheetToggle.addEventListener("click", () =>
+    setSheetOpen(!el.sidebar.classList.contains("sheet-open")));
+  // A tap anywhere on the peeking sheet opens it, so the visible tab row works.
+  el.sidebar.addEventListener("click", (event) => {
+    if (!isPhoneLayout() || el.sidebar.classList.contains("sheet-open")) return;
+    if (el.sheetToggle.contains(event.target)) return;
+    setSheetOpen(true);
+  });
+  // Keyboard users tabbing past the toggle land in content the closed sheet
+  // clips; open it so the focused control is visible.
+  el.sidebar.addEventListener("focusin", (event) => {
+    if (!isPhoneLayout() || el.sidebar.classList.contains("sheet-open")) return;
+    if (el.sheetToggle.contains(event.target)) return;
+    setSheetOpen(true);
+  });
 
   // --- about popover --------------------------------------------------------
   function toggleAboutMenu(open, returnFocus = false) {
@@ -2296,7 +2682,10 @@ import {
     if (event.key !== "Escape") return;
     if (!el.aboutMenu.hidden) toggleAboutMenu(false, true);
     else if (!el.filterMenu.hidden) toggleFilterMenu(false, true);
-    else deselect();
+    else if (isPhoneLayout() && el.sidebar.classList.contains("sheet-open")) {
+      setSheetOpen(false);
+      el.sheetToggle.focus();
+    } else deselect();
   });
 
   // --- live refresh ---------------------------------------------------------
@@ -2342,6 +2731,8 @@ import {
 
   // --- boot -----------------------------------------------------------------
   restoreState();
+  el.vesselSort.value = state.vesselSort;
+  restoreLegend();
   updateTimeLabel();
   applyView();
   renderCities();
@@ -2356,7 +2747,10 @@ import {
       console.warn("threshold load failed", err);
     }),
   ])
-    .then(() => loadVessels())
+    .then(() => {
+      applySharedTime();
+      return loadVessels();
+    })
     .then(async () => {
       loadedVersion = state.dataVersion;
       if (state.selected !== null) {
@@ -2367,6 +2761,8 @@ import {
     })
     .catch((err) => {
       el.health.textContent = `Health error: ${err.message}`;
+      el.freshness.className = "freshness error";
+      el.freshnessText.textContent = "Health error";
       el.vesselList.innerHTML = `<li>Health error: ${h(err.message)}</li>`;
     });
 })();

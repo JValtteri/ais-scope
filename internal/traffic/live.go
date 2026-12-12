@@ -53,24 +53,26 @@ func (b *Buffer) liveFindingsLocked(f core.Fix, batchFindings []core.Anomaly) []
 	return found
 }
 
-// seedLocked fills the high-resolution rings from the history loaded at
-// startup and primes the detectors' memory with it, so a restart does not
-// emit again what the previous run already found from the same fixes.
-func (b *Buffer) seedLocked(byMMSI map[int64][]core.Fix, metadata map[int64]core.Vessel) {
-	b.hires = newHires()
+// seedLocked primes the detectors' memory with the high-resolution rings
+// Load seeded from stored history, so a restart does not emit again what the
+// previous run already found from the same fixes. metadata supplies the
+// vessel classes.
+func (b *Buffer) seedLocked(metadata map[int64]core.Vessel) {
 	for mmsi, v := range metadata {
-		if len(byMMSI[mmsi]) > 0 {
+		if _, ok := b.hires.tracks[mmsi]; ok {
 			b.hires.setClass(v)
 		}
 	}
 	var newest time.Time
-	for mmsi, fixes := range byMMSI {
-		if len(fixes) == 0 {
+	for mmsi, t := range b.hires.tracks {
+		if t.fixes.Len() == 0 {
 			continue
 		}
-		b.hires.seed(mmsi, fixes)
-		t := b.hires.tracks[mmsi]
-		window := t.decode(mmsi, 0, t.fixes.Len(), fixes[0].Source, 0)
+		source := b.cfg.Source
+		if tr := b.replay.tracks[mmsi]; tr != nil && tr.source != "" {
+			source = tr.source
+		}
+		window := t.decode(mmsi, 0, t.fixes.Len(), source, 0)
 		for _, a := range b.evaluateLocked(window) {
 			if detector.DecidedLate(a) {
 				b.hires.acceptLate(mmsi, a, window[0].EventTS)

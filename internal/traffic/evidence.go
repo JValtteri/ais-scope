@@ -11,7 +11,6 @@ package traffic
 // ones as they arrive.
 
 import (
-	"context"
 	"time"
 
 	"ais-scope/internal/core"
@@ -28,10 +27,10 @@ func evidenceCode(code string) bool {
 	return replay.IsPriorityCode(code) || replay.IsKeptCode(code)
 }
 
-// persistEvidenceLocked writes the evidence windows opened by found, and f
-// itself if its vessel is inside an open window. It returns how many fixes
-// it wrote.
-func (b *Buffer) persistEvidenceLocked(ctx context.Context, f core.Fix, found []core.Anomaly) (int, error) {
+// persistEvidenceLocked queues the evidence windows opened by found, and f
+// itself if its vessel is inside an open window, for the next persist
+// (persist.go). It returns how many fixes it queued.
+func (b *Buffer) persistEvidenceLocked(f core.Fix, found []core.Anomaly) int {
 	now := f.EventTS.UnixMilli()
 	fixes := []core.Fix{}
 	for _, a := range found {
@@ -63,10 +62,11 @@ func (b *Buffer) persistEvidenceLocked(ctx context.Context, f core.Fix, found []
 		}
 	}
 	if len(fixes) == 0 {
-		return 0, nil
+		return 0
 	}
-	if err := b.writeFixesLocked(ctx, fixes); err != nil {
-		return 0, err
+	b.queueFixesLocked(fixes...)
+	for _, e := range fixes {
+		b.replay.add(e)
 	}
-	return len(fixes), nil
+	return len(fixes)
 }

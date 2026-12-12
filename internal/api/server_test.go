@@ -249,6 +249,9 @@ func TestMapFlagsEndpoint(t *testing.T) {
 	if item["points"] == nil || len(item["points"].([]any)) != 1 {
 		t.Fatalf("flag track = %+v", item["points"])
 	}
+	if item["points_total"] != float64(1) {
+		t.Fatalf("points_total = %v", item["points_total"])
+	}
 	flag := item["anomalies"].([]any)[0].(map[string]any)
 	if flag["code"] == "" || flag["evidence"] == nil {
 		t.Fatalf("flag evidence = %+v", flag)

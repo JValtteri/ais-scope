@@ -78,16 +78,22 @@ The current release gate checks:
 The live full-load pass uses the real local Baltic DB rather than a synthetic
 fixture. The measured baseline had 254,790 stored positions, roughly 950 vessels
 in the default viewport, 96 flagged MMSIs, 231 anomalies and 25,099 flagged
-track points after the per-vessel cap.
+track points after the per-vessel cap. `/map/flags` now simplifies those tracks
+outside incident windows, so the same DB sends 5,134 points (see 1.3).
 
 ### 1.2 Playback performance regressions
 
-`make test-frontend` also runs three focused headless pages:
+`make test-frontend` also runs these focused headless pages:
 
 - `web/timeline.test.html` pins playback arithmetic, replay-bucket quantisation
   and short-range behaviour.
 - `web/vessel-loader.test.html` covers identical-key deduplication, abort on
   supersede, A→B→A races, waiter/apply ordering, `reset()` and error recovery.
+- `web/replay-frames.test.html` covers batched playback: the frame grid and
+  batch requests, interpolation between frames (course wraparound across
+  north, no glide across gaps longer than the threshold, vessels appearing
+  and disappearing, newest-first order), frame bracketing, the playback clock
+  (`setSpeed`, pause/resume) and the one-at-a-time batch prefetcher.
 - `web/geometry-cache.test.html` checks that a 5,000-fix track is projected
   exactly once, that 50 subsequent cache reads return the same object, and that
   those reads take under 50 ms. It is a cache guard, not a full-frame benchmark.
@@ -96,21 +102,49 @@ The renderer alignment page additionally checks that a vessel-only scene update
 does not clear the basemap, while a pan or replaced static geometry does. This
 guards the bitmap cache without depending on wall-clock timing.
 
-On the backend, `internal/store/store_test.go` covers incremental snapshot
-builds, LRU eviction, out-of-order keys, boundary fixes, write invalidation and
-concurrent readers/writers. `TestReplaySnapshotLookupBudget` keeps the cached
-average under 20 ms (the old full-window query was ~27 ms on this fixture) and
-asserts that the warm bucket is never rebuilt. Race-enabled builds relax only
-the timing threshold to 200 ms; the rebuild assertion still runs. `make bench` runs
-`BenchmarkLatestHistoricalSnapshot` and `BenchmarkLatestHistoricalCold`; the
-local baseline is roughly 2 ms cached versus 30 ms cold on 5,000 fixes. The
-cold benchmark times only the rebuild read; its invalidation write is excluded.
-The cached path is deliberately kept simple: vessel metadata is still looked up
-per request, so the benchmark measures the whole query rather than only the
-snapshot table.
+On the backend, replay is measured the way the UI plays it: 200 distinct
+buckets in sequence, never a warm one. `TestPlaybackDistinctBucketsBudget` in
+`internal/traffic` keeps the average under 2 ms per bucket on x86 (about
+0.4 ms on its 18,000-fix fixture; the old SQLite snapshot path took ~11 ms)
+and asserts that the WAL does not change, so playback never writes. Race
+builds relax only the timing to 50 ms. `TestReplayIndexMatchesStore` and
+`TestReplayIndexTrimFallsBackToStore` compare the in-memory index with the
+SQLite query, before and after the index is trimmed; `TestReplayShowsRAMOnlyTraffic`
+covers fixes that never reached disk. `compact_test.go` covers the compact fix
+series. In `internal/store`, `TestHistoricalLookupBudgetAndReadOnly` keeps the
+read-only fallback query under 20 ms on 5,000 fixes. `make bench` runs the
+playback benchmarks; set `AIS_SCOPE_BENCH_DB` to a database file to include
+`BenchmarkPlaybackReferenceDB`, which copies the file before opening it.
+
+### 1.3 Performance budgets (Raspberry Pi playback gate)
+
+These are the gate for `docs/plans/perf-pi-playback.md`. Each budget names the
+test that enforces it; budgets without one are checked by hand before a
+release, on a copy of the reference DB with `serve -poll 0`.
+
+| Budget | Enforced by |
+|---|---|
+| Distinct replay bucket ≤ 2 ms average on x86 (200 buckets, never warm; 50 ms under `-race`) | `TestPlaybackDistinctBucketsBudget` (`internal/traffic`) |
+| No SQLite writes during playback (WAL size unchanged) | `TestPlaybackDistinctBucketsBudget`; `TestHistoricalLookupBudgetAndReadOnly` for the store fallback |
+| Read-only historical fallback ≤ 20 ms per lookup on 5,000 fixes | `TestHistoricalLookupBudgetAndReadOnly` (`internal/store`) |
+| Zero 429s in batched frames playback: page boot, then a full 200-frame playback in 20-frame batches with metadata lookups and health polls, unpaced, played twice | `TestFramesPlaybackHasNo429` (`internal/api`); on a real server, `scripts/analysis/playback-bench.py --frames` exits non-zero on any 429 |
+| `/map/flags` ≤ 8 KB raw JSON per flagged vessel (500-fix track, one finding; unsimplified ≈ 18 KB), with every fix within ±1 h of a finding sent | `TestMapFlagsPayloadBudget`, `TestSimplifyFlagTrackKeepsIncidentWindows` (`internal/api`) |
+| `/map/flags?limit=100` on the reference DB ≤ 700 KB raw and ≤ 160 KB gzip (measured 622 KB / 138 KB, was 1,332 KB / 426 KB) | by hand: `curl -s -o /dev/null -w '%{size_download}'`, with and without `Accept-Encoding: gzip` |
+| Playback on the Pi 3B+ (armv7) and RSS against the memory budget | by hand, see the plan's Acceptance section |
 
 The Playwright/Vitest stack below remains the longer-term automated target; the
 checks above are the automated headless/Go gate used for the no-build frontend.
+
+### 1.3 Layout checks
+
+`web/layout.test.html` (also run by `make test-frontend`) loads the real
+`index.html` in a 1440×900 and a 390×844 iframe with the API stubbed by a
+deterministic fixture (1,000 vessels, 60 high- and 40 lower-priority tracks),
+so it needs no backend or database. At both sizes it asserts that the page has
+no horizontal scroll, the sidebar tab row and the header each stay on one row,
+and the map uses at least 60 % of the viewport height; on the phone size only
+the part above the peeking bottom sheet counts. On desktop it also checks that
+the sidebar sits beside the map.
 
 ## 2. Backend unit tests
 

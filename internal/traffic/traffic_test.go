@@ -403,19 +403,22 @@ func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 
 func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	ctx := context.Background()
-	fixes := make([]core.Fix, 0, 20)
-	for i := 0; i < 20; i++ {
+	const n = 600
+	fixes := make([]core.Fix, 0, n)
+	for i := 0; i < n; i++ {
 		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
 	}
-	// The high-resolution ring counts towards the budget but is never
-	// evicted, so leave room for it plus roughly three fixes in history.
+	// 600 history fixes need ~43 KiB, the newest fix and replay index about
+	// 22 KiB, so the budget forces the history to lose its oldest fixes. The
+	// high-resolution ring counts towards the budget but is never evicted,
+	// so the budget leaves room for it on top.
 	ring := newHires()
 	for _, f := range fixes {
 		ring.add(f)
 	}
-	cfg := Config{MaxRAMBytes: ring.bytes + 3*approxFixOverhead, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
+	cfg := Config{MaxRAMBytes: 48<<10 + ring.bytes, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
 	b, _ := newTestBuffer(t, cfg, &stubDetector{})
-	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(20*time.Minute)); err != nil {
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(n*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	stats, err := b.Stats(ctx)
@@ -423,14 +426,20 @@ func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stats.RAMBytes > cfg.MaxRAMBytes {
-		t.Fatalf("RAM bytes %d exceed cap %d", stats.RAMBytes, cfg.MaxRAMBytes)
+		t.Fatalf("RAM bytes %d exceed cap %d (%+v)", stats.RAMBytes, cfg.MaxRAMBytes, stats)
+	}
+	if stats.RAMPositions <= 1 || stats.RAMPositions >= n {
+		t.Fatalf("RAM positions = %d, want some but not all of %d history fixes", stats.RAMPositions, n)
 	}
 	live, err := b.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(live) == 0 || !live[len(live)-1].EventTS.Equal(testStart.Add(19*time.Minute)) {
+	if len(live) == 0 || !live[len(live)-1].EventTS.Equal(testStart.Add((n-1)*time.Minute)) {
 		t.Fatalf("newest position was evicted: %v", live)
+	}
+	if len(live) >= n {
+		t.Fatalf("Fixes returned %d fixes; the budget should have evicted some", len(live))
 	}
 }
 

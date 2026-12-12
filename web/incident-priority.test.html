@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope incident priority regression test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+
+  <script type="module">
+    import {
+      HIGH_PRIORITY_CODES, LOW_PRIORITY_FAMILIES, compareRankKeys, familyOf, flaggedRankKey,
+      groupByFamily, groupIncidents, isHighPriorityIncident, leadIncident, rankFlagged,
+    } from "./incident-priority.js";
+    import {
+      compareVessels, isStationarySmallCraft, normalizeVesselSort, sortVessels,
+    } from "./vessel-order.js";
+
+    const lines = [];
+    let failures = 0;
+
+    function assert(condition, message) {
+      if (!condition) throw new Error(message);
+    }
+
+    function check(name, fn) {
+      try {
+        fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failures++;
+        lines.push(`FAIL ${name}: ${err.message}`);
+      }
+      document.getElementById("results").textContent = lines.join("\n");
+    }
+
+    // Shaped like YORUNGE (MMSI 511102043) in the reference database: incident
+    // i-4136 has a low-priority code marked first_in_incident and a
+    // high-priority one that the API hides behind it. (In the real data the
+    // hidden code is MOTION_DIRECTION_MISMATCH, which is now low priority too;
+    // see the "real YORUNGE" check below.)
+    const yorunge = [
+      { code: "TELEPORT", incident_key: "i-4138", first_in_incident: true, severity: 0.543 },
+      { code: "MOTION_SPEED_MISMATCH", incident_key: "i-4136", first_in_incident: true, severity: 0.8 },
+      { code: "SPEED_DROP", incident_key: "i-4136", first_in_incident: false, severity: 0.8 },
+      { code: "TELEPORT", incident_key: "i-4135", first_in_incident: true, severity: 0.525 },
+    ];
+
+    check("a multi-code incident is led by its high-priority code", () => {
+      const incidents = groupIncidents(yorunge);
+      assert(incidents.length === 3, `expected 3 incidents, got ${incidents.length}`);
+      const motion = incidents.find((a) => a.incident_key === "i-4136");
+      assert(motion.code === "SPEED_DROP", `lead was ${motion.code}`);
+      assert(motion.first_in_incident === true, "representative not marked first");
+      assert(JSON.stringify(motion.related_codes) === '["MOTION_SPEED_MISMATCH"]',
+        `related codes ${JSON.stringify(motion.related_codes)}`);
+    });
+
+    check("a vessel with any high-priority incident lands in the high tab", () => {
+      assert(groupIncidents(yorunge).some(isHighPriorityIncident), "YORUNGE stayed low priority");
+      const firstOnly = yorunge.filter((a) => a.first_in_incident !== false);
+      assert(!firstOnly.some(isHighPriorityIncident), "fixture no longer reproduces the bug");
+    });
+
+    check("incident order and input objects are preserved", () => {
+      const keys = groupIncidents(yorunge).map((a) => a.incident_key);
+      assert(keys.join(",") === "i-4138,i-4136,i-4135", `order ${keys}`);
+      assert(yorunge[1].related_codes === undefined, "input anomaly was mutated");
+    });
+
+    check("severity breaks ties within one priority bucket", () => {
+      const [lead] = groupIncidents([
+        { code: "TELEPORT", incident_key: "k", severity: 0.4 },
+        { code: "GAP_DEVIATION", incident_key: "k", severity: 0.7 },
+      ]);
+      assert(lead.code === "GAP_DEVIATION", `lead was ${lead.code}`);
+      assert(lead.related_codes.join() === "TELEPORT", "lower code not kept as chip");
+    });
+
+    check("grouping is idempotent", () => {
+      const once = groupIncidents(yorunge);
+      const twice = groupIncidents(once);
+      assert(JSON.stringify(once) === JSON.stringify(twice), "second pass changed the result");
+    });
+
+    check("anomalies without an incident key stay separate", () => {
+      const out = groupIncidents([{ code: "TELEPORT" }, { code: "TELEPORT" }, null]);
+      assert(out.length === 2, `expected 2, got ${out.length}`);
+      assert(groupIncidents(undefined).length === 0, "undefined input not empty");
+    });
+
+    check("priority events are high, interference and noise are low", () => {
+      for (const code of ["SUSPECTED_COLLISION", "ENCOUNTER", "SPEED_DROP", "ANCHOR_DROP", "SIDESLIP",
+        "HEADING_OFFSET_PERSISTENT", "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE"]) {
+        assert(isHighPriorityIncident({ code }), `${code} not high`);
+      }
+      for (const code of ["TELEPORT", "POSITION_OUTLIER", "CORRELATED_POSITION_JUMPS",
+        "GAP_IMPOSSIBLE_SPEED", "GAP_UNCOVERED", "GAP_AT_BERTH", "MOTION_DIRECTION_MISMATCH",
+        "IMO_INVALID", "LAND_CROSSING"]) {
+        assert(!isHighPriorityIncident({ code }), `${code} should be low`);
+      }
+    });
+
+    check("every low-priority code has exactly one family", () => {
+      const seen = new Set();
+      for (const f of LOW_PRIORITY_FAMILIES) {
+        for (const code of f.codes) {
+          assert(!seen.has(code), `${code} in two families`);
+          assert(!HIGH_PRIORITY_CODES.has(code), `${code} is high and has a low family`);
+          seen.add(code);
+        }
+      }
+      assert(familyOf("TELEPORT") === "jumps", "TELEPORT family");
+      assert(familyOf("GAP_AT_BERTH") === "gaps", "GAP_AT_BERTH family");
+      assert(familyOf("MOTION_SPEED_MISMATCH") === "speed", "MOTION family");
+      assert(familyOf("TYPE_CHANGED") === "identity", "identity family");
+      assert(familyOf("GNSS_SPOOFING") === "other", "unknown code family");
+      assert(familyOf(undefined) === "other", "missing code family");
+    });
+
+    check("real YORUNGE codes now sit in the lower tab", () => {
+      const real = groupIncidents([
+        { code: "TELEPORT", incident_key: "i-4138", severity: 0.543 },
+        { code: "MOTION_SPEED_MISMATCH", incident_key: "i-4136", severity: 0.8 },
+        { code: "MOTION_DIRECTION_MISMATCH", incident_key: "i-4136", severity: 0.8 },
+      ]);
+      assert(!real.some(isHighPriorityIncident), "interference vessel in the high tab");
+    });
+
+    const at = (h) => `2026-11-20T${String(h).padStart(2, "0")}:00:00Z`;
+
+    check("without significance, vessels rank by max severity then recency", () => {
+      const items = [
+        { mmsi: 1, max_severity: 0.5, incidents: [{ code: "TELEPORT", severity: 0.5, ended_at: at(9) }] },
+        { mmsi: 2, max_severity: 0.9, incidents: [{ code: "TELEPORT", severity: 0.9, ended_at: at(1) }] },
+        { mmsi: 3, max_severity: 0.5, incidents: [{ code: "TELEPORT", severity: 0.5, ended_at: at(12) }] },
+        { mmsi: 4, reviewed: true, max_severity: 0.95, incidents: [{ code: "TELEPORT", severity: 0.95 }] },
+        { mmsi: 5, incidents: [{ code: "GAP_AT_BERTH", severity: 0.7, ended_at: at(2) }] },
+      ];
+      const order = rankFlagged(items).map((item) => item.mmsi).join();
+      assert(order === "2,5,3,1,4", `order ${order}`);
+      assert(items[0].mmsi === 1, "input array was sorted in place");
+    });
+
+    check("with significance, vessels rank by max significance first", () => {
+      const items = [
+        { mmsi: 1, max_severity: 0.95, incidents: [{ code: "TELEPORT", severity: 0.95, significance: 0.1 }] },
+        { mmsi: 2, max_severity: 0.4, incidents: [
+          { code: "SPEED_DROP", severity: 0.4, significance: 0.2, ended_at: at(1) },
+          { code: "SPEED_DROP", severity: 0.3, significance: 0.85, ended_at: at(2) },
+        ] },
+        { mmsi: 3, max_severity: 0.99, incidents: [{ code: "SIDESLIP", severity: 0.99 }] },
+        { mmsi: 4, max_severity: 0.5, incidents: [{ code: "SIDESLIP", severity: 0.5, significance: 0.85, ended_at: at(5) }] },
+      ];
+      const order = rankFlagged(items).map((item) => item.mmsi).join();
+      // 4 and 2 tie on significance; 4 has the higher severity. 3 has none and goes last.
+      assert(order === "4,2,1,3", `order ${order}`);
+      const key = flaggedRankKey(items[1]);
+      assert(key.significance === 0.85 && key.severity === 0.4, `key ${JSON.stringify(key)}`);
+      assert(key.recency === Date.parse(at(2)), "recency is the newest incident end");
+    });
+
+    check("rank key comparator honours the significance switch", () => {
+      const a = { significance: 0.9, severity: 0.2, recency: 1 };
+      const b = { significance: 0.1, severity: 0.8, recency: 2 };
+      assert(compareRankKeys(a, b, true) < 0, "significance path");
+      assert(compareRankKeys(a, b, false) > 0, "severity path");
+      const c = { significance: null, severity: 0.8, recency: 3 };
+      assert(compareRankKeys(b, c, false) > 0, "recency breaks severity ties");
+      assert(compareRankKeys(c, b, true) > 0, "missing significance sorts last");
+    });
+
+    check("a row leads with its high-priority incident, else its most severe", () => {
+      const lead = leadIncident([
+        { code: "TELEPORT", severity: 0.95, ended_at: at(9) },
+        { code: "GAP_COURSE_CHANGE", severity: 0.3, ended_at: at(1) },
+      ]);
+      assert(lead.code === "GAP_COURSE_CHANGE", `lead ${lead.code}`);
+      const low = leadIncident([
+        { code: "GAP_AT_BERTH", severity: 0.3, ended_at: at(9) },
+        { code: "TELEPORT", severity: 0.6, ended_at: at(1) },
+        { code: "POSITION_OUTLIER", severity: 0.6, ended_at: at(4) },
+      ]);
+      assert(low.code === "POSITION_OUTLIER", `low lead ${low.code}`);
+      assert(leadIncident([]) === null, "empty lead");
+    });
+
+    check("lower tab groups by family in a fixed order with counts", () => {
+      const items = [
+        { mmsi: 1, incidents: [{ code: "GAP_AT_BERTH", severity: 0.3 }] },
+        { mmsi: 2, incidents: [{ code: "TELEPORT", severity: 0.9 }, { code: "GAP_UNCOVERED", severity: 0.3 }] },
+        { mmsi: 3, incidents: [{ code: "IMO_INVALID", severity: 0.5 }] },
+        { mmsi: 4, incidents: [{ code: "NEW_DETECTOR", severity: 0.5 }] },
+        { mmsi: 5, incidents: [{ code: "POSITION_OUTLIER", severity: 0.5 }] },
+      ];
+      const groups = groupByFamily(items);
+      const summary = groups.map((g) => `${g.id}:${g.items.map((i) => i.mmsi).join("+")}`).join(" ");
+      assert(summary === "jumps:2+5 gaps:1 identity:3 other:4", summary);
+      assert(groups.every((g) => g.label), "group without a label");
+    });
+
+    const fleet = [
+      { mmsi: 30, name: "bravo", sog_kn: 12.5, last_seen: at(8) },
+      { mmsi: 10, name: "Alpha", sog_kn: 0, last_seen: at(10) },
+      { mmsi: 20, name: "", sog_kn: null, last_seen: at(10) },
+      { mmsi: 40, name: "charlie 10", sog_kn: 3, stale_s: 60 },
+      { mmsi: 50, name: "Charlie 9", sog_kn: 3, last_seen: at(1) },
+    ];
+    const ids = (list) => list.map((v) => v.mmsi).join();
+
+    check("vessel list sorts by last seen, speed and name", () => {
+      assert(ids(sortVessels(fleet, "last-seen")) === "10,20,30,50,40", `last seen ${ids(sortVessels(fleet, "last-seen"))}`);
+      assert(ids(sortVessels(fleet, "speed")) === "30,50,40,10,20", `speed ${ids(sortVessels(fleet, "speed"))}`);
+      assert(ids(sortVessels(fleet, "name")) === "10,30,50,40,20", `name ${ids(sortVessels(fleet, "name"))}`);
+      assert(ids(sortVessels(fleet, "bogus")) === ids(sortVessels(fleet, "last-seen")), "unknown sort");
+      assert(normalizeVesselSort("speed") === "speed" && normalizeVesselSort(undefined) === "last-seen", "normalize");
+      assert(fleet[0].mmsi === 30, "input sorted in place");
+      assert(compareVessels("name")({ mmsi: 1, name: "x" }, { mmsi: 2, name: "X" }) < 0, "MMSI tie-break");
+    });
+
+    check("stationary small craft filter", () => {
+      assert(isStationarySmallCraft({ sog_kn: 0, ship_type_group: "other" }), "moored pilot boat");
+      assert(isStationarySmallCraft({ sog_kn: 0.2, ship_type_group: "tug" }), "moored tug");
+      assert(!isStationarySmallCraft({ sog_kn: 0, ship_type_group: "cargo", length_m: 12 }), "moored cargo ship");
+      assert(!isStationarySmallCraft({ sog_kn: 6, ship_type_group: "other" }), "moving workboat");
+      assert(!isStationarySmallCraft({ sog_kn: 0, ship_type_group: "unknown" }), "unknown type kept");
+      assert(!isStationarySmallCraft({ sog_kn: null, ship_type_group: "tug" }), "unknown speed kept");
+    });
+
+    document.body.dataset.test = failures ? "fail" : "pass";
+  </script>
+</body>
+</html>

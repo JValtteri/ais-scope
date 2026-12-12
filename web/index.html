@@ -22,15 +22,20 @@
         <span class="spinner" aria-hidden="true"></span>
         <span id="load-status-text"></span>
       </div>
-      <div id="health" class="health loading"><span class="spinner" aria-hidden="true"></span> Loading health…</div>
-      <button id="about-toggle" class="icon-button" type="button" title="About this data"
-              aria-label="About this data" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
-      <div id="about-menu" class="menu about-menu" hidden>
-        <div class="menu-title">About this data</div>
+      <span id="freshness" class="freshness loading" role="status" title="Data freshness">
+        <span class="fresh-dot" aria-hidden="true"></span><span id="freshness-text">Loading…</span>
+      </span>
+      <button id="about-toggle" class="icon-button" type="button" title="About this data, storage and map help"
+              aria-label="About this data, storage and map help" aria-expanded="false" aria-controls="about-menu">ⓘ</button>
+      <div id="about-menu" class="menu about-menu" role="dialog" aria-labelledby="about-title" hidden>
+        <div id="about-title" class="menu-title">About this data</div>
+        <div id="health" class="health loading"><span class="spinner" aria-hidden="true"></span> Loading health…</div>
         <p>Coverage is the Finnish Digitraffic land-based AIS network only. A gap may mean no receiver heard the vessel, not that the vessel switched off AIS.</p>
         <p class="attribution">AIS data: Fintraffic / Digitraffic, CC BY 4.0<br>
            Shorelines and inland waters: Natural Earth (public domain)<br>
            MID flags: ITU-R M.585 via mids.json (Apache-2.0)</p>
+        <div class="menu-title menu-subtitle">Using the map</div>
+        <p id="map-note" class="map-note">Drag to pan, scroll, pinch, or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
         <div class="menu-actions"><button id="about-close" type="button">Close</button></div>
       </div>
     </div>
@@ -41,18 +46,24 @@
       <div class="map-wrap">
         <div class="map-toolbar">
           <button id="filter-toggle" type="button" aria-expanded="false" aria-controls="filter-menu">Filters</button>
-          <label for="time-slider">Playhead</label>
+          <label for="time-slider" class="playhead-label">Playhead</label>
           <div class="slider-wrap">
             <input id="time-slider" type="range" min="0" max="1000" value="1000" step="1" aria-label="Replay position in stored time range">
             <div id="time-ticks" class="time-ticks" aria-hidden="true"></div>
           </div>
           <button id="play" type="button" aria-label="Play replay">Play</button>
+          <select id="play-speed" class="play-speed" aria-label="Replay speed" title="Replay speed">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select>
           <button id="live" type="button" aria-label="Jump to latest stored data">Latest</button>
           <span id="time-label" class="time-label">—</span>
         </div>
 
-        <div id="filter-menu" class="menu filter-menu" hidden>
-          <div class="menu-title">Filter vessels</div>
+        <div id="filter-menu" class="menu filter-menu" role="dialog" aria-labelledby="filter-title" hidden>
+          <div id="filter-title" class="menu-title">Filter vessels</div>
           <label>Name / MMSI <input id="filter-query" type="search" placeholder="Search"></label>
           <label>Flag <select id="filter-flag"><option value="">All flags</option></select></label>
           <div class="filter-types">
@@ -74,6 +85,7 @@
             </label>
           </div>
           <label class="check"><input id="filter-flagged" type="checkbox"> Only tracks with review flags</label>
+          <label class="check" title="Tugs, pilot and other service craft, leisure and fishing boats moving under 0.5 kn"><input id="filter-small-craft" type="checkbox"> Hide stationary small craft</label>
           <div class="menu-actions">
             <button id="filter-reset" type="button">Reset filters</button>
             <button id="filter-close" type="button">Done</button>
@@ -96,23 +108,32 @@
             <button id="reset-view" type="button" title="Reset map view" aria-label="Reset map view">Reset</button>
           </div>
 
-          <div class="legend" aria-label="Map legend">
-            <div><span class="key key-vessel"></span> vessel (colour = type)</div>
-            <div><span class="key key-stale"></span> stale position (dimmed type colour)</div>
-            <div><span class="key key-selected"></span> AIS track (selected)</div>
-            <div><span class="key key-point"></span> track point (click for historic fix)</div>
-            <div><span class="key key-flag-track"></span> track with incident</div>
-            <div><span class="key key-reviewed"></span> reviewed track</div>
-            <div><span class="key key-teleport"></span> teleport</div>
-            <div><span class="key key-gap"></span> gap deviation / unobserved gap</div>
-            <div><span class="key key-flag-event"></span> anomalous fix</div>
+          <div class="legend" id="legend" role="group" aria-label="Map legend">
+            <button id="legend-toggle" class="legend-toggle" type="button"
+                    aria-expanded="true" aria-controls="legend-items">Legend</button>
+            <div id="legend-items" class="legend-items">
+              <div><span class="key key-vessel"></span> vessel (colour = type)</div>
+              <div><span class="key key-stale"></span> stale position (dimmed type colour)</div>
+              <div><span class="key key-selected"></span> AIS track (selected)</div>
+              <div><span class="key key-point"></span> track point (click for historic fix)</div>
+              <div><span class="key key-flag-track"></span> track with incident</div>
+              <div><span class="key key-reviewed"></span> reviewed track</div>
+              <div><span class="key key-teleport"></span> teleport</div>
+              <div><span class="key key-gap"></span> gap deviation / unobserved gap</div>
+              <div><svg class="key key-jump" viewBox="0 0 24 10" aria-hidden="true" focusable="false">
+                  <line x1="1" y1="5" x2="9" y2="5"/><path d="M13 5 L8 2 L8 8 Z"/><circle cx="19.5" cy="5" r="3.2"/>
+                </svg> position jump (arrow points to destination ring)</div>
+              <div><span class="key key-flag-event"></span> anomalous fix</div>
+              <div><span class="key key-cluster" aria-hidden="true">3</span> incident cluster (count; click to zoom)</div>
+            </div>
           </div>
         </div>
-
-        <p id="map-note" class="map-note">Drag to pan, scroll, pinch, or use +/− to zoom. Click a track, flag, or vessel to inspect it; click empty space or press Esc to clear the selection. Shorelines are a coarse offline basemap; positions are schematic lon/lat. Vessel triangles point along course over ground.</p>
       </div>
 
-      <aside class="sidebar">
+      <aside class="sidebar" id="sidebar" aria-label="Vessel lists and detail">
+        <!-- Phones only: the sidebar is a bottom sheet over the map. -->
+        <button id="sheet-toggle" class="sheet-toggle" type="button"
+                aria-expanded="false" aria-controls="sidebar">Show list</button>
         <section class="card detail" id="detail" hidden>
           <div class="section-head">
             <h2>Vessel detail</h2>
@@ -157,9 +178,18 @@
                     aria-selected="false" aria-controls="panel-thresholds" tabindex="-1">Thresholds</button>
           </div>
           <div id="panel-vessels" role="tabpanel" aria-labelledby="tab-vessels">
-            <label class="list-filter">Search vessels
-              <input id="vessel-search" type="search" placeholder="Name or MMSI">
-            </label>
+            <div class="list-filter-row">
+              <label class="list-filter">Search vessels
+                <input id="vessel-search" type="search" placeholder="Name or MMSI">
+              </label>
+              <label class="list-filter list-sort">Sort by
+                <select id="vessel-sort">
+                  <option value="last-seen">Last seen</option>
+                  <option value="speed">Speed</option>
+                  <option value="name">Name</option>
+                </select>
+              </label>
+            </div>
             <ul id="vessel-list" class="vessel-list" aria-live="polite"></ul>
           </div>
           <div id="panel-flagged" role="tabpanel" aria-labelledby="tab-flagged" hidden>

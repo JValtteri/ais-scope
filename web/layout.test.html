@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope layout test</title>
+  <style>
+    body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+    /* One frame at a time at the top-left: Chromium throttles rendering of
+       off-screen iframes, which stalls requestAnimationFrame and observers. */
+    iframe { position: fixed; left: 0; top: 0; border: 0; }
+    #results { white-space: pre-wrap; margin: 0; padding: .5rem; }
+  </style>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+  <div id="frames"></div>
+
+  <script type="module">
+    // Loads the real index.html at desktop and phone sizes inside iframes and
+    // checks the layout. The API is stubbed with a deterministic fixture, so
+    // no backend or database is needed. An iframe is its own viewport: media
+    // queries, vh/dvh and matchMedia all follow the iframe size.
+    const VIEWPORTS = [
+      { name: "desktop", width: 1440, height: 900, phone: false },
+      { name: "phone", width: 390, height: 844, phone: true },
+    ];
+    const lines = [];
+    let failures = 0;
+    function check(name, ok, detail) {
+      lines.push(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` (${detail})` : ""}`);
+      if (!ok) failures++;
+    }
+
+    // Injected into each frame before app.js. Counts are near the API limits
+    // (1000 vessels, 100 flagged tracks) so the tab badges are as wide as
+    // they get in practice.
+    function fixtureStub() {
+      const LAST = Date.parse("2026-11-24T11:00:00Z");
+      const FIRST = LAST - 3 * 86400e3;
+      const iso = (ms) => new Date(ms).toISOString();
+      let seed = 42;
+      const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+      const groups = ["cargo", "tanker", "passenger", "fishing", "tug", "military", "leisure", "other"];
+      const vessels = [];
+      for (let i = 0; i < 1000; i++) {
+        const group = groups[i % groups.length];
+        vessels.push({
+          mmsi: 230000000 + i, name: `FIXTURE ${i}`, flag: "FI", flag_emoji: "", country_name: "Finland",
+          lat: 59.2 + rand() * 1.6, lon: 20 + rand() * 9.5, sog_kn: Math.round(rand() * 150) / 10,
+          cog_deg: rand() * 360, heading_deg: Math.round(rand() * 359),
+          ship_type: 70, ship_type_group: group, ship_type_label: group,
+          last_seen: iso(LAST - i * 1000), stale_s: i * 3, source: "fixture", position_accuracy: true,
+        });
+      }
+      const highCodes = ["SUSPECTED_COLLISION", "SPEED_DROP", "SIDESLIP", "ENCOUNTER"];
+      const lowCodes = ["TELEPORT", "MOTION_SPEED_MISMATCH", "GAP_UNCOVERED", "MID_MISMATCH"];
+      const flags = [];
+      for (let i = 0; i < 100; i++) {
+        const v = vessels[i * 7];
+        const code = i < 60 ? highCodes[i % highCodes.length] : lowCodes[i % lowCodes.length];
+        const t0 = LAST - (i + 1) * 1800e3;
+        const points = [0, 1, 2, 3].map((k) => [v.lon + k * 0.02, v.lat + k * 0.01, t0 + k * 300e3]);
+        const anomaly = {
+          code, severity: 0.4 + (i % 5) / 10, confidence: 0.75, mmsi: v.mmsi,
+          incident_id: 9000 + i, incident_key: `i-${9000 + i}`, first_in_incident: true,
+          started_at: iso(t0), ended_at: iso(t0 + 600e3), related_mmsi: 0, related_name: "",
+          summary: `${code} fixture`, caveat: "fixture",
+          evidence: { from_lat: points[1][1], from_lon: points[1][0], to_lat: points[2][1], to_lon: points[2][0] },
+        };
+        flags.push({
+          mmsi: v.mmsi, name: v.name, flag: "FI", flag_emoji: "", country_name: "Finland",
+          ship_type: { code: 70, group: v.ship_type_group, label: v.ship_type_label },
+          max_severity: anomaly.severity, incident_count: 1, anomalies: [anomaly], points,
+        });
+      }
+      const health = {
+        status: "ok", source: "fixture", data_version: 1, attribution: "fixture", caveat: "fixture",
+        ingest: { last_error: "", last_success_at: iso(LAST), rows_total: 1, snapshots: 1 },
+        ram: { bytes: 50e6, max_bytes: 100e6, positions: 1000, tracks: 100, max_tracks: 5000,
+          pending_flags: 0, flag_interval_s: 300, normal_interval_s: 600 },
+        store: { anomalies: 100, db_bytes: 40e6, max_db_bytes: 100e6, first_fix: iso(FIRST),
+          last_fix: iso(LAST), positions: 1000, vessels: 1000, retention_hours: 24,
+          flagged_retention_hours: 8760 },
+      };
+      const bodies = [
+        [/^\/api\/v1\/health/, () => health],
+        [/^\/api\/v1\/detectors/, () => ({ active: [], count: 0, items: [] })],
+        [/^\/api\/v1\/map\/flags/, () => ({ count: flags.length, items: flags })],
+        [/^\/api\/v1\/vessels\?/, () => ({ at: iso(LAST), count: vessels.length, items: vessels })],
+        [/^\/api\/v1\/anomalies/, () => ({ count: 0, items: [] })],
+      ];
+      const realFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.url, document.baseURI);
+        const path = url.pathname + url.search;
+        for (const [re, body] of bodies) {
+          if (re.test(path)) {
+            return Promise.resolve(new Response(JSON.stringify(body()), {
+              status: 200, headers: { "Content-Type": "application/json" },
+            }));
+          }
+        }
+        if (url.pathname.startsWith("/api/")) {
+          return Promise.resolve(new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } }));
+        }
+        return realFetch(input, init);
+      };
+    }
+
+    function measure(win, vp) {
+      const doc = win.document;
+      const rect = (sel) => doc.querySelector(sel).getBoundingClientRect();
+      const tabTops = [...doc.querySelectorAll(".track-tabs .tab")]
+        .map((t) => Math.round(t.getBoundingClientRect().top));
+      const map = rect("#map");
+      // On phones the bottom sheet peeks over the map's lower edge; only the
+      // part above the sheet counts as usable map.
+      const sheetTop = vp.phone ? rect("#sidebar").top : Infinity;
+      const visibleMap = Math.max(0, Math.min(map.bottom, sheetTop, win.innerHeight) - Math.max(map.top, 0));
+      const topbarChildren = [...doc.querySelectorAll(".topbar > *")]
+        .map((e) => e.getBoundingClientRect()).filter((r) => r.height > 0);
+      return {
+        innerWidth: win.innerWidth,
+        innerHeight: win.innerHeight,
+        mapShare: visibleMap / win.innerHeight,
+        tabRows: new Set(tabTops).size,
+        tabCount: tabTops.length,
+        scrollWidth: doc.documentElement.scrollWidth,
+        clientWidth: doc.documentElement.clientWidth,
+        bodyScrollWidth: doc.body.scrollWidth,
+        // Header children share one row when their vertical centres agree.
+        topbarRows: topbarChildren.length && Math.max(...topbarChildren.map((r) => r.top + r.height / 2)) -
+          Math.min(...topbarChildren.map((r) => r.top + r.height / 2)) < 12 ? 1 : 2,
+        topbarHeight: rect(".topbar").height,
+        sidebarBeside: rect("#sidebar").left >= map.right - 1,
+        vesselCount: doc.getElementById("vessel-count").textContent.trim(),
+        flaggedCount: doc.getElementById("flagged-count").textContent.trim(),
+      };
+    }
+
+    function loadFrame(html, vp) {
+      return new Promise((resolve, reject) => {
+        const frame = document.createElement("iframe");
+        frame.width = vp.width;
+        frame.height = vp.height;
+        frame.title = `${vp.name} layout`;
+        frame.addEventListener("load", () => resolve(frame), { once: true });
+        frame.addEventListener("error", reject, { once: true });
+        // srcdoc documents resolve URLs against this page, so /app.js and
+        // /styles.css load from the same static server.
+        frame.srcdoc = html;
+        document.getElementById("frames").append(frame);
+      });
+    }
+
+    async function waitFor(fn, ms) {
+      const end = performance.now() + ms;
+      while (performance.now() < end) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return fn();
+    }
+
+    async function run() {
+      const source = await (await fetch("./index.html")).text();
+      const stub = `<script>(${fixtureStub.toString()})();<\/script>`;
+      const marker = '<script type="module"';
+      if (!source.includes(marker)) throw new Error("index.html has no module script to stub before");
+      const html = source.replace(marker, `${stub}\n  ${marker}`);
+
+      for (const vp of VIEWPORTS) {
+        const frame = await loadFrame(html, vp);
+        const win = frame.contentWindow;
+        const loaded = await waitFor(() => {
+          const doc = win.document;
+          const count = doc.getElementById("vessel-count");
+          return count && count.textContent.trim() !== "0" &&
+            doc.getElementById("flagged-count").textContent.trim() !== "0";
+        }, 2500);
+        // Let late layout work (resize observers, list rendering) settle.
+        await new Promise((r) => setTimeout(r, 200));
+        const m = measure(win, vp);
+        const tag = `${vp.name} ${vp.width}x${vp.height}`;
+        frame.remove();
+        check(`${tag}: fixture data loaded`, loaded, `vessels=${m.vesselCount} high=${m.flaggedCount}`);
+        check(`${tag}: frame is the requested viewport`,
+          m.innerWidth === vp.width && m.innerHeight === vp.height, `${m.innerWidth}x${m.innerHeight}`);
+        check(`${tag}: no horizontal page scroll`,
+          m.scrollWidth <= m.clientWidth && m.bodyScrollWidth <= m.clientWidth,
+          `scrollWidth=${m.scrollWidth} body=${m.bodyScrollWidth} clientWidth=${m.clientWidth}`);
+        check(`${tag}: tab row on one line`, m.tabCount === 4 && m.tabRows === 1,
+          `${m.tabCount} tabs on ${m.tabRows} row(s)`);
+        check(`${tag}: header on one row`, m.topbarRows === 1, `${m.topbarRows} rows, ${Math.round(m.topbarHeight)} px`);
+        if (vp.phone) {
+          check(`${tag}: map uses >= 60% of the viewport height`, m.mapShare >= 0.6,
+            `${(m.mapShare * 100).toFixed(1)}%`);
+        } else {
+          check(`${tag}: sidebar sits beside the map`, m.sidebarBeside);
+          check(`${tag}: map uses >= 60% of the viewport height`, m.mapShare >= 0.6,
+            `${(m.mapShare * 100).toFixed(1)}%`);
+        }
+      }
+    }
+
+    try {
+      await run();
+    } catch (err) {
+      check("layout test ran", false, String(err && err.stack || err));
+    }
+    document.getElementById("results").textContent = lines.join("\n");
+    document.body.dataset.test = failures ? "fail" : "pass";
+  </script>
+</body>
+</html>

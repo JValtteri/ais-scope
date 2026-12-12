@@ -621,10 +621,13 @@ The runnable app implements a simpler version of the design above:
   are aborted, queued seeks replace one another, and a caller's promise settles
   only after its own snapshot is applied. This keeps playback inside the API
   rate limit and prevents stale frames.
-- `internal/store/store.go` materialises the newest fix per MMSI for a requested
-  bucket in bounded, lazily created SQLite tables. Later buckets overlay new
-  fixes onto the nearest earlier bucket; writes invalidate all buckets. Sixteen
-  buckets are kept LRU. Current-time lookups still use `latest_position`.
+- `internal/traffic` keeps an in-memory replay index: every recorded fix
+  (RAM-only or persisted, seeded from disk on start) in compact per-MMSI
+  column series (`compact.go`, 23 bytes per fix). A historical bucket is a
+  binary search per vessel, with no SQLite write; vessel metadata comes from a
+  small cache that ingest invalidates. The index is capped at 32 MiB; when
+  trimmed, times before its horizon fall back to a read-only per-MMSI `MAX`
+  query in `internal/store`. Current-time lookups still use `latest_position`.
 
 ## 7. Frontend architecture
 
@@ -667,7 +670,7 @@ state ──▶ syncScene() ──▶ MapRenderer.setScene() ──▶ two Canva
   feature. The sidebar reconciles `<li>` rows by MMSI instead of rebuilding up
   to 1,000 rows per tick.
 - **Backend contract** stays small: the existing read endpoints and gzip/caching
-  are sufficient. Historical `t` lookups use the bounded as-of snapshot tables
+  are sufficient. Historical `t` lookups use the in-memory replay index
   described in §6.5; rendering work stays in the browser.
 
 The React/TanStack/deck.gl structure below is the **longer-term production
@@ -718,14 +721,14 @@ playback store (clock, speed) ───────────┘  (Zustand sel
 | Track payload | ≤ 2 MB / viewport | max points, Arrow for large |
 | Anomaly list query | p95 < 300 ms | composite indexes, cursor |
 | Vessel detail query | p95 < 200 ms | mmsi/time index, limit |
-| Replay bucket lookup (local SQLite) | < 20 ms average, bucket must not rebuild | `TestReplaySnapshotLookupBudget`; `make bench` reports cached vs cold |
+| Replay bucket lookup | ≤ 2 ms average per distinct bucket on x86, no database writes | `TestPlaybackDistinctBucketsBudget`; `make bench` |
 | 5,000-fix geometry reuse (browser) | one build + < 50 ms for 50 cached reads | `web/geometry-cache.test.html` in `make test-frontend` |
 | Detector batch (24 h) | < 10 min | per-vessel parallelism, Go worker, H3 candidate buckets |
 | Backfill (1 day DMA) | < 30 min | Parquet, COPY, parallel files |
 | DB size at 90 days | 150–500 GB; budget 1 TB NVMe | compression, aggregates, 20–30% free headroom |
 
 The two replay/geometry guards above run in `make test` and `make test-frontend`;
-`make bench` reports cached and cold numbers locally. The wider p95 targets in
+`make bench` reports the per-bucket playback cost locally. The wider p95 targets in
 this table remain design targets: this repository does not yet run k6 benchmarks
 in CI.
 

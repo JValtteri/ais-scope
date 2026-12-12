@@ -41,6 +41,8 @@ type Server struct {
 	rate    *rateLimiter
 	heavy   chan struct{}
 	cache   *responseCache
+
+	healthCache healthCache
 }
 
 type Option func(*Server)
@@ -82,13 +84,15 @@ func New(st *store.Store, webDir string, opts ...Option) *Server {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", s.health)
+	mux.HandleFunc("GET /api/v1/health", s.cachedHealth)
 	mux.HandleFunc("GET /api/v1/detectors", s.cached(s.detectors))
 	mux.HandleFunc("GET /api/v1/vessels", s.cached(s.heavyOnly(s.vessels)))
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}", s.cached(s.vessel))
 	mux.HandleFunc("GET /api/v1/vessels/{mmsi}/track", s.cached(s.heavyOnly(s.track)))
 	mux.HandleFunc("GET /api/v1/anomalies", s.cached(s.heavyOnly(s.anomalies)))
 	mux.HandleFunc("GET /api/v1/map/flags", s.cached(s.heavyOnly(s.flags)))
+	mux.HandleFunc("GET /api/v1/replay/frames", s.cached(s.heavyOnly(s.replayFrames)))
+	mux.HandleFunc("GET /api/v1/replay/vessels", s.cached(s.heavyOnly(s.replayVessels)))
 	if s.webDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
 	}
@@ -359,6 +363,10 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		// The map draws flagged tracks at overview scale, so only incident
+		// windows are sent at full resolution; /track serves the full track.
+		total := len(fixes)
+		fixes = simplifyFlagTrack(fixes, incidentWindows(byMMSI[mmsi], flagIncidentWindow), flagTrackToleranceDeg)
 		points := make([][]any, 0, len(fixes))
 		for _, f := range fixes {
 			points = append(points, []any{round7(f.Lon), round7(f.Lat), f.EventTS.UnixMilli()})
@@ -405,7 +413,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			"ship_type":    vesselShipType(vessel),
 			"max_severity": maxSeverity, "anomalies": flags,
 			"incidents": incidentJSON, "incident_count": len(incidentJSON),
-			"points": points,
+			"points": points, "points_total": total,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

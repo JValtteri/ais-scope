@@ -4,7 +4,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-PORT="${PORT:-18191}"
+# A free port by default: with a fixed port, a concurrent run from another
+# worktree answered instead, and a page it lacked failed as a bare 404.
+PORT="${PORT:-$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
 TMP="$(mktemp -d /tmp/opencode/ais-scope-alignment.XXXXXX)"
 SERVER_PID=""
 
@@ -21,9 +23,14 @@ echo "==> serving web/ on 127.0.0.1:$PORT"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory web >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 
+# Probe a file only this checkout's test set has, and make sure the server
+# answering is the one we started.
 ready=0
 for _ in {1..50}; do
-  if curl -fsS "http://127.0.0.1:$PORT/renderer.js" >/dev/null 2>&1; then
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    break
+  fi
+  if curl -fsS "http://127.0.0.1:$PORT/replay-frames.test.html" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -49,7 +56,12 @@ run_browser_test() {
 
   if ! grep -q 'data-test="pass"' "$TMP/dom-$page.html"; then
     echo "$label failed" >&2
-    sed -n '/<pre id="results">/,/<\/pre>/p' "$TMP/dom-$page.html" >&2
+    if grep -q '<pre id="results">' "$TMP/dom-$page.html"; then
+      sed -n '/<pre id="results">/,/<\/pre>/p' "$TMP/dom-$page.html" >&2
+    else
+      echo "no results in the page dump (page not served, or Chromium exited early):" >&2
+      head -c 2000 "$TMP/dom-$page.html" >&2
+    fi
     tail -40 "$TMP/chromium-$page.log" >&2
     exit 1
   fi
@@ -58,7 +70,14 @@ run_browser_test() {
 run_browser_test renderer-alignment.test.html "renderer alignment checks"
 run_browser_test timeline.test.html "replay timeline checks"
 run_browser_test vessel-loader.test.html "replay snapshot loader checks"
+run_browser_test replay-frames.test.html "batched replay frame and interpolation checks"
 run_browser_test geometry-cache.test.html "projected geometry cache checks"
 run_browser_test loading-status.test.html "loading and throttle indicator checks"
+run_browser_test incident-priority.test.html "incident priority, ranking and vessel order checks"
+run_browser_test map-clarity.test.html "jump stub and incident cluster checks"
+run_browser_test url-state.test.html "URL hash state checks"
+# Loads index.html with a stubbed API at 1440x900 and 390x844: no horizontal
+# page scroll, one-row tabs and header, map >= 60 % of the viewport height.
+run_browser_test layout.test.html "desktop and phone layout checks"
 
-echo "OK: alignment, hit testing, track-section rendering, replay timeline/loader, geometry-cache and loading-status checks passed"
+echo "OK: alignment, hit testing, track-section rendering, replay timeline/loader/frames, geometry-cache, loading-status, incident-priority, vessel-order, map-clarity and layout checks passed"

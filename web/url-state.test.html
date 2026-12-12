@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AIS Scope URL hash state test</title>
+</head>
+<body data-test="running">
+  <pre id="results">running</pre>
+  <script type="module">
+    import { formatHash, parseHash } from "./url-state.js";
+    const lines = [];
+    let failures = 0;
+    function assert(c, m) { if (!c) throw new Error(m); }
+    function check(name, fn) {
+      try { fn(); lines.push(`PASS ${name}`); } catch (err) { failures++; lines.push(`FAIL ${name}: ${err.message}`); }
+      document.getElementById("results").textContent = lines.join("\n");
+    }
+
+    check("round trip", () => {
+      const t = Date.parse("2026-03-01T12:00:00Z");
+      const hash = formatHash({ t, mmsi: 230123000, view: { lat: 59.5, lon: 24.8, zoom: 3.2 } });
+      assert(hash === "#t=2026-03-01T12:00:00.000Z&mmsi=230123000&lat=59.5000&lon=24.8000&z=3.20", hash);
+      const p = parseHash(hash);
+      assert(p.t === t && p.mmsi === 230123000, "t/mmsi");
+      assert(p.view.lat === 59.5 && p.view.lon === 24.8 && p.view.zoom === 3.2, "view");
+    });
+    check("epoch milliseconds are accepted", () => {
+      assert(parseHash("#t=1772366400000").t === 1772366400000, "ms");
+    });
+    check("empty and missing keys", () => {
+      assert(formatHash({}) === "" && formatHash() === "", "empty hash");
+      const p = parseHash("");
+      assert(p.t === null && p.mmsi === null && p.view === null, "defaults");
+      assert(parseHash("#mmsi=5").view === null, "partial view");
+    });
+    check("bad values are ignored", () => {
+      const p = parseHash("#t=yesterday&mmsi=abc&lat=99&lon=1&z=2&x=1");
+      assert(p.t === null && p.mmsi === null && p.view === null, JSON.stringify(p));
+      assert(parseHash("#lat=1&lon=2&z=0").view === null, "zero zoom");
+      assert(parseHash("#lat=&lon=2&z=1").view === null, "empty lat");
+    });
+
+    document.body.dataset.test = failures ? "fail" : "pass";
+    document.getElementById("results").textContent = lines.join("\n") + `\n${failures ? "FAILED" : "OK"}`;
+  </script>
+</body>
+</html>
