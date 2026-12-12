@@ -415,7 +415,8 @@ reference DB is about 9 s.
   depart, closing 0.1 kn) is gone in both modes. On the reference DB all 13
   collisions are "unknown" (stored fixes too sparse), so this rule alone
   removes none of them.
-- **Rendezvous vs interdiction: done.** `encounter-v0.2`. Only the close
+- **Rendezvous vs interdiction: done.** `encounter-v0.2` (v0.3 only changes
+  the dedupe to per-pair interval overlap, ticket 01). Only the close
   phase (≤ 100 m, both < 5 kn, ≥ 15 min) must be slow; the departure
   before the 500 m / 45 min separation may be at any speed (v0.1's
   "below 5 kn until 500 m apart" was the blocker for both fixtures).

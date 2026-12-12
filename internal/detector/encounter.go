@@ -12,7 +12,7 @@ import (
 
 const (
 	EncounterDetector = "encounter"
-	EncounterVersion  = "encounter-v0.2"
+	EncounterVersion  = "encounter-v0.3"
 	EncounterCode     = "ENCOUNTER"
 )
 
@@ -70,17 +70,14 @@ func DefaultEncounterConfig() EncounterConfig {
 	}
 }
 
-type encounterID struct {
-	pair       [2]int64
-	closeStart int64 // rounded to a minute so resampling does not re-emit
-}
-
 // Encounter is the cross-vessel detector for low-speed meetings that are not
 // collisions. It keeps just enough state to emit one finding per encounter and
 // to remember CPA times of collisions that must suppress an encounter.
 type Encounter struct {
-	cfg           EncounterConfig
-	emitted       map[encounterID]bool
+	cfg EncounterConfig
+	// emitted holds, per pair, when each emitted encounter ended (the end
+	// of the separation that closed it).
+	emitted       map[[2]int64][]time.Time
 	collisionCPAs map[[2]int64][]time.Time
 }
 
@@ -130,7 +127,7 @@ func NewEncounter(cfg EncounterConfig) *Encounter {
 	}
 	return &Encounter{
 		cfg:           cfg,
-		emitted:       map[encounterID]bool{},
+		emitted:       map[[2]int64][]time.Time{},
 		collisionCPAs: map[[2]int64][]time.Time{},
 	}
 }
@@ -159,9 +156,17 @@ func (e *Encounter) EvaluateCandidates(tracks map[int64][]core.Fix, vessels map[
 // prune bounds the detector's memory. A day is far longer than the two-hour
 // encounter window, so dropping older ids cannot re-emit a live encounter.
 func (e *Encounter) prune(before time.Time) {
-	for id := range e.emitted {
-		if time.Unix(id.closeStart*60, 0).Before(before) {
-			delete(e.emitted, id)
+	for pair, ends := range e.emitted {
+		kept := ends[:0]
+		for _, end := range ends {
+			if !end.Before(before) {
+				kept = append(kept, end)
+			}
+		}
+		if len(kept) == 0 {
+			delete(e.emitted, pair)
+		} else {
+			e.emitted[pair] = kept
 		}
 	}
 	for pair, times := range e.collisionCPAs {
@@ -371,11 +376,16 @@ func (e *Encounter) maybeFinding(pair [2]int64, samples []encounterSample, close
 			return nil
 		}
 	}
-	id := encounterID{pair: pair, closeStart: startedAt.Unix() / 60}
-	if e.emitted[id] {
-		return nil
+	// Live, the pair window trails the newest fix, so a long close phase
+	// loses its first samples poll by poll and startedAt moves forward. An
+	// encounter already emitted for the pair that has not ended before this
+	// one starts is the same meeting.
+	for _, end := range e.emitted[pair] {
+		if !end.Before(startedAt) {
+			return nil
+		}
 	}
-	e.emitted[id] = true
+	e.emitted[pair] = append(e.emitted[pair], endedAt)
 
 	// Live, the finding ends on the newest sample so the buffer keeps it on
 	// the fix that carried it. Over a whole history the newest sample can be
