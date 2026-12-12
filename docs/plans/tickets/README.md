@@ -6,7 +6,7 @@ resumes" first: never run `reevaluate` on `data/ais-scope.db`; work on a copy.
 | # | Ticket | Area | Depends on | Priority | Status |
 |---|---|---|---|---|---|
 | 01 | [Live ENCOUNTER re-fires every poll](01-encounter-refire.md) | `internal/detector/encounter.go` | — | **high** (bug, live) | done |
-| 02 | [Stale findings pin the DB at its cap on the Pi](02-db-cap-stale-findings.md) | `internal/store` | — | **high** (Pi keeps only ~11 h of traffic) | open |
+| 02 | [Stale findings pin the DB at its cap on the Pi](02-db-cap-stale-findings.md) | `internal/store` | — | **high** (Pi keeps only ~11 h of traffic) | done |
 | 03 | [Regional interference zones in `/map/flags` and UI](03-regional-zones.md) | `internal/api/flags*`, `web/` | — | medium | open |
 | 04 | [Correlated-jumps decision + reseed heading skip](04-correlated-jumps-and-reseed.md) | `internal/detector` | — | medium | open |
 | 05 | [Step 6 docs and dry-run diff](05-step6-docs-dryrun.md) | `docs/` | 03, 04 | medium | open |

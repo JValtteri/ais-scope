@@ -122,6 +122,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	share := 0.0
+	if stats.Positions > 0 {
+		share = min(1, float64(stats.FlaggedPositions)/float64(stats.Positions))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"source":       ais.SourceName,
@@ -141,6 +145,12 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			"max_db_bytes":            stats.MaxDBBytes,
 			"retention_hours":         stats.RetentionH,
 			"flagged_retention_hours": stats.FlaggedRetentionH,
+			// Flagged counts and the horizon are as of the last prune. The
+			// byte figure assumes flagged rows are average-sized.
+			"flagged_positions":       stats.FlaggedPositions,
+			"flagged_position_share":  share,
+			"flagged_db_bytes_est":    int64(share * float64(stats.DBBytes)),
+			"unflagged_horizon_hours": stats.UnflaggedHorizonH,
 			"first_fix":               nullTime(stats.FirstFix),
 			"last_fix":                nullTime(stats.LastFix),
 		},
