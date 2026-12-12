@@ -1,5 +1,7 @@
 # 02 — Stale findings pin the DB at its cap on the Pi
 
+**Status: done** — under cap pressure flagged history may reach at most 4× as far back as unflagged (old low-severity findings go first, then flagged positions past that horizon); `/health` reports the flagged share and unflagged horizon; the README holds the production-DB procedure, which has not been run on the Pi.
+
 **Evidence (Pi, 2026-12-12):** `db_bytes` is 104.5 MB against a 104.9 MB
 cap. The oldest position is from 09:40 UTC today, even though retention is
 96 h. There are 13,285 stored findings, mostly from rule versions that have
