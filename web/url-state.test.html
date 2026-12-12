@@ -40,6 +40,18 @@
       assert(parseHash("#lat=&lon=2&z=1").view === null, "empty lat");
     });
 
+    check("playback speed round trips and bad speeds are ignored", () => {
+      const hash = formatHash({ mmsi: 5, speed: 2 });
+      assert(hash === "#mmsi=5&speed=2", hash);
+      assert(parseHash(hash).speed === 2, "speed 2");
+      assert(parseHash("#speed=0.25").speed === 0.25, "quarter speed");
+      assert(formatHash({ speed: 1 }) === "", "speed 1 is the default and is omitted");
+      assert(parseHash("").speed === null, "missing speed");
+      for (const bad of ["fast", "0", "-2", "", "Infinity"]) {
+        assert(parseHash(`#speed=${bad}`).speed === null, `speed=${bad}`);
+      }
+    });
+
     document.body.dataset.test = failures ? "fail" : "pass";
     document.getElementById("results").textContent = lines.join("\n") + `\n${failures ? "FAILED" : "OK"}`;
   </script>

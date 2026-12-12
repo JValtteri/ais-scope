@@ -22,7 +22,7 @@ for row in db.execute("""select code, count(*), count(distinct mmsi), count(dist
 
 print("\n== jump destinations shared by >=3 MMSIs (2 km clusters)")
 jumps = []
-for mmsi, ev in db.execute("select mmsi, evidence from anomaly where code in ('TELEPORT','POSITION_OUTLIER')"):
+for mmsi, ev in db.execute("select mmsi, evidence from anomaly where code in ('TELEPORT','POSITION_OUTLIER','INTERFERENCE_EPISODE')"):
     e = json.loads(ev)
     if "to_lat" in e and e.get("distance_m", 0) > 100_000:
         jumps.append((mmsi, e["from_lat"], e["from_lon"], e["to_lat"], e["to_lon"]))

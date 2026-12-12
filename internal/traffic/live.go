@@ -52,6 +52,19 @@ func (b *Buffer) liveFindingsLocked(f core.Fix, batchFindings []core.Anomaly) []
 			found = append(found, a)
 		}
 	}
+	// One finding per stop: an ANCHOR_DROP decided after the vessel's
+	// SPEED_DROP for the same stop was emitted supersedes it. The Set already
+	// drops a SPEED_DROP decided after the ANCHOR_DROP.
+	for _, a := range found {
+		switch a.Code {
+		case "SPEED_DROP":
+			b.hires.rememberStop(a, oldest)
+		case detector.AnchorDropCode:
+			for _, old := range b.hires.supersededStops(a, oldest) {
+				b.retractAnomalyLocked(old)
+			}
+		}
+	}
 	return found
 }
 
@@ -76,9 +89,19 @@ func (b *Buffer) seedLocked(metadata map[int64]core.Vessel) {
 			source = tr.source
 		}
 		window := t.decode(mmsi, 0, t.fixes.Len(), source, 0)
+		// The heading statistic skips spoofed fixes, as liveFindingsLocked
+		// does; hires.seed could not tell them apart yet.
+		for _, f := range window {
+			if !b.interference.Spoofed(mmsi, f.EventTS) {
+				t.heading.Add(f)
+			}
+		}
 		for _, a := range b.evaluateLocked(window) {
 			if detector.DecidedLate(a) {
 				b.hires.acceptLate(mmsi, a, window[0].EventTS)
+			}
+			if a.Code == "SPEED_DROP" {
+				b.hires.rememberStop(a, window[0].EventTS)
 			}
 		}
 		if last := window[len(window)-1].EventTS; last.After(newest) {

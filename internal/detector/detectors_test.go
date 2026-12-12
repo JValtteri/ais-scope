@@ -326,46 +326,6 @@ func TestIMOConflictAcrossVessels(t *testing.T) {
 	}
 }
 
-func teleportEvent(mmsi int64, offsetS float64, fromLat, fromLon, toLat, toLon float64) TeleportEvent {
-	return TeleportEvent{
-		MMSI: mmsi, StartedAt: t0.Add(time.Duration(offsetS) * time.Second),
-		EndedAt: t0.Add(time.Duration(offsetS+10) * time.Second),
-		FromLat: fromLat, FromLon: fromLon, ToLat: toLat, ToLon: toLon, Severity: 0.8,
-	}
-}
-
-func TestCorrelatedJumpsNeedThreeVessels(t *testing.T) {
-	d := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig())
-	events := []TeleportEvent{
-		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
-		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
-		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
-	}
-	dets := d.Evaluate(events)
-	a := wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
-	if a.Severity < 0.85 || evidence(t, a)["vessel_count"] != float64(3) {
-		t.Fatalf("cluster finding = %+v", a)
-	}
-	if len(d.Evaluate(events[:2])) != 0 {
-		t.Fatal("two vessels must not form a cluster")
-	}
-}
-
-func TestCorrelatedJumpsFromTeleportAnomalies(t *testing.T) {
-	anomalies := []core.Anomaly{}
-	for i, mmsi := range []int64{1, 2, 3} {
-		tr := []core.Fix{
-			fix(0, 59, 24, withMMSI(mmsi)),
-			fix(10, 59.1, 24.001, withMMSI(mmsi)),
-		}
-		tr[0].EventTS = t0.Add(time.Duration(i) * time.Second)
-		tr[1].EventTS = t0.Add(time.Duration(i+10) * time.Second)
-		anomalies = append(anomalies, NewTeleport(DefaultTeleportConfig()).Evaluate(tr)...)
-	}
-	dets := NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).EvaluateAnomalies(anomalies)
-	wantCode(t, dets, "CORRELATED_POSITION_JUMPS")
-}
-
 func closePair() ([]core.Fix, []core.Fix) {
 	a := []core.Fix{
 		fix(0, 59.0000, 20.0000, withMMSI(230000001), withSOG(12), withCOG(90), withHDG(90)),
@@ -693,11 +653,6 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 		fix(60, 40, -3), fix(90, 40.001, -3.001),
 	}
 	a, b := closePair()
-	events := []TeleportEvent{
-		teleportEvent(1, 0, 59, 24, 59.1, 24.0),
-		teleportEvent(2, 60, 59.0001, 24.0001, 59.1001, 24.0001),
-		teleportEvent(3, 120, 59.0002, 24.0002, 59.1002, 24.0002),
-	}
 	cases := []struct {
 		name  string
 		found []core.Anomaly
@@ -709,7 +664,6 @@ func TestFindingsCarryTriggerPosition(t *testing.T) {
 		{"land", NewLand(DefaultLandConfig(), PolygonMask{squareIsland()}).Evaluate(landTrack), "LAND_CROSSING", ""},
 		{"identity", NewIdentity(DefaultIdentityConfig()).Evaluate(simultaneous), "MMSI_SIMULTANEOUS_POSITIONS", ""},
 		{"collision", NewSuspectedCollision(DefaultCollisionConfig()).EvaluatePair(a, b, Covered, NoPort), "SUSPECTED_COLLISION", "cpa_lat"},
-		{"correlated", NewCorrelatedJumps(DefaultCorrelatedJumpsConfig()).Evaluate(events), "CORRELATED_POSITION_JUMPS", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

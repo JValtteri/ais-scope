@@ -28,8 +28,8 @@ type Band struct {
 // Catalog returns every documented anomaly category. Status reflects which
 // detectors are wired into the default per-vessel detector set; thresholds
 // mirror the defaults in the detector implementations so the UI cannot drift
-// from the code. Pair and area detectors (identity conflicts, correlated
-// jumps, suspected collisions, encounters) are available through the detector
+// from the code. Pair and area detectors (identity conflicts, suspected
+// collisions, encounters) are available through the detector
 // package's cross-vessel APIs.
 func Catalog() []Category {
 	cfg := DefaultTeleportConfig()
@@ -37,6 +37,7 @@ func Catalog() []Category {
 	adCfg := DefaultAnchorDropConfig()
 	ssCfg := DefaultSideslipConfig()
 	landCfg := CoarseLandConfig()
+	ifCfg := DefaultInterferenceConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -51,6 +52,21 @@ func Catalog() []Category {
 				{"Outlier return window", "≤ 30 min"},
 				{"Outlier return", "jump > " + num(cfg.MinDistanceM) + " m and next fix within " + num(2*cfg.MinDistanceM) + " m"},
 				{"Full-product target", "≥ 2 km; > max(50 kn, type max + 20 kn); gap ≥ 2 s"},
+			},
+		},
+		{
+			ID:      InterferenceDetector,
+			Name:    "Position interference (once per transit)",
+			Codes:   []string{"INTERFERENCE_EPISODE", "INTERFERENCE_ZONE"},
+			Status:  "active",
+			Summary: "Tracks each vessel's last plausible position. A jump away from it opens an interference episode: the vessel gets one finding for the whole episode, and its spoofed positions and speeds are kept out of every other rule. Places where several vessels jump to are reported once as a regional interference zone.",
+			Thresholds: []Threshold{
+				{"Opening jump", "≥ " + num(ifCfg.JumpMinM) + " m at ≥ " + num(ifCfg.JumpMinKn) + " kn from the last plausible fix"},
+				{"Plausible fix", "reachable at " + num(ifCfg.SpeedFactor) + " × SOG (≤ " + num(ifCfg.MaxSOGKn) + " kn) + " + num(ifCfg.MarginKn) + " kn, not in a zone or far inland"},
+				{"Episode ends", "≥ " + num(ifCfg.QuietClose.Minutes()) + " min plausible and ≥ " + num(ifCfg.LeaveM/1000) + " km from every interfered place; or " + num(ifCfg.SilenceClose.Hours()) + " h silent; or " + num(ifCfg.MaxEpisode.Hours()) + " h"},
+				{"Decided", num(ifCfg.DecideAfter.Minutes()) + " min after the episode opens, or when it ends"},
+				{"Episode code", "INTERFERENCE_EPISODE for a jump and return, ≥ 2 jumps, a zone or far inland; else TELEPORT (track kept) or POSITION_OUTLIER (one bad fix)"},
+				{"Zone", "jump ends of ≥ " + num(float64(ifCfg.ZoneMinVessels)) + " vessels within " + num(ifCfg.ZoneRadiusM/1000) + " km in " + num(ifCfg.ZoneWindow.Hours()) + " h, or of ≥ " + num(float64(ifCfg.ZoneInlandVessels)) + " vessels ≥ " + num(ifCfg.InlandM/1000) + " km inland"},
 			},
 		},
 		{
@@ -154,19 +170,6 @@ func Catalog() []Category {
 				{"Dimensions", "> 20% change mid-voyage"},
 				{"Static changes", "name/callsign/type change without a long gap or port call"},
 				{"Identifiers", "invalid IMO checksum or MID/flag mismatch"},
-			},
-		},
-		{
-			ID:      "correlated_jumps",
-			Name:    "Correlated position jumps",
-			Codes:   []string{"CORRELATED_POSITION_JUMPS"},
-			Status:  "active",
-			Summary: "Detects an area-level pattern where multiple vessels jump between the same source and target areas, which may indicate GNSS interference.",
-			Thresholds: []Threshold{
-				{"Window", "30 min of teleport events"},
-				{"Source cluster", "DBSCAN radius 10 km, ≥ 3 samples"},
-				{"Target cluster", "DBSCAN radius 100 m"},
-				{"Vessels", "≥ 3 distinct MMSIs"},
 			},
 		},
 		{

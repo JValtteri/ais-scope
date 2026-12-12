@@ -18,7 +18,7 @@
   --water-stroke: #3f7892;
   --water-label: #6ea3bd;
   /* Evidence-line colours: unobserved/deviated gaps and teleports. */
-  --gap-line: #4b4bef;
+  --gap-line: #5a7aff; /* 3.4:1 on --water-fill */
   --teleport-line: #7d7def;
   /* Ship-type colours are shared by markers, filters and the legend. */
   --type-cargo: #63c7d6;

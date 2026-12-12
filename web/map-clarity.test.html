@@ -31,7 +31,8 @@
 
   <script type="module">
     import {
-      clusterLevel, clusterMarkers, jumpStub, jumpThreshold, levelScale, splitJumps,
+      clusterLevel, clusterMarkers, inZone, jumpStub, jumpThreshold, levelScale, projectZones,
+      splitJumps, zoneLabel,
     } from "./map-clarity.js";
     import { MapRenderer } from "./renderer.js";
 
@@ -147,6 +148,45 @@
       assert(elapsed < 50, `took ${elapsed.toFixed(1)}ms`);
     });
 
+    // --- regional interference zones -------------------------------------
+
+    const sink = {
+      code: "INTERFERENCE_ZONE", lat: 57.68, lon: 32.53, radius_m: 1500, vessel_count: 36,
+      started_at: "2026-03-01T09:00:00Z", ended_at: "2026-03-01T11:30:00Z",
+    };
+    // 100 projected units per degree of longitude and of latitude.
+    const linear = (lon, lat) => ({ x: lon * 100, y: (60 - lat) * 100 });
+
+    check("projectZones places a zone at its centre with its radius in map units", () => {
+      const [zone] = projectZones([sink], linear);
+      assert(zone.kind === "zone", `kind ${zone.kind}`);
+      assert(close(zone.x, 3253, 1e-6) && close(zone.y, 232, 1e-6), `centre ${zone.x},${zone.y}`);
+      // 1500 m is 0.01347 degrees of latitude.
+      assert(close(zone.r, 1.3475, 1e-3), `r ${zone.r}`);
+      assert(zone.count === 36 && zone.zone === sink, "count or source lost");
+    });
+
+    check("projectZones skips zones without a usable centre", () => {
+      const zones = projectZones([sink, { code: "INTERFERENCE_ZONE", lat: null, lon: 1 }, null], linear);
+      assert(zones.length === 1, `got ${zones.length}`);
+    });
+
+    check("zoneLabel gives the vessel count and the UTC time span", () => {
+      assert(zoneLabel(sink) === "Interference zone · 36 vessels · 1 Mar 09:00–11:30 UTC",
+        zoneLabel(sink));
+      const twoDays = { ...sink, vessel_count: 1, ended_at: "2026-03-02T01:05:00Z" };
+      assert(zoneLabel(twoDays) === "Interference zone · 1 vessel · 1 Mar 09:00 – 2 Mar 01:05 UTC",
+        zoneLabel(twoDays));
+    });
+
+    check("inZone matches points within the zone's 2 km catchment only", () => {
+      const zones = projectZones([sink], linear);
+      // 2 km is 1.797 units north-south; the radius itself is 1.35.
+      assert(inZone(zones, { x: 3253, y: 232 + 1.7 }), "point 1.9 km away not matched");
+      assert(!inZone(zones, { x: 3253, y: 232 + 2.0 }), "point 2.2 km away matched");
+      assert(!inZone([], { x: 3253, y: 232 }), "empty zone list matched");
+    });
+
     // --- renderer integration ------------------------------------------
 
     const renderer = new MapRenderer({
@@ -208,6 +248,53 @@
       const layout = renderer.flaggedLayout;
       renderer.setScene({ ...base, flaggedTracks: tracks, incidents: [], vessels: [] });
       assert(renderer.flaggedLayout === layout, "layout rebuilt on a vessel-only change");
+    });
+
+    // Projected zone at the jump destination: 2 units of catchment.
+    const sinkZone = projectZones([{ ...sink, lat: 150, lon: 350 }], (x, y) => ({ x, y }))[0];
+    sinkZone.x = 350; sinkZone.y = 150; sinkZone.r = 1; sinkZone.catchR = 2;
+
+    check("a regional zone is drawn as a circle and picks with its count and time span", () => {
+      renderer.setView({ x: 0, y: 0, w: 400, h: 300 });
+      renderer.setScene({ ...base, flaggedTracks: [], incidents: [], zones: [sinkZone] });
+      renderer.draw();
+      const t = renderer.transform();
+      const c = renderer.toScreen(sinkZone, t);
+      // A 1-unit zone is still drawn at a visible minimum size.
+      assert(pixel(c.x + 9, c.y)[3] > 0, "zone circle not painted");
+      const pick = renderer.pick(...client(352, 150));
+      assert(pick && pick.kind === "zone", `picked ${pick?.kind}`);
+      assert(/36 vessels · 1 Mar 09:00–11:30 UTC/.test(pick.label), pick?.label);
+    });
+
+    check("jumps into or out of a zone leave no ring or stub stacked on it", () => {
+      const t = renderer.transform();
+      const c = renderer.toScreen(sinkZone, t);
+      const probes = [[c.x - 3.4, c.y], [c.x + 8, c.y], [c.x + 12, c.y]];
+      renderer.setScene({ ...base, flaggedTracks: [], incidents: [], zones: [sinkZone] });
+      renderer.draw();
+      const alone = probes.map(([x, y]) => [...pixel(x, y)].join(","));
+      // Out to the sink and back again: a ring and a stub on the zone.
+      const backAndForth = {
+        ...jumpTrack, mmsi: "spoofed",
+        points: [{ x: 40, y: 150 }, { x: 45, y: 150 }, { x: 350, y: 150 },
+          { x: 60, y: 150 }, { x: 65, y: 150 }],
+      };
+      renderer.setScene({ ...base, flaggedTracks: [backAndForth], incidents: [], zones: [sinkZone] });
+      renderer.draw();
+      const withJumps = probes.map(([x, y]) => [...pixel(x, y)].join(","));
+      assert(withJumps.join(";") === alone.join(";"), `zone pixels changed: ${withJumps} vs ${alone}`);
+      // The stub at the origin outside the zone is still drawn.
+      const origin = renderer.toScreen({ x: 45, y: 150 }, t);
+      assert(pixel(origin.x + 8, origin.y)[3] > 0, "origin stub missing");
+    });
+
+    check("without zones the jump ring is drawn as before", () => {
+      renderer.setScene({ ...base, flaggedTracks: [jumpTrack], incidents: [], zones: [] });
+      renderer.draw();
+      const t = renderer.transform();
+      const dest = renderer.toScreen({ x: 350, y: 150 }, t);
+      assert(pixel(dest.x - 3.4, dest.y)[3] > 0, "destination ring missing");
     });
 
     const incidents = [

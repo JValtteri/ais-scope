@@ -61,6 +61,12 @@ type lateKey struct {
 	start, end int64
 }
 
+// stopKey is the store key of an emitted SPEED_DROP, less its MMSI and code.
+type stopKey struct {
+	version    string
+	start, end int64
+}
+
 type hiresTrack struct {
 	fixes   *Series
 	extra   []hiresExtra
@@ -68,6 +74,9 @@ type hiresTrack struct {
 	// late remembers findings decided after the fix they end on (A6), so
 	// each is emitted once.
 	late []lateKey
+	// stops remembers the SPEED_DROPs emitted from this ring, which a later
+	// ANCHOR_DROP for the same stop supersedes (detector.Supersedes).
+	stops []stopKey
 	// evidenceUntil is the Unix-ms end of the evidence window this vessel
 	// is in: raw fixes up to it are written to the store as they arrive.
 	evidenceUntil int64
@@ -104,7 +113,7 @@ func (h *hiresStore) class(mmsi int64) detector.VesselClass { return h.classes[m
 
 func (t *hiresTrack) footprint() int64 {
 	n := int64(hiresTrackOverhead) + t.fixes.Bytes() + int64(cap(t.extra))*hiresExtraBytes +
-		int64(cap(t.late))*hiresLateKeyBytes
+		int64(cap(t.late)+cap(t.stops))*hiresLateKeyBytes
 	if t.heading != nil {
 		n += detector.HeadingStatsBytes
 	}
@@ -184,14 +193,17 @@ func (t *hiresTrack) resize(keep, capacity int) {
 	t.fixes, t.extra = s, extra
 }
 
-// seed fills a vessel's ring from stored history after a restart.
+// seed fills a vessel's ring from stored history after a restart. It leaves
+// the heading-offset statistic empty: which fixes were spoofed is only known
+// once the interference tracker has replayed every ring, so
+// Buffer.seedLocked fills it afterwards.
 func (h *hiresStore) seed(mmsi int64, fixes []core.Fix) {
 	start := len(fixes) - detector.LiveWindowFixes
 	if start < 0 {
 		start = 0
 	}
 	for _, f := range fixes[start:] {
-		h.add(f, true)
+		h.add(f, false)
 	}
 	if t := h.tracks[mmsi]; t != nil {
 		// Everything seeded came from the store.
@@ -253,6 +265,59 @@ func (h *hiresStore) markPersisted(fixes []core.Fix) {
 	}
 }
 
+// rememberStop records an emitted SPEED_DROP and forgets the ones ending
+// before oldest: an ANCHOR_DROP starts inside the window, so it can no longer
+// overlap them.
+func (h *hiresStore) rememberStop(a core.Anomaly, oldest time.Time) {
+	t := h.track(a.MMSI)
+	before := t.fixes.Len()
+	defer h.update(t, before)
+	t.stops = pruneStops(t.stops, oldest)
+	key := stopKey{version: a.DetectorVersion, start: a.StartedAt.UnixMilli(), end: a.EndedAt.UnixMilli()}
+	for _, k := range t.stops {
+		if k == key {
+			return
+		}
+	}
+	t.stops = append(t.stops, key)
+}
+
+// supersededStops removes and returns the remembered SPEED_DROPs that a
+// supersedes, as keys for retracting them.
+func (h *hiresStore) supersededStops(a core.Anomaly, oldest time.Time) []core.Anomaly {
+	t := h.tracks[a.MMSI]
+	if t == nil || len(t.stops) == 0 {
+		return nil
+	}
+	before := t.fixes.Len()
+	defer h.update(t, before)
+	t.stops = pruneStops(t.stops, oldest)
+	var out []core.Anomaly
+	kept := t.stops[:0]
+	for _, k := range t.stops {
+		b := core.Anomaly{MMSI: a.MMSI, Code: "SPEED_DROP", DetectorVersion: k.version,
+			StartedAt: time.UnixMilli(k.start).UTC(), EndedAt: time.UnixMilli(k.end).UTC()}
+		if detector.Supersedes(a, b) {
+			out = append(out, b)
+		} else {
+			kept = append(kept, k)
+		}
+	}
+	t.stops = kept
+	return out
+}
+
+func pruneStops(stops []stopKey, oldest time.Time) []stopKey {
+	cut := oldest.UnixMilli()
+	kept := stops[:0]
+	for _, k := range stops {
+		if k.end >= cut {
+			kept = append(kept, k)
+		}
+	}
+	return kept
+}
+
 // acceptLate reports whether a late-decided finding is new for this vessel
 // and remembers it. Keys whose end is older than oldest can no longer be
 // produced by a window starting at oldest and are forgotten.
@@ -279,8 +344,7 @@ func (h *hiresStore) acceptLate(mmsi int64, a core.Anomaly, oldest time.Time) bo
 }
 
 // fleet builds the batch stage's input. Every vessel gets its newest
-// LiveShortFixes fixes (the collision window is 10 min, correlated jumps
-// 30 min); vessels that came within ~1 km of another vessel during the last
+// LiveShortFixes fixes (the collision window is 10 min); vessels that came within ~1 km of another vessel during the last
 // LivePairSpan get that whole span, which the encounter detector needs.
 // Decoding every ring in full would allocate ~150 MB per poll at 5,000
 // vessels; the prefilter keeps it to the handful of close pairs.

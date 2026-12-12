@@ -27,8 +27,9 @@ raw fixes
   → identity epochs / static changes
   → segment (split on gaps, identity changes, long port stays)
   → build context (fixes, segments, coverage, ports, land, config)
-  → per-vessel detectors
-  → optional cross-vessel stage (suspected collision pairs, correlated jumps)
+  → interference tracker (every fix, in time order; marks spoofed fixes, §5.1a)
+  → per-vessel detectors (spoofed fixes excluded)
+  → optional cross-vessel stage (suspected collision pairs, encounters)
   → score + confidence
   → store anomaly events
   → group per vessel/window for the list API
@@ -202,6 +203,91 @@ severity = min(0.95, 0.40 + 0.55 × max(0, log10(r)))  # 1×→0.40, 3×→0.66,
 ```
 
 **UI summary:** "Position jump: 46.8 km in 10 s (implied 9,097 kn)."
+
+---
+
+### 5.1a `interference` — GNSS interference, once per transit
+
+**Question:** is this vessel's position being spoofed or jammed, and where
+are vessels being sent to?
+
+GNSS spoofing in the eastern Gulf of Finland makes a vessel's reported
+position jump, often to a shared "sink" far inland (57.68 N 32.53 E), and
+back, many times in one passage. Reported per jump, it buried every other
+finding. `interference-v0.1` (`internal/detector/interference.go`) is a
+stateful, causal tracker. It sees every fix once, in time order (ties by
+MMSI), **before** the other detectors. Live (`traffic.Buffer`) and
+`reevaluate` (`replay`) feed it in the same order, so they agree.
+
+**Episode rule (per vessel):**
+
+```
+plausible = the vessel's last fix not marked spoofed
+open episode on a fix f if:
+    d(plausible, f) ≥ 1 km and Δt ≤ 12 h and implied speed ≥ 200 kn  (the teleport rule)
+    or f is inside a known zone and d ≥ 1 km
+  episode start = plausible.ts (f.ts if plausible is older than 12 h)
+while open, f is spoofed unless:
+    d(plausible, f) ≤ 500 m + (1.5 × min(SOG, 40) + 5 kn) × Δt   (30 kn without SOG)
+    and f is not in a zone and not ≥ 20 km inland
+close when:
+    ≥ 1 h of plausible fixes since the last spoofed one and ≥ 20 km from every
+    place the vessel was interfered with (it left the area),
+    or 6 h without fixes, or 24 h after the start
+adoption: 5 mutually plausible spoofed fixes over ≥ 30 min, outside zones and
+not far inland, become the plausible track (a vessel first seen while spoofed
+is not locked out)
+```
+
+A vessel moored or anchored inside the area stays in one episode (up to the
+24 h limit, then a new one).
+
+**Exclusion:** spoofed fixes and their SOG are removed from the gap, speed,
+anchor-drop, sideslip, motion, land, collision and encounter inputs
+(`Set.Interference`, `Batch.Interference`); identity loses only the zone and
+inland ones. A gap that spoofed reports fill is not a gap.
+
+**Finding:** one per episode, decided 1 h after it opened (or when it
+closes, if sooner), carried by the vessel's fix at that time. Later jumps of
+the same episode add nothing. The code depends on what the episode turned
+out to be:
+
+| Episode | Code | Severity | Confidence |
+|---|---|---|---|
+| in a zone, far inland, ≥ 2 jumps, or out and back with ≥ 2 spoofed fixes | `INTERFERENCE_EPISODE` | 0.4 | 0.85 |
+| one bad fix, then back | `POSITION_OUTLIER` | 0.3 | 0.6 |
+| a jump to a new track the vessel keeps (adopted) | `TELEPORT` | 0.5 + (v − 200) / 2000, ≤ 0.95 | 0.8 |
+
+**Evidence (episode):** `from_*`/`to_*` (first jump), `distance_m`,
+`implied_speed_kn` (highest), `jumps`, `spoofed_fixes`, `episode_start`,
+`last_spoofed_at`, `duration_s`, `ongoing`, `inland_km`,
+`max_reported_sog_kn`, `zone` (`id`, `lat`, `lon`, `radius_m`, `vessels`,
+`inland`) or null, and a caveat.
+
+**UI summary:** "Position interference: 4 jump(s), 23 spoofed fix(es) over
+2 h 10 min (zone 57.67 N 32.53 E); reported once per transit."
+
+**Zone rule (regional):** the far ends of jumps are kept for 24 h. Ends of
+≥ 3 distinct MMSIs within 2 km, or of ≥ 2 MMSIs ≥ 20 km inland on the coarse
+land mask (§5.6), make a zone. Its centre is the mean of those ends, its
+radius their spread (≤ 2 km). A zone is reported **once**, when it first
+qualifies, as `INTERFERENCE_ZONE` with **MMSI 0** (severity 0.6, confidence
+0.85), and lives while ends keep arriving. Evidence: `zone_id`, `lat`,
+`lon`, `radius_m`, `vessel_count`, `sample_mmsis`, `jump_ends`, `inland`,
+`window_s`, `regional: true`, and the caveat "possible GNSS interference or
+spoofing target; not a determination about any individual ship".
+`/api/v1/map/flags` returns these in its top-level `regional` array, not in
+`items`; the map draws each as a circle with its vessel count and time span.
+
+**Report (`reevaluate -report=json`):** the jump patterns
+(`jump_over_100km`, `jump_touches_sink`, `jump_repeat_same_vessel`,
+`jump_vyborg_bay`) and the sink clusters count findings that carry one
+jump's endpoints: `TELEPORT`, `POSITION_OUTLIER` and `INTERFERENCE_EPISODE`
+(its first jump). Since step 6 they count episodes rather than single
+jumps, so `jump_repeat_same_vessel` counts vessels with more than one
+episode, and the sinks stay visible. `scripts/analysis/anomaly-audit.py`
+uses the same set. `INTERFERENCE_ZONE` carries no jump and counts only per
+code.
 
 ---
 
@@ -629,29 +715,14 @@ trajectory model. The evidence includes both clusters and the alternating timest
 
 ---
 
-### 5.8 `correlated_jumps` — multiple vessels, same source and target
+### 5.8 `correlated_jumps` — retired
 
-**Question:** did several vessels appear to jump from the same area to the same
-target area at nearly the same time? This is characteristic of GNSS interference or
-a spoofing attack affecting many receivers, not of one rogue ship.
-
-**Stage 2 algorithm:**
-
-1. Collect `teleport` events in a 30-minute window (configurable).
-2. Cluster source points with DBSCAN `eps = 10 km`, `min_samples = 3`.
-3. Cluster target points with DBSCAN `eps = 100 m`.
-4. Require ≥ 3 distinct MMSIs sharing a source cluster and a target cluster.
-5. Emit one area-level event plus attach a corroborating reason to each vessel.
-
-**Severity:** `max(individual severity, 0.85)`; **confidence** 0.85.
-
-**Code:** `CORRELATED_POSITION_JUMPS`.
-
-**Evidence:** vessel count, source/target centroids, time span, radius, sample MMSIs.
-
-**Important:** AIS-only evidence cannot attribute the cause. The card says "possible
-GNSS interference or spoofing; affects multiple vessels; not a determination about
-any individual ship". This pattern has been documented in the Baltic and elsewhere.
+Retired on 2026-12-12 (ADR-029). It clustered TELEPORT findings of ≥ 3
+vessels with a shared source (10 km) and target (100 m) in 30 min, code
+`CORRELATED_POSITION_JUMPS`. The interference tracker now marks the far end
+of every such jump spoofed before any other rule sees it and reports the
+shared target as one `INTERFERENCE_ZONE`, so the rule could no longer fire.
+Stored rows with the code are legacy; `reevaluate` drops them.
 
 ---
 
@@ -851,6 +922,7 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | ID | Code(s) | Primary input | Key threshold | Typical severity |
 |---|---|---|---|---|
 | `teleport` | `TELEPORT`, `POSITION_OUTLIER` | consecutive fixes | implied > max(50 kn, type max + 20 kn) | 0.4–0.95 |
+| `interference` | `INTERFERENCE_EPISODE`, `INTERFERENCE_ZONE` (MMSI 0, regional) | every fix in time order, land mask | episode: ≥ 1 km at ≥ 200 kn from the last plausible fix, one finding per episode; zone: jump ends of ≥ 3 MMSIs within 2 km in 24 h | 0.4 (episode), 0.6 (zone) |
 | `dark_gap` | `GAP_DEVIATION`, `TELEPORT`, `GAP_AT_BERTH` | gap + reachability corridor | outside a ±max(10 km, 20°) corridor or a one-turn route, or > 3× the transit time; covered start and route; no ingest outage; > 50 kn becomes teleport | 0.45–0.95 |
 | `speed_change` | `SPEED_SPIKE`, `SPEED_DROP`, `SPEED_INCONSISTENT_WITH_TRACK` | median SOG | ΔSOG ≥ min(12 kn, a_max × 5 min), a_max by length or type | 0.21–0.65 |
 | `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
@@ -860,7 +932,6 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
 | `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
 | `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
-| `correlated_jumps` | `CORRELATED_POSITION_JUMPS` | teleport events | ≥ 3 vessels, source 10 km, target 100 m | 0.85+ |
 
 ## 6. Scoring and grouping
 
@@ -870,7 +941,7 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 contribution_i = severity_i × confidence_i × weight_detector
 ```
 
-Default weights: `teleport 1.0`, `suspected_collision 1.0`, `correlated_jumps 1.0`,
+Default weights: `teleport 1.0`, `suspected_collision 1.0`,
 `dark_gap 0.9`, `land 0.8`, `sideslip 0.75`, `motion_inconsistent 0.7`,
 `speed_change 0.6`, `identity 0.5`, `position_outlier 0.2`.
 
@@ -961,7 +1032,7 @@ buffer and persisted on graceful shutdown.
 | Close ferry passing or race | `suspected_collision` | Require a kinematic discontinuity, not just distance |
 | AIS not present on one vessel | `suspected_collision` | Explicit "not detectable" limitation; no inference from absence |
 | Weather/ice avoidance | all | Route deviation is not a v1 detector; human review |
-| GNSS interference (many ships) | `teleport`, `land` | Correlated-jumps stage raises confidence and shifts wording to area-level |
+| GNSS interference (many ships) | `teleport`, `land` | The interference tracker reports one episode per vessel and one area-level zone |
 
 The coverage mask is the single most important control. It must be built and tested
 before the `dark_gap` detector ships.
@@ -1045,6 +1116,28 @@ land:              # CoarseLandConfig, for the bundled map coastline
   min_inland_fixes: 3
   land_buffer_m: 20000
 
+interference:      # DefaultInterferenceConfig
+  jump_min_m: 1000
+  jump_min_kn: 200
+  jump_max_gap_h: 12
+  speed_factor: 1.5            # plausible: slack + (factor x min(SOG, max) + margin) x dt
+  max_sog_kn: 40
+  margin_kn: 5
+  no_sog_kn: 30
+  slack_m: 500
+  decide_after_min: 60
+  quiet_close_min: 60
+  leave_km: 20
+  silence_close_h: 6
+  max_episode_h: 24
+  adopt_fixes: 5
+  adopt_span_min: 30
+  zone_window_h: 24
+  zone_radius_m: 2000
+  zone_min_vessels: 3
+  zone_inland_vessels: 2
+  inland_km: 20
+
 identity:
   simultaneous_radius_km: 50
   simultaneous_window_min: 10
@@ -1096,7 +1189,6 @@ scoring:
   weights:
     teleport: 1.0
     suspected_collision: 1.0
-    correlated_jumps: 1.0
     dark_gap: 0.9
     land: 0.8
     sideslip: 0.75
@@ -1260,7 +1352,7 @@ not a determination of wrongdoing."
 | Constant 12° crab for 8 h | `HEADING_OFFSET_PERSISTENT` low |
 | Track crosses 3 km of land | `LAND_CROSSING` high |
 | Two clusters 300 km apart, alternating | `MMSI_SIMULTANEOUS_POSITIONS` high |
-| Five ships jump to same target in 10 min | `CORRELATED_POSITION_JUMPS` critical |
+| Five ships jump to same target in 10 min | `INTERFERENCE_ZONE` (one regional finding) |
 | Two cargo ships reach 80 m in open water; one drops 12 → 0 kn in 40 s, other turns 40° | `SUSPECTED_COLLISION` high severity, medium confidence |
 | Ferry berths at a terminal with a nearby moored vessel | Suppressed (within 500 m of port) |
 | Two vessels pass 150 m apart in a narrow channel, no discontinuity | No flag (CPA > 100 m) |
