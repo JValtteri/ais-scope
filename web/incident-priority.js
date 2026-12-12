@@ -6,7 +6,7 @@
 //   High priority
 //     SUSPECTED_COLLISION              collision
 //     ENCOUNTER                        rendezvous / interdiction
-//     SPEED_DROP                       sudden stop underway (anchor drop)
+//     SPEED_DROP, ANCHOR_DROP          sudden stop underway (anchor drop)
 //     SIDESLIP, HEADING_OFFSET_PERSISTENT
 //                                      sideslip underway (anchor drag)
 //     GAP_PROJECTION_DEVIATION, GAP_COURSE_CHANGE
@@ -27,7 +27,7 @@
 export const HIGH_PRIORITY_CODES = new Set([
   "SUSPECTED_COLLISION",
   "ENCOUNTER",
-  "SPEED_DROP",
+  "SPEED_DROP", "ANCHOR_DROP",
   "SIDESLIP", "HEADING_OFFSET_PERSISTENT",
   "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE",
 ]);

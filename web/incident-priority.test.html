@@ -94,7 +94,7 @@
     });
 
     check("priority events are high, interference and noise are low", () => {
-      for (const code of ["SUSPECTED_COLLISION", "ENCOUNTER", "SPEED_DROP", "SIDESLIP",
+      for (const code of ["SUSPECTED_COLLISION", "ENCOUNTER", "SPEED_DROP", "ANCHOR_DROP", "SIDESLIP",
         "HEADING_OFFSET_PERSISTENT", "GAP_PROJECTION_DEVIATION", "GAP_COURSE_CHANGE"]) {
         assert(isHighPriorityIncident({ code }), `${code} not high`);
       }
