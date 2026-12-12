@@ -1007,6 +1007,13 @@ point, but the review list shows only the first flag of each incident.
 an incident. Normal positions are sampled at ten-minute resolution in the RAM
 buffer and persisted on graceful shutdown.
 
+### 6.5 Significance
+
+Each finding in the API carries `significance = rarity x (1 - P(false positive))`, in [0, 1]. The UI's priority lists rank by it (`web/incident-priority.js`).
+
+- **Rarity** = `-log10(rate) / 6`, clamped to [0, 1], where `rate` is the code's prior base rate in findings per vessel-hour (`internal/detector/significance.go`). Common patterns (`INTERFERENCE_ZONE` 1e-2, `INTERFERENCE_EPISODE` 3e-3) rank low; `SUSPECTED_COLLISION` (1e-6) and `ENCOUNTER` (5e-5) rank high. `GAP_DEVIATION` uses its `deviation` sub-kind: `late` 5e-4, `off_corridor` 1e-4, `unreachable` 2e-5. The rates are priors: the reference DB has too few events to fit them, so refit them from a Pi export once it has run for a while.
+- **P(false positive)** starts at `1 - confidence` (confidence already counts coverage mask and position accuracy), plus 0.2 when the gap start was not covered, plus 0.1 when the reported SOG was rejected (`sog_before_source = track`). Capped at 0.95.
+
 ## 7. False-positive controls
 
 | Cause | Detector affected | Control |

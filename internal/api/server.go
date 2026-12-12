@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -579,6 +580,7 @@ func anomalyJSON(a core.Anomaly, first bool, relatedName string) map[string]any 
 		"ended_at":          a.EndedAt,
 		"severity":          a.Severity,
 		"confidence":        a.Confidence,
+		"significance":      math.Round(detector.Significance(a)*1000) / 1000,
 		"summary":           a.Summary,
 		"evidence":          json.RawMessage(a.Evidence),
 		"incident_id":       a.IncidentID,
