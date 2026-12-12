@@ -61,7 +61,7 @@ key is needed.
 ```bash
 make test                 # unit, store, adapter, API, and detector tests
 make test-frontend        # Canvas2D alignment, replay timeline, loader, and geometry-cache checks in headless Chromium
-make bench                # cached vs cold replay snapshot lookup benchmarks
+make bench                # replay playback benchmarks (200 distinct buckets)
 make smoke                # offline fixture ingest + API/UI + 1 GB budget check
 
 go run ./cmd/ais-scope ingest --fixture-locations testdata/digitraffic_locations.json \
@@ -132,8 +132,11 @@ prints a progress indicator with object count, percent complete, and ETA. Use
 
 API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
 `/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
-`/api/v1/anomalies`, and `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response). The API is read-only: a client
+`/api/v1/anomalies`, `/api/v1/map/flags` (flagged tracks and event
+geometry for the map, in one bounded response), and for replay playback
+`/api/v1/replay/frames?from=&to=&step=` (up to 32 time frames per request as
+column arrays) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
+vessel). The API is read-only: a client
 cannot modify the database, so no auth layer is needed in this offline, read-only app.
 API requests are limited per client IP (60-request burst, then 2/s) and
 expensive map queries are capped at four concurrent requests; health checks use
@@ -226,6 +229,24 @@ The UI has no build step, CDN, or external tiles:
   unflagged history uses the shorter retention.
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
+
+## Deploying on a Raspberry Pi
+
+Target: Raspberry Pi 3B+ (1 GB RAM) running 32-bit Raspbian (armv7).
+
+```bash
+make build-pi             # bin/ais-scope-linux-armv7, static, CGO-free
+scp bin/ais-scope-linux-armv7 pi@raspberrypi:ais-scope/ais-scope
+scp -r web pi@raspberrypi:ais-scope/
+# on the Pi
+cd ais-scope && ./ais-scope serve --web web --db data/ais-scope.db --addr :8080
+```
+
+The binary sets a soft Go memory limit of 300 MiB at startup so the garbage
+collector stays well inside the 1 GB budget. Override it by setting
+`GOMEMLIMIT` (for example `GOMEMLIMIT=200MiB ./ais-scope serve`); any value in
+the environment disables the built-in default. 64-bit Raspberry Pi OS (arm64)
+would give a little more headroom and speed but is optional.
 
 ## Recommended stack at a glance
 

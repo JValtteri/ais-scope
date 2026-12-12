@@ -403,14 +403,16 @@ func TestCrossVesselDetectorsRunDuringIngest(t *testing.T) {
 
 func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 	ctx := context.Background()
-	// Room for roughly three fixes in history.
-	cfg := Config{MaxRAMBytes: 3 * approxFixOverhead, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
+	// 600 history fixes need ~43 KiB, the detector window and replay index
+	// about 22 KiB, so the budget forces the history to lose its oldest fixes.
+	cfg := Config{MaxRAMBytes: 48 << 10, NormalInterval: time.Minute, FlagInterval: 5 * time.Minute}
 	b, _ := newTestBuffer(t, cfg, &stubDetector{})
-	fixes := make([]core.Fix, 0, 20)
-	for i := 0; i < 20; i++ {
+	const n = 600
+	fixes := make([]core.Fix, 0, n)
+	for i := 0; i < n; i++ {
 		fixes = append(fixes, testFix(60, testStart.Add(time.Duration(i)*time.Minute)))
 	}
-	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(20*time.Minute)); err != nil {
+	if _, err := b.Ingest(ctx, fixes, nil, testStart.Add(n*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	stats, err := b.Stats(ctx)
@@ -418,14 +420,20 @@ func TestRAMBudgetKeepsNewestPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stats.RAMBytes > cfg.MaxRAMBytes {
-		t.Fatalf("RAM bytes %d exceed cap %d", stats.RAMBytes, cfg.MaxRAMBytes)
+		t.Fatalf("RAM bytes %d exceed cap %d (%+v)", stats.RAMBytes, cfg.MaxRAMBytes, stats)
+	}
+	if stats.RAMPositions <= 1 || stats.RAMPositions >= n {
+		t.Fatalf("RAM positions = %d, want some but not all of %d history fixes", stats.RAMPositions, n)
 	}
 	live, err := b.Fixes(ctx, 230000001, time.Time{}, time.Time{}, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(live) == 0 || !live[len(live)-1].EventTS.Equal(testStart.Add(19*time.Minute)) {
+	if len(live) == 0 || !live[len(live)-1].EventTS.Equal(testStart.Add((n-1)*time.Minute)) {
 		t.Fatalf("newest position was evicted: %v", live)
+	}
+	if len(live) >= n {
+		t.Fatalf("Fixes returned %d fixes; the budget should have evicted some", len(live))
 	}
 }
 

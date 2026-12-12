@@ -104,42 +104,8 @@ CREATE INDEX IF NOT EXISTS anomaly_started_at_idx ON anomaly(started_at);
 CREATE INDEX IF NOT EXISTS anomaly_mmsi_idx ON anomaly(mmsi);
 `
 
-// The replay snapshot tables are created on first historical lookup so a
-// freshly installed database does not spend pages on a feature that may never
-// be used. This also keeps the tiny-database byte-cap tests meaningful.
-const replaySchema = `
-CREATE TABLE IF NOT EXISTS replay_snapshot (
-    snapshot_ms  INTEGER NOT NULL,
-    mmsi         INTEGER NOT NULL,
-    event_ts     INTEGER NOT NULL,
-    received_at  INTEGER NOT NULL,
-    lat          REAL NOT NULL,
-    lon          REAL NOT NULL,
-    sog          REAL,
-    cog          REAL,
-    heading      REAL,
-    rot          REAL,
-    nav_status   INTEGER,
-    pos_accuracy INTEGER NOT NULL,
-    raim         INTEGER NOT NULL,
-    msg_type     INTEGER NOT NULL,
-    source       TEXT NOT NULL,
-    flag_code    TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (snapshot_ms, mmsi)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS replay_snapshot_ts_idx ON replay_snapshot(snapshot_ms, event_ts);
-CREATE TABLE IF NOT EXISTS replay_snapshot_meta (
-    snapshot_ms INTEGER PRIMARY KEY,
-    last_used   INTEGER NOT NULL
-);
-`
-
 const fixColumns = `mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot,
     nav_status, pos_accuracy, raim, msg_type, source, flag_code`
-
-// Only a handful of replay buckets are kept. Each row is one MMSI, so sixteen
-// snapshots of 5,000 tracks stay well below the 100 MiB database budget.
-const maxReplaySnapshots = 16
 
 // DefaultFlaggedRetention keeps tracks with review flags for a year; unflagged
 // history uses the shorter retention supplied to Open.
@@ -152,10 +118,22 @@ type Store struct {
 	path      string
 	maxBytes  int64
 	retention time.Duration
-	// replayMu serialises lazy snapshot construction; the SQLite pool itself
-	// has one connection, but this also prevents a duplicate build on the
-	// first two requests for the same bucket.
-	replayMu sync.Mutex
+
+	// Row counters for /health, counted once at Open and then kept up to
+	// date from upsert and prune results, so health never scans a table.
+	// They cover writes made through this Store; another process writing the
+	// same file is only picked up on the next Open.
+	countMu   sync.Mutex
+	positions int
+	anomalies int
+	vesselIDs map[int64]struct{}
+
+	// capCutoffUnflagged and capCutoffAll (Unix ms) are the newest event times
+	// the size cap has deleted below, for unflagged tracks and for all tracks.
+	// PruneCutoffs reports them so RAM mirrors of the history (the replay
+	// index) can drop the same rows. Guarded by countMu.
+	capCutoffUnflagged int64
+	capCutoffAll       int64
 }
 
 // Open creates or opens a database. maxBytes is a hard ceiling: the ingestor
@@ -208,6 +186,10 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 		db.Close()
 		return nil, fmt.Errorf("backfill latest positions: %w", err)
 	}
+	if err := s.loadCounts(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("count rows: %w", err)
+	}
 	healthDB, err := openHealthDB(path)
 	if err != nil {
 		db.Close()
@@ -215,6 +197,44 @@ func Open(path string, maxBytes int64, retention time.Duration) (*Store, error) 
 	}
 	s.healthDB = healthDB
 	return s, nil
+}
+
+// loadCounts seeds the /health row counters. It runs once, before any write.
+func (s *Store) loadCounts() error {
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM position").Scan(&s.positions); err != nil {
+		return err
+	}
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM anomaly").Scan(&s.anomalies); err != nil {
+		return err
+	}
+	rows, err := s.db.Query("SELECT mmsi FROM vessel")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	s.vesselIDs = map[int64]struct{}{}
+	for rows.Next() {
+		var mmsi int64
+		if err := rows.Scan(&mmsi); err != nil {
+			return err
+		}
+		s.vesselIDs[mmsi] = struct{}{}
+	}
+	return rows.Err()
+}
+
+// addCounts applies a committed change to the row counters.
+func (s *Store) addCounts(positions, anomalies int) {
+	s.countMu.Lock()
+	s.positions += positions
+	s.anomalies += anomalies
+	if s.positions < 0 {
+		s.positions = 0
+	}
+	if s.anomalies < 0 {
+		s.anomalies = 0
+	}
+	s.countMu.Unlock()
 }
 
 // openHealthDB returns a read-only connection used only by /health counters.
@@ -312,6 +332,14 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	// Older versions materialised replay buckets in SQLite. Replay now reads
+	// the in-memory index in the traffic package, so the tables are dead
+	// weight; dropping a table also drops its index.
+	for _, table := range []string{"replay_snapshot", "replay_snapshot_meta"} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + table); err != nil {
+			return fmt.Errorf("drop %s: %w", table, err)
+		}
+	}
 	return nil
 }
 
@@ -383,30 +411,67 @@ func (s *Store) UpsertFixes(ctx context.Context, fixes []core.Fix) (int, error) 
 	if len(fixes) == 0 {
 		return 0, nil
 	}
-	// Historical reads build snapshots across several statements; they must not
-	// observe a table being invalidated halfway through.
-	s.replayMu.Lock()
-	defer s.replayMu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.PersistBatch(ctx, fixes, nil); err != nil {
 		return 0, err
 	}
+	return len(fixes), nil
+}
+
+// PersistBatch writes fixes and anomalies in one transaction, in order, so a
+// later fix for the same key wins. The live buffer uses it to write one
+// ingest snapshot's flagged traffic with a single commit (one fsync on the
+// SD card) instead of one transaction per fix.
+func (s *Store) PersistBatch(ctx context.Context, fixes []core.Fix, anomalies []core.Anomaly) error {
+	if len(fixes) == 0 && len(anomalies) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
 	defer tx.Rollback()
+	newFixes, err := upsertFixesTx(ctx, tx, fixes)
+	if err != nil {
+		return err
+	}
+	newAnomalies, err := upsertAnomaliesTx(ctx, tx, anomalies)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.addCounts(newFixes, newAnomalies)
+	return nil
+}
+
+// upsertFixesTx writes fixes and returns how many were new rows. The insert
+// and the update are separate statements because an upsert reports one
+// change either way, and the row counters need to tell them apart.
+func upsertFixesTx(ctx context.Context, tx *sql.Tx, fixes []core.Fix) (int, error) {
+	if len(fixes) == 0 {
+		return 0, nil
+	}
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
   pos_accuracy, raim, msg_type, source, flag_code)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(mmsi, event_ts) DO UPDATE SET
- received_at=excluded.received_at, lat=excluded.lat, lon=excluded.lon,
- sog=excluded.sog, cog=excluded.cog, heading=excluded.heading, rot=excluded.rot,
- nav_status=excluded.nav_status, pos_accuracy=excluded.pos_accuracy,
- raim=excluded.raim, msg_type=excluded.msg_type, source=excluded.source,
- flag_code=excluded.flag_code`)
+ON CONFLICT(mmsi, event_ts) DO NOTHING`)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
+	updateStmt, err := tx.PrepareContext(ctx, `
+UPDATE position SET
+ received_at=?3, lat=?4, lon=?5, sog=?6, cog=?7, heading=?8, rot=?9,
+ nav_status=?10, pos_accuracy=?11, raim=?12, msg_type=?13, source=?14,
+ flag_code=?15
+WHERE mmsi=?1 AND event_ts=?2`)
+	if err != nil {
+		return 0, err
+	}
+	defer updateStmt.Close()
 	latestStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO latest_position
  (mmsi, event_ts, received_at, lat, lon, sog, cog, heading, rot, nav_status,
@@ -426,9 +491,17 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 
 	// Only the newest fix per MMSI can change the live position.
 	newest := make(map[int64]core.Fix)
+	inserted := 0
 	for _, f := range fixes {
-		if _, err := stmt.ExecContext(ctx, fixArgs(f)...); err != nil {
+		args := fixArgs(f)
+		res, err := stmt.ExecContext(ctx, args...)
+		if err != nil {
 			return 0, fmt.Errorf("upsert fix %d/%s: %w", f.MMSI, f.EventTS, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			inserted++
+		} else if _, err := updateStmt.ExecContext(ctx, args...); err != nil {
+			return 0, fmt.Errorf("update fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 		if old, ok := newest[f.MMSI]; !ok || !f.EventTS.Before(old.EventTS) {
 			newest[f.MMSI] = f
@@ -439,13 +512,7 @@ WHERE excluded.event_ts >= latest_position.event_ts`)
 			return 0, fmt.Errorf("upsert latest fix %d/%s: %w", f.MMSI, f.EventTS, err)
 		}
 	}
-	if err := clearReplaySnapshots(ctx, tx); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return len(fixes), nil
+	return inserted, nil
 }
 
 func fixArgs(f core.Fix) []any {
@@ -455,33 +522,6 @@ func fixArgs(f core.Fix) []any {
 		nullableFloat(f.Heading), nullableFloat(f.ROT), nullableInt(f.NavStatus),
 		boolInt(f.PosAccuracy), boolInt(f.RAIM), f.MsgType, f.Source, f.FlagCode,
 	}
-}
-
-type sqlExecer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-// clearReplaySnapshots must run in the same transaction as any position write,
-// so a committed fix can never coexist with a snapshot that predates it.
-// Tables are created lazily, so a write before the first replay lookup simply
-// has nothing to clear. DELETE (rather than DROP) avoids DDL churn and leaves
-// concurrent readers with a well-formed, empty snapshot table.
-func clearReplaySnapshots(ctx context.Context, exec sqlExecer) error {
-	for _, table := range []string{"replay_snapshot", "replay_snapshot_meta"} {
-		var exists int
-		if err := exec.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists); err != nil {
-			return fmt.Errorf("check replay table %s: %w", table, err)
-		}
-		if exists == 0 {
-			continue
-		}
-		if _, err := exec.ExecContext(ctx, "DELETE FROM "+table); err != nil {
-			return fmt.Errorf("clear %s: %w", table, err)
-		}
-	}
-	return nil
 }
 
 // UpsertVessels stores the latest metadata snapshot.
@@ -521,30 +561,63 @@ ON CONFLICT(mmsi) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.countMu.Lock()
+	for _, v := range vessels {
+		s.vesselIDs[v.MMSI] = struct{}{}
+	}
+	s.countMu.Unlock()
 	return len(vessels), nil
 }
 
-const insertAnomalySQL = `
+// Anomalies are upserted as an insert plus an update by the unique key, so
+// the row counters can tell new findings from refreshed ones.
+const (
+	insertAnomalySQL = `
 INSERT INTO anomaly
  (mmsi, code, detector_version, started_at, ended_at, severity, confidence, summary, evidence, incident_id, related_mmsi)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO UPDATE SET
- severity=excluded.severity, confidence=excluded.confidence,
- summary=excluded.summary, evidence=excluded.evidence,
- incident_id=excluded.incident_id, related_mmsi=excluded.related_mmsi`
+ON CONFLICT(mmsi, code, detector_version, started_at, ended_at) DO NOTHING`
+	updateAnomalySQL = `
+UPDATE anomaly SET
+ severity=?6, confidence=?7, summary=?8, evidence=?9, incident_id=?10, related_mmsi=?11
+WHERE mmsi=?1 AND code=?2 AND detector_version=?3 AND started_at=?4 AND ended_at=?5`
+)
 
-func insertAnomaly(ctx context.Context, stmt *sql.Stmt, a core.Anomaly) error {
+type anomalyStmts struct{ insert, update *sql.Stmt }
+
+func prepareAnomalyStmts(ctx context.Context, tx *sql.Tx) (anomalyStmts, func(), error) {
+	insert, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	if err != nil {
+		return anomalyStmts{}, nil, err
+	}
+	update, err := tx.PrepareContext(ctx, updateAnomalySQL)
+	if err != nil {
+		insert.Close()
+		return anomalyStmts{}, nil, err
+	}
+	return anomalyStmts{insert, update}, func() { insert.Close(); update.Close() }, nil
+}
+
+// insertAnomaly upserts one finding and reports whether it was a new row.
+func insertAnomaly(ctx context.Context, stmts anomalyStmts, a core.Anomaly) (bool, error) {
 	evidence := a.Evidence
 	if len(evidence) == 0 {
 		evidence = json.RawMessage(`{}`)
 	}
-	_, err := stmt.ExecContext(ctx, a.MMSI, a.Code, a.DetectorVersion,
+	args := []any{a.MMSI, a.Code, a.DetectorVersion,
 		a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli(), a.Severity,
-		a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI)
+		a.Confidence, a.Summary, string(evidence), a.IncidentID, a.RelatedMMSI}
+	res, err := stmts.insert.ExecContext(ctx, args...)
 	if err != nil {
-		return fmt.Errorf("insert anomaly %d: %w", a.MMSI, err)
+		return false, fmt.Errorf("insert anomaly %d: %w", a.MMSI, err)
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	if _, err := stmts.update.ExecContext(ctx, args...); err != nil {
+		return false, fmt.Errorf("update anomaly %d: %w", a.MMSI, err)
+	}
+	return false, nil
 }
 
 // UpsertAnomalies stores detector results idempotently.
@@ -552,25 +625,32 @@ func (s *Store) UpsertAnomalies(ctx context.Context, anomalies []core.Anomaly) (
 	if len(anomalies) == 0 {
 		return 0, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	for _, a := range anomalies {
-		if err := insertAnomaly(ctx, stmt, a); err != nil {
-			return 0, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	if err := s.PersistBatch(ctx, nil, anomalies); err != nil {
 		return 0, err
 	}
 	return len(anomalies), nil
+}
+
+func upsertAnomaliesTx(ctx context.Context, tx *sql.Tx, anomalies []core.Anomaly) (int, error) {
+	if len(anomalies) == 0 {
+		return 0, nil
+	}
+	stmts, closeStmts, err := prepareAnomalyStmts(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	defer closeStmts()
+	inserted := 0
+	for _, a := range anomalies {
+		isNew, err := insertAnomaly(ctx, stmts, a)
+		if err != nil {
+			return 0, err
+		}
+		if isNew {
+			inserted++
+		}
+	}
+	return inserted, nil
 }
 
 // FlagCodeUpdate refreshes the flag signature stored alongside a position.
@@ -586,8 +666,6 @@ type FlagCodeUpdate struct {
 // re-evaluated set and refreshes the flag codes of the positions they came
 // from. A failed migration therefore never leaves the database half-updated.
 func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, flagCodes []FlagCodeUpdate) (int, error) {
-	s.replayMu.Lock()
-	defer s.replayMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -596,14 +674,19 @@ func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM anomaly"); err != nil {
 		return 0, fmt.Errorf("delete old anomalies: %w", err)
 	}
-	stmt, err := tx.PrepareContext(ctx, insertAnomalySQL)
+	stmts, closeStmts, err := prepareAnomalyStmts(ctx, tx)
 	if err != nil {
 		return 0, err
 	}
-	defer stmt.Close()
+	defer closeStmts()
+	rows := 0
 	for _, a := range anomalies {
-		if err := insertAnomaly(ctx, stmt, a); err != nil {
+		isNew, err := insertAnomaly(ctx, stmts, a)
+		if err != nil {
 			return 0, err
+		}
+		if isNew {
+			rows++
 		}
 	}
 	for _, update := range flagCodes {
@@ -619,12 +702,12 @@ func (s *Store) ReplaceIncidents(ctx context.Context, anomalies []core.Anomaly, 
 			return 0, fmt.Errorf("update latest flag code: %w", err)
 		}
 	}
-	if err := clearReplaySnapshots(ctx, tx); err != nil {
-		return 0, err
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.countMu.Lock()
+	s.anomalies = rows
+	s.countMu.Unlock()
 	return len(anomalies), nil
 }
 
@@ -641,8 +724,9 @@ func (s *Store) MaxIncidentID(ctx context.Context) (int64, error) {
 
 // Latest returns the newest fix per MMSI at or before at, limited to bbox.
 // Current-time lookups use the indexed latest-position table. Historical
-// lookups read a bounded, lazily built as-of snapshot so scrubbing never has
-// to rank the whole position history on every request.
+// lookups are a read-only per-MMSI MAX query. Replay playback normally never
+// reaches it: traffic.Buffer answers historical times from its in-memory
+// index and only falls back here for times older than that index.
 func (s *Store) Latest(ctx context.Context, bbox core.BBox, at time.Time, limit int) ([]core.VesselPosition, error) {
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -673,15 +757,10 @@ ORDER BY event_ts DESC LIMIT ?`,
 			return nil, err
 		}
 	} else {
-		snapshot, err := s.historicalFixes(ctx, at)
+		var err error
+		fixes, err = s.historicalFixes(ctx, bbox, at, prealloc)
 		if err != nil {
 			return nil, err
-		}
-		fixes = make([]core.Fix, 0, prealloc)
-		for _, fix := range snapshot {
-			if fixInBBox(fix, bbox) {
-				fixes = append(fixes, fix)
-			}
 		}
 		sort.Slice(fixes, func(i, j int) bool {
 			if fixes[i].EventTS.Equal(fixes[j].EventTS) {
@@ -730,118 +809,21 @@ func readFixes(rows *sql.Rows, prealloc int) ([]core.Fix, error) {
 	return fixes, rows.Err()
 }
 
-// historicalFixes returns every MMSI's newest fix at or before at. Repeated
-// seeks to the quantised replay buckets read the materialised table directly.
-func (s *Store) historicalFixes(ctx context.Context, at time.Time) ([]core.Fix, error) {
-	key := at.UnixMilli()
-	s.replayMu.Lock()
-	defer s.replayMu.Unlock()
-	if _, err := s.db.ExecContext(ctx, replaySchema); err != nil {
-		return nil, fmt.Errorf("create replay snapshot schema: %w", err)
-	}
-
-	var count int
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM replay_snapshot_meta WHERE snapshot_ms=?", key).Scan(&count); err != nil {
-		return nil, err
-	}
-	if count == 0 {
-		if err := s.buildReplaySnapshot(ctx, key); err != nil {
-			return nil, err
-		}
-	} else if _, err := s.db.ExecContext(ctx,
-		"UPDATE replay_snapshot_meta SET last_used=? WHERE snapshot_ms=?", time.Now().UnixMilli(), key); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+fixColumns+" FROM replay_snapshot WHERE snapshot_ms=?", key)
+// historicalFixes returns, for every MMSI, its newest fix at or before at if
+// that fix lies inside bbox. It never writes. The inner GROUP BY walks the
+// (mmsi, event_ts) primary key; the join reads one row per vessel.
+func (s *Store) historicalFixes(ctx context.Context, bbox core.BBox, at time.Time, prealloc int) ([]core.Fix, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT p.mmsi, p.event_ts, p.received_at, p.lat, p.lon, p.sog, p.cog, p.heading,
+       p.rot, p.nav_status, p.pos_accuracy, p.raim, p.msg_type, p.source, p.flag_code
+FROM (SELECT mmsi, MAX(event_ts) AS ts FROM position WHERE event_ts <= ? GROUP BY mmsi) m
+JOIN position p ON p.mmsi = m.mmsi AND p.event_ts = m.ts
+WHERE p.lon >= ? AND p.lon <= ? AND p.lat >= ? AND p.lat <= ?`,
+		at.UnixMilli(), bbox.MinLon, bbox.MaxLon, bbox.MinLat, bbox.MaxLat)
 	if err != nil {
 		return nil, err
 	}
-	return readFixes(rows, 1024)
-}
-
-// buildReplaySnapshot derives one bucket from the nearest earlier bucket when
-// possible: copy the previous per-MMSI state, then overlay the last fix in the
-// interval. Only a cold seek needs the full per-MMSI window query.
-func (s *Store) buildReplaySnapshot(ctx context.Context, key int64) error {
-	var previous sql.NullInt64
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT MAX(snapshot_ms) FROM replay_snapshot_meta WHERE snapshot_ms < ?", key).Scan(&previous); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM replay_snapshot WHERE snapshot_ms=?", key); err != nil {
-		return err
-	}
-	insert := `INSERT INTO replay_snapshot (snapshot_ms, ` + fixColumns + `)`
-	if previous.Valid {
-		if _, err := tx.ExecContext(ctx, insert+`
-SELECT ?, `+fixColumns+`
-FROM replay_snapshot WHERE snapshot_ms=?`, key, previous.Int64); err != nil {
-			return fmt.Errorf("copy replay snapshot: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, insert+`
-SELECT ?, `+fixColumns+`
-FROM position p
-WHERE p.event_ts > ? AND p.event_ts <= ?
-  AND p.event_ts = (
-    SELECT MAX(p2.event_ts) FROM position p2
-    WHERE p2.mmsi = p.mmsi AND p2.event_ts > ? AND p2.event_ts <= ?
-  )
-ON CONFLICT(snapshot_ms, mmsi) DO UPDATE SET
-  event_ts=excluded.event_ts, received_at=excluded.received_at,
-  lat=excluded.lat, lon=excluded.lon, sog=excluded.sog, cog=excluded.cog,
-  heading=excluded.heading, rot=excluded.rot, nav_status=excluded.nav_status,
-  pos_accuracy=excluded.pos_accuracy, raim=excluded.raim, msg_type=excluded.msg_type,
-  source=excluded.source, flag_code=excluded.flag_code`,
-			key, previous.Int64, key, previous.Int64, key); err != nil {
-			return fmt.Errorf("update replay snapshot: %w", err)
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, insert+`
-SELECT ?, `+fixColumns+`
-FROM (
-  SELECT p.*, ROW_NUMBER() OVER (PARTITION BY mmsi ORDER BY event_ts DESC) AS rn
-  FROM position p WHERE event_ts <= ?
-) ranked
-WHERE rn = 1`, key, key); err != nil {
-			return fmt.Errorf("build replay snapshot: %w", err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx,
-		"INSERT INTO replay_snapshot_meta (snapshot_ms, last_used) VALUES (?, ?)",
-		key, time.Now().UnixMilli()); err != nil {
-		return err
-	}
-	if err := pruneReplaySnapshots(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func pruneReplaySnapshots(ctx context.Context, tx *sql.Tx) error {
-	var count int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM replay_snapshot_meta").Scan(&count); err != nil {
-		return err
-	}
-	if count <= maxReplaySnapshots {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM replay_snapshot_meta
-WHERE snapshot_ms IN (
-  SELECT snapshot_ms FROM replay_snapshot_meta
-  ORDER BY last_used DESC, snapshot_ms DESC LIMIT -1 OFFSET ?
-)`, maxReplaySnapshots); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM replay_snapshot
-WHERE snapshot_ms NOT IN (SELECT snapshot_ms FROM replay_snapshot_meta)`)
-	return err
+	return readFixes(rows, prealloc)
 }
 
 // Vessel returns the latest metadata and the newest fix for one MMSI.
@@ -934,6 +916,49 @@ FROM position WHERE 1 = 1`
 	return out, nil
 }
 
+// EachTrack streams every stored position, one vessel at a time in MMSI
+// order, oldest first, stopping after maxRows rows. fn receives a slice that
+// is reused for the next vessel and must not keep it. It returns the number
+// of rows read. Unlike AllFixes it never holds more than one vessel's rows,
+// so a restart does not need a second copy of the whole history in RAM.
+func (s *Store) EachTrack(ctx context.Context, maxRows int, fn func(mmsi int64, fixes []core.Fix) error) (int, error) {
+	if maxRows <= 0 {
+		maxRows = 100000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+fixColumns+`
+FROM position ORDER BY mmsi, event_ts LIMIT ?`, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var track []core.Fix
+	n := 0
+	for rows.Next() {
+		f, err := scanFix(rows)
+		if err != nil {
+			return n, err
+		}
+		n++
+		if len(track) > 0 && track[0].MMSI != f.MMSI {
+			if err := fn(track[0].MMSI, track); err != nil {
+				return n, err
+			}
+			clear(track)
+			track = track[:0]
+		}
+		track = append(track, f)
+	}
+	if err := rows.Err(); err != nil {
+		return n, err
+	}
+	if len(track) > 0 {
+		if err := fn(track[0].MMSI, track); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // Anomalies returns detector results in a time window.
 func (s *Store) Anomalies(ctx context.Context, from, to time.Time, limit int) ([]core.Anomaly, error) {
 	if limit <= 0 {
@@ -1013,38 +1038,11 @@ FROM ingest_state WHERE source = ?`, source).Scan(
 // supplied to Open.
 func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err error) {
 	defer func() {
-		// Even a failed prune may have committed position deletes before the
-		// error, so never leave snapshots that can describe removed fixes.
-		// Invalidation has to finish even if the caller's context was cancelled
-		// while pruning; otherwise a half-cleared snapshot would look like a
-		// cache hit with no fixes.
-		s.replayMu.Lock()
-		defer s.replayMu.Unlock()
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if removed > 0 || err != nil {
-			tx, beginErr := s.db.BeginTx(cleanupCtx, nil)
-			if beginErr != nil {
-				if err == nil {
-					err = beginErr
-				}
-				return
-			}
-			defer tx.Rollback()
-			if clearErr := clearReplaySnapshots(cleanupCtx, tx); clearErr != nil {
-				if err == nil {
-					err = clearErr
-				}
-				return
-			}
-			// Both DELETEs must commit together: a meta row without its
-			// snapshot would be treated as a warm, empty bucket.
-			if commitErr := tx.Commit(); commitErr != nil && err == nil {
-				err = commitErr
-				return
-			}
-		}
+		// The stale latest-position cleanup has to finish even if the caller's
+		// context was cancelled while pruning.
 		if err == nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 			err = s.cleanupLatest(cleanupCtx)
 		}
 	}()
@@ -1055,10 +1053,14 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (removed int, err erro
 
 	// Once a finding is older than the flagged retention it no longer protects
 	// the vessel's history.
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff); err != nil {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM anomaly WHERE started_at < ?", flaggedCutoff)
+	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.addCounts(0, -int(n))
+	}
+	res, err = s.db.ExecContext(ctx, `
 DELETE FROM position
 WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
    OR (mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)`,
@@ -1067,6 +1069,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 		return 0, err
 	}
 	removedRows, _ := res.RowsAffected()
+	s.addCounts(-int(removedRows), 0)
 
 	target := int64(float64(s.maxBytes) * 0.8)
 	for {
@@ -1075,6 +1078,7 @@ WHERE (mmsi IN (SELECT DISTINCT mmsi FROM anomaly) AND event_ts < ?)
 			return int(removedRows), err
 		}
 		// Prefer unflagged history when the hard cap forces an early deletion.
+		s.noteCapCutoff(ctx, false)
 		res, err := s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position
@@ -1089,6 +1093,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			// Only flagged history is left. The cap still wins, but drop the
 			// oldest findings first so the track loses its protected status in
 			// a predictable order.
+			s.noteCapCutoff(ctx, true)
 			res, err = s.db.ExecContext(ctx, `
 DELETE FROM position WHERE (mmsi, event_ts) IN (
   SELECT mmsi, event_ts FROM position ORDER BY event_ts
@@ -1099,6 +1104,7 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			}
 			n, _ = res.RowsAffected()
 		}
+		s.addCounts(-int(n), 0)
 		removedRows += n
 		if n == 0 {
 			if err := s.truncateToTarget(ctx, target); err != nil {
@@ -1114,6 +1120,46 @@ DELETE FROM position WHERE (mmsi, event_ts) IN (
 			return int(removedRows), err
 		}
 	}
+}
+
+// noteCapCutoff records the newest event time the next size-cap deletion
+// removes, before it runs. The deletion takes the oldest tenth of the rows by
+// event time, so everything older than the returned row goes. Rows that
+// share the boundary time may survive; a mirror that keeps them only holds
+// slightly more than disk. A failed lookup records nothing.
+func (s *Store) noteCapCutoff(ctx context.Context, all bool) {
+	where := "WHERE mmsi NOT IN (SELECT DISTINCT mmsi FROM anomaly)"
+	if all {
+		where = ""
+	}
+	var ts int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT event_ts FROM position `+where+`
+ORDER BY event_ts LIMIT 1 OFFSET MAX(1, (SELECT COUNT(*) FROM position) / 10) - 1`).Scan(&ts)
+	if err != nil {
+		return
+	}
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	if all {
+		s.capCutoffAll = max(s.capCutoffAll, ts)
+	}
+	s.capCutoffUnflagged = max(s.capCutoffUnflagged, ts)
+}
+
+// PruneCutoffs reports what Prune(now) keeps: positions of unflagged tracks
+// at or after unflagged, and of tracks with a stored finding at or after
+// flagged. Both include deletions forced by the size cap so far. A track
+// counts as flagged while the anomaly table holds a finding for it.
+func (s *Store) PruneCutoffs(now time.Time) (unflagged, flagged time.Time) {
+	now = now.UTC()
+	u := now.Add(-s.unflaggedRetention()).UnixMilli()
+	f := now.Add(-DefaultFlaggedRetention).UnixMilli()
+	s.countMu.Lock()
+	u = max(u, s.capCutoffUnflagged, s.capCutoffAll)
+	f = max(f, s.capCutoffAll)
+	s.countMu.Unlock()
+	return time.UnixMilli(u).UTC(), time.UnixMilli(f).UTC()
 }
 
 // cleanupLatest drops live-position rows whose history has been pruned away.
@@ -1133,12 +1179,16 @@ func (s *Store) truncateToTarget(ctx context.Context, target int64) error {
 		return nil
 	}
 	// Last resort: drop the oldest findings.
-	if _, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 DELETE FROM anomaly WHERE id IN (
   SELECT id FROM anomaly ORDER BY started_at
   LIMIT MAX(1, (SELECT COUNT(*) FROM anomaly) / 10)
-)`); err != nil {
+)`)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.addCounts(0, -int(n))
 	}
 	return s.incrementalVacuum(ctx)
 }
@@ -1156,25 +1206,25 @@ func (s *Store) incrementalVacuum(ctx context.Context) error {
 	return err
 }
 
-// Stats reports bounded counters for /health.
+// Stats reports bounded counters for /health. Row counts come from the
+// in-memory counters; the time span is two seeks on the event_ts index.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	stats := Stats{
 		MaxDBBytes:        s.maxBytes,
 		RetentionH:        s.unflaggedRetention().Hours(),
 		FlaggedRetentionH: DefaultFlaggedRetention.Hours(),
 	}
+	s.countMu.Lock()
+	stats.Positions = s.positions
+	stats.Anomalies = s.anomalies
+	stats.Vessels = len(s.vesselIDs)
+	s.countMu.Unlock()
 	read := s.readDB()
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM position").Scan(&stats.Positions); err != nil {
-		return stats, err
-	}
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM vessel").Scan(&stats.Vessels); err != nil {
-		return stats, err
-	}
-	if err := read.QueryRowContext(ctx, "SELECT COUNT(*) FROM anomaly").Scan(&stats.Anomalies); err != nil {
-		return stats, err
-	}
+	// Two scalar subqueries let SQLite use the index for both ends; a
+	// combined MIN/MAX in one SELECT scans the whole index.
 	var first, last sql.NullInt64
-	if err := read.QueryRowContext(ctx, "SELECT MIN(event_ts), MAX(event_ts) FROM position").Scan(&first, &last); err != nil {
+	if err := read.QueryRowContext(ctx,
+		"SELECT (SELECT MIN(event_ts) FROM position), (SELECT MAX(event_ts) FROM position)").Scan(&first, &last); err != nil {
 		return stats, err
 	}
 	if first.Valid {

@@ -7,8 +7,12 @@ import {
   clusterEvents, hourTickTimes, niceTickStep, spansMultipleDays, tickLabel,
 } from "./timeline.js";
 import { isHighPriorityIncident } from "./incident-priority.js";
-import { playbackSlider, replaySnapshotMs } from "./replay-clock.js";
-import { createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+import { createPlaybackClock, replaySnapshotMs } from "./replay-clock.js";
+import { createBatchPrefetcher, createSnapshotLoader, isAbortError } from "./vessel-loader.js";
+import {
+  FrameStore, batchCount, batchIndexFor, batchRequest, decodeFrames, frameGrid,
+  interpolateFrames, interpolationGapMs,
+} from "./replay-frames.js";
 import { cachedProjection } from "./geometry-cache.js";
 import {
   createLoadTracker, describeThrottle, formatLoadingText,
@@ -756,7 +760,9 @@ import {
   function selectedTime() {
     const { first, last } = state.range;
     if (!first || !last) return null;
-    const frac = Number(el.slider.value) / 1000;
+    // During playback the clock's fractional position is the playhead; the
+    // slider only has 1,000 integer steps.
+    const frac = (state.playback ? state.playback.value : Number(el.slider.value)) / 1000;
     return new Date(first + (last - first) * frac).toISOString();
   }
 
@@ -842,6 +848,7 @@ import {
     return api(`/api/v1/vessels?${query}`, { signal });
   }, (data) => {
     state.vessels = data.items || [];
+    rememberVesselMeta(state.vessels);
     refreshFilterOptions();
     renderVessels();
   });
@@ -851,6 +858,9 @@ import {
   }
 
   function loadVessels() {
+    // Playback draws from prefetched frames; a live refresh or a stray seek
+    // must not overwrite them with a single snapshot.
+    if (state.playback) return Promise.resolve();
     const key = vesselSnapshotKey();
     if (!key) {
       vesselLoader.reset();
@@ -2146,12 +2156,168 @@ import {
     return next;
   }
 
+  // --- batched playback ----------------------------------------------------
+  // Playback fetches /api/v1/replay/frames in batches (replay-frames.js) ahead
+  // of the playhead and interpolates between frames on every animation frame.
+  // Vessel metadata is fetched once per MMSI and kept across playbacks. Seeks
+  // while paused still use the single-snapshot loader above.
+  const playbackClock = createPlaybackClock();
+  const frameStore = new FrameStore();
+  const vesselMeta = new Map();
+  const metaPending = new Set();
+  const META_CHUNK = 500;
+  // Batches to keep loaded beyond the one under the playhead. One batch is
+  // ~4 s of playback at 1x, so two cover a slow Pi response even at 4x.
+  const PREFETCH_AHEAD = 2;
+  const LIST_REFRESH_MS = 500;
+  let playbackGrid = null;
+  let framesChanged = false;
+
+  const META_FIELDS = [
+    "name", "flag", "flag_emoji", "country_name", "ship_type", "ship_type_label",
+    "ship_type_group", "length_m", "source",
+  ];
+
+  function rememberVesselMeta(items) {
+    for (const item of items || []) {
+      const meta = {};
+      for (const key of META_FIELDS) meta[key] = item[key];
+      vesselMeta.set(item.mmsi, meta);
+    }
+  }
+
+  function placeholderMeta() {
+    return {
+      name: "", flag: "??", flag_emoji: "🏳", country_name: "", ship_type: null,
+      ship_type_label: "Not reported", ship_type_group: "unknown", length_m: null, source: "",
+    };
+  }
+
+  function requestMeta(frames) {
+    const missing = [];
+    for (const frame of frames) {
+      for (const mmsi of frame.mmsi) {
+        if (!vesselMeta.has(mmsi) && !metaPending.has(mmsi)) {
+          metaPending.add(mmsi);
+          missing.push(mmsi);
+        }
+      }
+    }
+    for (let i = 0; i < missing.length; i += META_CHUNK) {
+      const chunk = missing.slice(i, i + META_CHUNK);
+      api(`/api/v1/replay/vessels?mmsi=${chunk.join(",")}`)
+        .then((data) => {
+          rememberVesselMeta(data.items);
+          framesChanged = true;
+        })
+        .catch((err) => console.warn("vessel metadata failed", err))
+        .finally(() => { for (const mmsi of chunk) metaPending.delete(mmsi); });
+    }
+  }
+
+  const framePrefetcher = createBatchPrefetcher((index, signal) => {
+    const req = batchRequest(playbackGrid, index);
+    const query = new URLSearchParams({
+      bbox: `${BBOX.minLon},${BBOX.minLat},${BBOX.maxLon},${BBOX.maxLat}`,
+      from: new Date(req.from).toISOString(),
+      to: new Date(req.to).toISOString(),
+      step: String(req.step),
+      limit: "1000",
+    });
+    return api(`/api/v1/replay/frames?${query}`, { signal });
+  }, (index, data) => {
+    const frames = decodeFrames(data);
+    frameStore.add(frames);
+    requestMeta(frames);
+    framesChanged = true;
+  });
+
+  // Keeps frames from earlier playbacks while the stored range is unchanged,
+  // so replaying the same span costs no requests.
+  function preparePlaybackGrid() {
+    const grid = frameGrid(state.range.first, state.range.last);
+    if (!grid || !playbackGrid || grid.first !== playbackGrid.first || grid.last !== playbackGrid.last) {
+      framePrefetcher.reset();
+      frameStore.clear();
+    }
+    playbackGrid = grid;
+    return grid;
+  }
+
+  function playbackVessels(t) {
+    const pair = frameStore.bracket(t, playbackGrid);
+    if (!pair) return null;
+    const positions = interpolateFrames(pair.a, pair.b, t, interpolationGapMs(playbackGrid));
+    return positions.map((p) => ({ ...(vesselMeta.get(p.mmsi) || placeholderMeta()), ...p }));
+  }
+
+  function setBuffering(playback, waiting, now) {
+    if (playback.buffering === waiting) return;
+    playback.buffering = waiting;
+    if (waiting) {
+      playbackClock.pause(now);
+      loadStatus.start("ships", "ships");
+    } else {
+      playbackClock.resume(now);
+      loadStatus.finish("ships");
+    }
+  }
+
   function stopPlayback() {
-    if (state.playback) cancelAnimationFrame(state.playback.frame);
+    const playback = state.playback;
+    if (playback) {
+      cancelAnimationFrame(playback.frame);
+      if (playback.buffering) loadStatus.finish("ships");
+      playbackClock.pause(performance.now());
+    }
     state.playback = null;
     el.play.textContent = "Play";
     el.play.setAttribute("aria-label", "Play replay");
     saveState();
+  }
+
+  // Playback speed for a future speed selector (0.25x-8x). It keeps the
+  // playhead where it is and changes the pace from now on.
+  function setPlaybackSpeed(speed) {
+    return playbackClock.setSpeed(speed, performance.now());
+  }
+  // Not wired to a control yet; the debugging console can reach it here.
+  window.aisScopePlayback = { setSpeed: setPlaybackSpeed, get speed() { return playbackClock.speed; } };
+
+  function playbackStep(now) {
+    const playback = state.playback;
+    if (!playback) return;
+    const grid = playbackGrid;
+    const value = playbackClock.value(now);
+    playback.value = value;
+    setSliderValue(value);
+    const t = grid.first + (grid.last - grid.first) * (value / 1000);
+    const b = batchIndexFor(grid, t);
+    const wanted = [];
+    for (let i = b; i <= b + PREFETCH_AHEAD && i < batchCount(grid); i++) wanted.push(i);
+    framePrefetcher.ensure(wanted);
+
+    const vessels = playbackVessels(t);
+    setBuffering(playback, !vessels, now);
+    if (vessels) {
+      state.vessels = vessels;
+      if (framesChanged) {
+        framesChanged = false;
+        refreshFilterOptions();
+      }
+      if (now - playback.listAt >= LIST_REFRESH_MS) {
+        playback.listAt = now;
+        renderVesselList();
+      }
+      syncScene();
+    }
+    if (value >= 1000 && vessels) {
+      stopPlayback();
+      // Hand over to the authoritative snapshot at the end of the range.
+      loadVessels().catch(reportVesselError);
+      return;
+    }
+    playback.frame = requestAnimationFrame(playbackStep);
   }
 
   el.play.addEventListener("click", () => {
@@ -2160,28 +2326,18 @@ import {
       return;
     }
     if (!state.range.first || !state.range.last) return;
+    const grid = preparePlaybackGrid();
+    if (!grid) return;
+    clearTimeout(state.debounce);
+    vesselLoader.reset();
     if (Number(el.slider.value) >= 1000) setSliderValue(0);
     const from = Number(el.slider.value);
-    const startedAt = performance.now();
-    state.playback = { from, startedAt, frame: 0, snapshot: vesselSnapshotKey() };
+    const now = performance.now();
+    playbackClock.play(from, now);
+    state.playback = { value: from, frame: 0, buffering: false, listAt: -Infinity };
     el.play.textContent = "Pause";
     el.play.setAttribute("aria-label", "Pause replay");
-    loadVessels().catch(reportVesselError);
-    const step = (now) => {
-      if (!state.playback) return;
-      const value = setSliderValue(playbackSlider(from, now - startedAt));
-      const snapshot = vesselSnapshotKey();
-      if (snapshot !== state.playback.snapshot) {
-        state.playback.snapshot = snapshot;
-        loadVessels().catch(reportVesselError);
-      }
-      if (value >= 1000) {
-        stopPlayback();
-        return;
-      }
-      state.playback.frame = requestAnimationFrame(step);
-    };
-    state.playback.frame = requestAnimationFrame(step);
+    state.playback.frame = requestAnimationFrame(playbackStep);
   });
 
   el.latest.addEventListener("click", () => {
