@@ -36,6 +36,7 @@ func Catalog() []Category {
 	gapCfg := DefaultDarkGapConfig()
 	adCfg := DefaultAnchorDropConfig()
 	ssCfg := DefaultSideslipConfig()
+	landCfg := CoarseLandConfig()
 	return []Category{
 		{
 			ID:      TeleportDetector,
@@ -133,11 +134,11 @@ func Catalog() []Category {
 			Status:  "active",
 			Summary: "Checks the sampled path against a buffered land mask; a single bad fix is treated as an outlier instead.",
 			Thresholds: []Threshold{
-				{"Sampling", "every 200 m with a 300 m inland buffer"},
-				{"Fix rule", "≥ 3 fixes ≥ 1 km inland"},
-				{"Path rule", "≥ 2 km inland continuously"},
+				{"Sampling", "every " + num(landCfg.SampleStepM) + " m with a " + num(landCfg.BufferM/1000) + " km inland buffer"},
+				{"Fix rule", "≥ " + num(float64(landCfg.MinInlandFixes)) + " fixes ≥ " + num(landCfg.MinInlandFixM/1000) + " km inland"},
+				{"Path rule", "≥ " + num(landCfg.MinInlandPathM/1000) + " km inland continuously"},
 				{"Single fix", "downgraded to POSITION_OUTLIER"},
-				{"Land mask", "requires a validated coastline; silent without one"},
+				{"Land mask", "bundled map coastline minus lakes; coarse, so only points far inland count"},
 			},
 		},
 		{

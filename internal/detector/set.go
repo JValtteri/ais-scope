@@ -31,10 +31,10 @@ func NewDefaultSet() *Set {
 	}
 }
 
-// WithLandMask enables the land detector. Without a validated coastline the
-// detector intentionally stays quiet rather than judging from rendered data.
+// WithLandMask enables the land detector with the bundled coarse coastline
+// (CoarseLandConfig, finding B6). Without a mask it stays quiet.
 func (s *Set) WithLandMask(mask LandMask) *Set {
-	s.Land = s.Land.WithMask(mask)
+	s.Land = NewLand(CoarseLandConfig(), mask)
 	return s
 }
 

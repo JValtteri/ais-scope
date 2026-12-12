@@ -39,6 +39,8 @@ type Options struct {
 	// Report asks Run to build a per-code and per-pattern Report comparing
 	// the stored anomaly table with the re-evaluated findings.
 	Report bool
+	// LandMask enables the land detector, as WithLandMask does live.
+	LandMask detector.LandMask
 }
 
 type Result struct {
@@ -117,7 +119,7 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 	if err != nil {
 		return result, fmt.Errorf("load stored anomalies: %w", err)
 	}
-	findings := markReevaluated(evaluate(tracks, ids, vessels, report, totalFixes))
+	findings := markReevaluated(evaluate(tracks, ids, vessels, opts.LandMask, report, totalFixes))
 	kept := keptFindings(stored)
 	written, flagCodes := assignIncidents(tracks, mergeKept(findings, kept), nextID)
 
@@ -148,6 +150,11 @@ func Run(ctx context.Context, st *store.Store, opts Options, report Reporter) (R
 // assigned. Tracks are sorted in place. It is the entry point for scenario
 // tests, which have no store.
 func Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core.Anomaly {
+	return EvaluateMask(tracks, vessels, nil)
+}
+
+// EvaluateMask is Evaluate with a land mask (nil disables the land rules).
+func EvaluateMask(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, mask detector.LandMask) []core.Anomaly {
 	ids := make([]int64, 0, len(tracks))
 	for mmsi, fixes := range tracks {
 		if mmsi == 0 || len(fixes) == 0 {
@@ -157,13 +164,16 @@ func Evaluate(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel) []core
 		ids = append(ids, mmsi)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return evaluate(tracks, ids, vessels, nil, 0)
+	return evaluate(tracks, ids, vessels, mask, nil, 0)
 }
 
 func evaluate(tracks map[int64][]core.Fix, ids []int64, vessels map[int64]core.Vessel,
-	report Reporter, totalFixes int) []core.Anomaly {
+	mask detector.LandMask, report Reporter, totalFixes int) []core.Anomaly {
 	start := time.Now()
 	set := detector.NewDefaultSet()
+	if mask != nil {
+		set.WithLandMask(mask)
+	}
 	findings := []core.Anomaly{}
 	for i, mmsi := range ids {
 		findings = append(findings, set.EvaluateClass(tracks[mmsi], detector.ClassOf(vessels[mmsi]))...)

@@ -41,6 +41,9 @@ func RunLive(tracks map[int64][]core.Fix, vessels map[int64]core.Vessel, window 
 	}
 
 	set := detector.NewDefaultSet()
+	if mask := LandMask(); mask != nil {
+		set.WithLandMask(mask)
+	}
 	batch := detector.NewDefaultBatch()
 	ring := map[int64][]core.Fix{}
 	heading := map[int64]*detector.HeadingStats{}

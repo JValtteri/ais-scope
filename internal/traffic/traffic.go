@@ -141,6 +141,12 @@ func WithBatchDetector(d BatchDetector) Option {
 	return func(b *Buffer) { b.batchDetector = d }
 }
 
+// WithLandMask gives the default detector set its land mask (finding B6).
+// It has no effect on a custom detector installed with WithDetector.
+func WithLandMask(mask detector.LandMask) Option {
+	return func(b *Buffer) { b.landMask = mask }
+}
+
 func WithClock(fn func() time.Time) Option { return func(b *Buffer) { b.now = fn } }
 func WithLogger(l *log.Logger) Option      { return func(b *Buffer) { b.log = l } }
 
@@ -150,6 +156,7 @@ type Buffer struct {
 	cfg           Config
 	detector      Detector
 	batchDetector BatchDetector
+	landMask      detector.LandMask
 	log           *log.Logger
 	now           func() time.Time
 
@@ -217,6 +224,9 @@ func New(st *store.Store, cfg Config, opts ...Option) *Buffer {
 	}
 	for _, opt := range opts {
 		opt(b)
+	}
+	if set, ok := b.detector.(*detector.Set); ok && b.landMask != nil {
+		set.WithLandMask(b.landMask)
 	}
 	return b
 }

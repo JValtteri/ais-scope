@@ -17,8 +17,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"ais-scope/internal/core"
@@ -387,13 +389,37 @@ var Modes = []string{ModeLive, ModeFull}
 // ring, about 3 h of raw fixes.
 const LiveWindow = detector.LiveWindowFixes
 
-// Run evaluates the fixture in the given mode.
+// Run evaluates the fixture in the given mode, with the bundled land mask
+// that production loads (LandMask).
 func Run(f Fixture, mode string) []core.Anomaly {
 	tracks, vessels := f.Tracks()
 	switch mode {
 	case ModeLive:
 		return RunLive(tracks, vessels, LiveWindow, time.Minute)
 	default:
-		return replay.Evaluate(tracks, vessels)
+		return replay.EvaluateMask(tracks, vessels, LandMask())
 	}
+}
+
+var (
+	landOnce sync.Once
+	landMask detector.LandMask
+)
+
+// LandMask is the bundled coastline minus lakes (web/data), the default
+// `serve` and `reevaluate` load. It is nil if the files are missing.
+func LandMask() detector.LandMask {
+	landOnce.Do(func() {
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			return
+		}
+		data := filepath.Join(filepath.Dir(file), "..", "..", "..", "web", "data")
+		mask, err := detector.LoadLandMaskFiles(
+			filepath.Join(data, "baltic_land.geojson"), filepath.Join(data, "inland_water.geojson"))
+		if err == nil {
+			landMask = mask
+		}
+	})
+	return landMask
 }

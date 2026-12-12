@@ -556,15 +556,23 @@ same window, count only the stronger one in the vessel score (ADR-009 consequenc
 **Question:** does the track pass over land in a way that cannot be explained by a
 canal, map error, or a single bad fix?
 
-**Land mask:** Natural Earth 10m land polygons (public domain), with inland water
-removed, buffered inward by 300 m to tolerate coastline generalization. OSM canals
-and fairways are whitelisted: Kiel Canal, Saimaa Canal, Göta Canal, and any
-`waterway=canal`/`fairway` within 500 m (optional refinement).
+**Land mask (`land-v0.2`):** `serve` and `reevaluate` load the bundled map
+coastline `web/data/baltic_land.geojson` minus the lakes in
+`web/data/inland_water.geojson` (flags `-land-mask`, `-water-mask`; `""`
+disables the rule). It is rasterised once at 0.005° × 0.01° (about 550 m,
+1 MB), so a point test is O(1) on the Pi. That outline is coarse: about
+4,400 vertices for the Baltic, Helsinki South Harbour 600 m and Turku harbour
+4.8 km "inland", the Bothnian coast off by more than 10 km. With it the rule
+uses `CoarseLandConfig`: only depth ≥ 20 km counts. That still catches the
+spoofing sink at 57.68 N 32.53 E, hundreds of km inland (finding B6). A
+validated coastline (Natural Earth 10m with canals whitelisted) could use the
+original thresholds below.
 
-**Rule:** sample the segment every 200 m; flag if either
+**Rule:** sample the segment every 1 km (coarse mask; 200 m with a validated
+one); flag if either
 
-- ≥ 3 consecutive fixes are ≥ 1 km inland, or
-- the sampled path spends ≥ 2 km inland continuously.
+- ≥ 3 consecutive fixes are ≥ 20 km inland (1 km), or
+- the sampled path spends ≥ 20 km inland continuously (2 km).
 
 **Suppression:** a single fix inland → `POSITION_OUTLIER` low severity, not `LAND`.
 Coordinates inside a known lake/port basin are not land.
@@ -828,7 +836,7 @@ pilot boats working the Hanko approach (59.81 N 22.91 E) are excluded.
 | `anchor_drop` | `ANCHOR_DROP` | trailing-median SOG, nav status, heading | stop to < 2 kn at ≥ 40% of a_max, ≥ 5 km from harbour, nav status 1 or ≥ 30° swing within 30 min | 0.55–0.9 |
 | `sideslip` | `SIDESLIP`, `HEADING_OFFSET_PERSISTENT` | COG vs heading, 24 h offset baseline | ≥ 20° above baseline for ≥ 15 min, > 2 kn, ≥ 500 m sideways, after a normal-heading onset; one per episode | 0.35–0.95 |
 | `motion_inconsistent` | `MOTION_*` | reported vs actual vector | speed error ≥ 3 kn or direction ≥ 30° | 0.45–0.8 |
-| `land` | `LAND_CROSSING` | land mask | ≥ 1 km inland, ≥ 3 fixes | 0.5–0.9 |
+| `land` | `LAND_CROSSING` | land mask | ≥ 20 km inland on the coarse mask, ≥ 3 fixes | 0.5–0.9 |
 | `identity` | `MMSI_*`, `IMO_*`, `IDENTITY_*` | static + simultaneous fixes | 50 km / 10 min | 0.3–0.85 |
 | `suspected_collision` | `SUSPECTED_COLLISION` | pair tracks + kinematics | CPA ≤ 100 m, ≥ 3 kn pre-speed, ≥ 500 m from port, track ≤ 120 min old + speed/course/sideslip change; closing ≥ 3 kn in the last minute | 0.60–0.95 |
 | `encounter` | `ENCOUNTER` (`kind` rendezvous/interdiction) | pair tracks, 30 s resampling | ≤ 100 m and < 5 kn for ≥ 15 min, then > 500 m for ≥ 45 min, ≥ 5 km from harbour; interdiction: ≥ 15 kn approach, other stops | 0.35–0.5 |
@@ -1008,11 +1016,11 @@ motion_inconsistent:
   speed_error_kn: 3
   direction_error_deg: 30
 
-land:
-  sample_step_m: 200
-  min_inland_km: 1
+land:              # CoarseLandConfig, for the bundled map coastline
+  sample_step_m: 1000
+  min_inland_km: 20
   min_inland_fixes: 3
-  land_buffer_m: 300
+  land_buffer_m: 20000
 
 identity:
   simultaneous_radius_km: 50

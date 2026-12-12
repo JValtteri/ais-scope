@@ -11,9 +11,11 @@ import (
 
 const (
 	LandDetector = "land"
-	LandVersion  = "land-v0.1"
+	LandVersion  = "land-v0.2"
 
-	landMaskVersion = "land-v0.1"
+	// landMaskVersion names the mask the evidence was judged against:
+	// the bundled coarse map coastline minus its lakes (CoarseLandConfig).
+	landMaskVersion = "baltic-coarse-v1"
 )
 
 // LandMask answers whether a geographic point is land. It is injected: the
@@ -119,6 +121,23 @@ func DefaultLandConfig() LandConfig {
 		MinInlandFixes: 3,
 		MinInlandPathM: 2000,
 		MaxDepthM:      10000,
+	}
+}
+
+// CoarseLandConfig is the configuration for the bundled map coastline
+// (web/data/baltic_land.geojson, about 4,400 vertices for the Baltic). That
+// outline puts Helsinki South Harbour 600 m and Turku harbour 4.8 km inland
+// and is off by more than 10 km along the Bothnian coast, so only a point at
+// least 20 km from its sea counts as inland. The spoofing sink at 57.68 N
+// 32.53 E is several hundred km inland (finding B6).
+func CoarseLandConfig() LandConfig {
+	return LandConfig{
+		SampleStepM:    1000,
+		BufferM:        20000,
+		MinInlandFixM:  20000,
+		MinInlandFixes: 3,
+		MinInlandPathM: 20000,
+		MaxDepthM:      30000,
 	}
 }
 
@@ -290,6 +309,10 @@ func pathInlandRun(mask LandMask, a, b core.Fix, stepM, bufferM float64) (float6
 func maxMForBuffer(bufferM float64) float64 {
 	if bufferM <= 0 {
 		return 2000
+	}
+	if bufferM >= 2000 {
+		// The coarse mask's buffer is itself the depth that matters.
+		return bufferM
 	}
 	return math.Max(2000, 10*bufferM)
 }

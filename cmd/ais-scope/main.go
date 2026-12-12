@@ -19,6 +19,7 @@ import (
 	"ais-scope/internal/ais"
 	"ais-scope/internal/api"
 	"ais-scope/internal/core"
+	"ais-scope/internal/detector"
 	"ais-scope/internal/ingest"
 	"ais-scope/internal/replay"
 	"ais-scope/internal/store"
@@ -26,9 +27,12 @@ import (
 )
 
 const (
-	defaultDB   = "data/ais-scope.db"
-	defaultWeb  = "web"
-	defaultAddr = ":8080"
+	defaultDB  = "data/ais-scope.db"
+	defaultWeb = "web"
+	// The land mask is the bundled map coastline minus its lakes.
+	defaultLandMask  = "web/data/baltic_land.geojson"
+	defaultWaterMask = "web/data/inland_water.geojson"
+	defaultAddr      = ":8080"
 	// The disk cap matches the RAM budget so a full graceful flush fits.
 	defaultMaxMB     = 100
 	defaultRAMMB     = 100
@@ -89,9 +93,11 @@ func serve(args []string) error {
 	retention := fs.Duration("retention", defaultRetention, "position retention")
 	poll := fs.Duration("poll", defaultPoll, "Digitraffic polling interval; 0 disables polling")
 	lookback := fs.Duration("lookback", defaultLookback, "source time window per poll")
+	landPath, waterPath := landFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	mask := loadLandMask(*landPath, *waterPath)
 	st, err := openStore(*dbPath, *maxMB, *retention)
 	if err != nil {
 		return err
@@ -101,7 +107,7 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	buf, err := openTraffic(ctx, st, *maxRAMMB, *maxTracks)
+	buf, err := openTraffic(ctx, st, *maxRAMMB, *maxTracks, mask)
 	if err != nil {
 		return err
 	}
@@ -158,6 +164,7 @@ func ingestOnce(args []string) error {
 	lookback := fs.Duration("lookback", defaultLookback, "source time window")
 	fixtureLocations := fs.String("fixture-locations", "", "recorded Digitraffic locations JSON")
 	fixtureVessels := fs.String("fixture-vessels", "", "recorded Digitraffic vessels JSON")
+	landPath, waterPath := landFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -167,7 +174,7 @@ func ingestOnce(args []string) error {
 	}
 	defer st.Close()
 
-	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks)
+	buf, err := openTraffic(context.Background(), st, *maxRAMMB, *maxTracks, loadLandMask(*landPath, *waterPath))
 	if err != nil {
 		return err
 	}
@@ -249,6 +256,7 @@ func reevaluate(args []string) error {
 	maxFixes := fs.Int("max-fixes", replay.DefaultMaxFixes, "maximum positions to load for re-evaluation")
 	dryRun := fs.Bool("dry-run", false, "report what would change without writing")
 	reportFormat := fs.String("report", "", `print a per-code and per-pattern report to stdout; "json" is the only format`)
+	landPath, waterPath := landFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -265,7 +273,8 @@ func reevaluate(args []string) error {
 	defer stop()
 
 	log.Printf("re-evaluating incidents in %s with current detector rules", *dbPath)
-	opts := replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun, Report: *reportFormat != ""}
+	opts := replay.Options{MaxFixes: *maxFixes, DryRun: *dryRun, Report: *reportFormat != "",
+		LandMask: loadLandMask(*landPath, *waterPath)}
 	result, err := replay.Run(ctx, st, opts, func(p replay.Progress) {
 		fmt.Fprintf(os.Stderr, "\r%s", formatProgress(p))
 	})
@@ -327,7 +336,29 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%ds", s)
 }
 
-func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int) (*traffic.Buffer, error) {
+// landFlags registers the land-mask flags shared by serve and reevaluate.
+func landFlags(fs *flag.FlagSet) (*string, *string) {
+	land := fs.String("land-mask", defaultLandMask, `coastline GeoJSON for the land and interference rules; "" disables them`)
+	water := fs.String("water-mask", defaultWaterMask, `inland-water GeoJSON cut out of the land mask; "" for none`)
+	return land, water
+}
+
+// loadLandMask returns nil, and logs why, when the mask cannot be loaded: the
+// land rules then stay quiet instead of judging from no data.
+func loadLandMask(landPath, waterPath string) detector.LandMask {
+	if landPath == "" {
+		return nil
+	}
+	mask, err := detector.LoadLandMaskFiles(landPath, waterPath)
+	if err != nil {
+		log.Printf("land mask disabled: %v", err)
+		return nil
+	}
+	log.Printf("land mask %s loaded (%d KiB raster)", landPath, mask.Bytes()>>10)
+	return mask
+}
+
+func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int, mask detector.LandMask) (*traffic.Buffer, error) {
 	if maxRAMMB <= 0 {
 		return nil, fmt.Errorf("max-ram-mb must be positive")
 	}
@@ -337,7 +368,11 @@ func openTraffic(ctx context.Context, st *store.Store, maxRAMMB, maxTracks int) 
 	cfg := traffic.DefaultConfig()
 	cfg.MaxRAMBytes = int64(maxRAMMB) << 20
 	cfg.MaxTracks = maxTracks
-	return traffic.Open(ctx, st, cfg)
+	opts := []traffic.Option{}
+	if mask != nil {
+		opts = append(opts, traffic.WithLandMask(mask))
+	}
+	return traffic.Open(ctx, st, cfg, opts...)
 }
 
 func openStore(path string, maxMB int, retention time.Duration) (*store.Store, error) {
