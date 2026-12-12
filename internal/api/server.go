@@ -363,6 +363,10 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		// The map draws flagged tracks at overview scale, so only incident
+		// windows are sent at full resolution; /track serves the full track.
+		total := len(fixes)
+		fixes = simplifyFlagTrack(fixes, incidentWindows(byMMSI[mmsi], flagIncidentWindow), flagTrackToleranceDeg)
 		points := make([][]any, 0, len(fixes))
 		for _, f := range fixes {
 			points = append(points, []any{round7(f.Lon), round7(f.Lat), f.EventTS.UnixMilli()})
@@ -409,7 +413,7 @@ func (s *Server) flags(w http.ResponseWriter, r *http.Request) {
 			"ship_type":    vesselShipType(vessel),
 			"max_severity": maxSeverity, "anomalies": flags,
 			"incidents": incidentJSON, "incident_count": len(incidentJSON),
-			"points": points,
+			"points": points, "points_total": total,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

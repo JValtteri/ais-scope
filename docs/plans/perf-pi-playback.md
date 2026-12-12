@@ -98,6 +98,32 @@ because the rate limiter is step 4.
 74 ms max before steps 4–6**; after, 0.5 ms p50 / 1.0 ms max for cached hits
 and 0.7–1.3 ms when the cache has expired and the body is rebuilt.
 
+### Step 7 notes (flags payload)
+
+Reference DB copy on x86, `serve -poll 0`, first request of each encoding
+to `/api/v1/map/flags?limit=100` (both are cache misses; the cache is keyed
+per encoding):
+
+| | raw | gzip (BestSpeed) | points (96 vessels) | cold latency |
+|---|---|---|---|---|
+| Before | 1,332 KB | 426 KB | 25,099 | 247 ms raw, 193 ms gzip |
+| After | 622 KB | 138 KB | 5,134 | 239 ms raw, 210 ms gzip |
+
+- `internal/api/flagtrack.go`: every fix within ±1 h of any finding (all
+  findings, not just the first per incident, so it is a superset of the
+  client's `INCIDENT_WINDOW_MS` windows), its two neighbours, and the track
+  endpoints are sent unchanged; the rest is Douglas–Peucker at 0.01° (about
+  half a pixel at full-map zoom). The client draws flagged tracks only inside
+  incident windows (`incidentTrackSegments` → `classifiedTrackRuns`), and
+  selection fetches `/vessels/{mmsi}/track?limit=5000` (`loadSelection`), so
+  nothing visible changes.
+- Contract: `items` and every field are unchanged; added `points_total` (fix
+  count before simplification).
+- The remaining raw bytes are mostly `anomalies`/`incidents` evidence.
+- Cold latency is unchanged: it is the per-vessel `vesselInfo` and track
+  queries, not encoding. Not addressed here; `?since=version` deltas also not
+  done.
+
 ### Step 8 notes (memory)
 
 Reference DB copy on x86, `serve -poll 0`, VmRSS from `/proc/<pid>/status`
