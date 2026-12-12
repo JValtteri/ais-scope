@@ -1151,6 +1151,7 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	// RAM first, as in Fixes, so a queued anomaly is never missed.
 	b.mu.RLock()
 	pending := append(b.unsavedAnomaliesLocked(), b.anomalies...)
+	retracting := b.retractingLocked()
 	b.mu.RUnlock()
 	stored, err := b.store.Anomalies(ctx, from, to, fetch)
 	if err != nil {
@@ -1162,16 +1163,12 @@ func (b *Buffer) Anomalies(ctx context.Context, from, to time.Time, limit int) (
 	if len(pending) > fetch {
 		pending = pending[len(pending)-fetch:]
 	}
-	type anomalyKey struct {
-		mmsi    int64
-		code    string
-		version string
-		start   int64
-		end     int64
-	}
 	byKey := map[anomalyKey]core.Anomaly{}
 	for _, a := range append(stored, pending...) {
-		key := anomalyKey{a.MMSI, a.Code, a.DetectorVersion, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+		key := anomalyKeyOf(a)
+		if retracting[key] {
+			continue // superseded; its delete is still queued
+		}
 		if _, ok := byKey[key]; !ok {
 			byKey[key] = a
 		}

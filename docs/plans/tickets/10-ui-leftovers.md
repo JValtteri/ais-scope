@@ -1,6 +1,6 @@
 # 10 — Small UI leftovers
 
-**Status: done** — hash follows hand edits and carries/saves playback speed; gap line #5a7aff (3.4:1 on water); detector.Set keeps one of an overlapping SPEED_DROP/ANCHOR_DROP pair (the earlier-decided one), live and full.
+**Status: done** — hash follows hand edits and carries/saves playback speed; gap line #5a7aff (3.4:1 on water); an overlapping ANCHOR_DROP supersedes the SPEED_DROP (dropped in the Set, retracted from RAM, queue and store live).
 
 - Add a `hashchange` listener. Save playback speed and put it in the hash.
 - The gap line has 2.15:1 contrast against water; raise it to at least 3:1.

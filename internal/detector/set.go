@@ -80,28 +80,28 @@ func (s *Set) darkGap(fixes []core.Fix) []core.Anomaly {
 	})
 }
 
-// oneFindingPerStop keeps one finding per stop. SpeedChange leaves a stop
-// reported at anchor to AnchorDrop, but only looks SpeedChangeConfig.Window
-// past it: a ship that reports nav status 1 later gets a SPEED_DROP first
-// and an ANCHOR_DROP when the status arrives. Of a SPEED_DROP and an
-// ANCHOR_DROP that overlap in time, the one decided later (later EndedAt;
-// on a tie the SPEED_DROP) is dropped. Both detectors are causal enough that
-// live, the window deciding the second still holds the first, so the second
-// is never emitted and the first is never withdrawn.
+// Supersedes reports whether finding a replaces finding b: an ANCHOR_DROP
+// and a SPEED_DROP of the same vessel that overlap in time describe one stop,
+// and the anchor drop is the more specific of the two. SpeedChange leaves a
+// stop reported at anchor to AnchorDrop, but only looks
+// SpeedChangeConfig.Window past it, so a ship that reports nav status 1
+// later gets a SPEED_DROP first and an ANCHOR_DROP when the status arrives.
+// Live, the caller retracts a SPEED_DROP it emitted before the ANCHOR_DROP
+// that supersedes it.
+func Supersedes(a, b core.Anomaly) bool {
+	return a.Code == AnchorDropCode && b.Code == "SPEED_DROP" && a.MMSI == b.MMSI &&
+		!b.StartedAt.After(a.EndedAt) && !a.StartedAt.After(b.EndedAt)
+}
+
+// oneFindingPerStop drops every SPEED_DROP an ANCHOR_DROP in out supersedes.
 func oneFindingPerStop(out []core.Anomaly) []core.Anomaly {
 	drop := map[int]bool{}
-	for i, a := range out {
+	for _, a := range out {
 		if a.Code != AnchorDropCode {
 			continue
 		}
 		for j, b := range out {
-			if b.Code != "SPEED_DROP" || b.MMSI != a.MMSI ||
-				b.StartedAt.After(a.EndedAt) || a.StartedAt.After(b.EndedAt) {
-				continue
-			}
-			if a.EndedAt.After(b.EndedAt) {
-				drop[i] = true
-			} else {
+			if Supersedes(a, b) {
 				drop[j] = true
 			}
 		}

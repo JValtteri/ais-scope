@@ -20,9 +20,14 @@ const (
 type persistBatch struct {
 	fixes     []core.Fix
 	anomalies []core.Anomaly
+	// retract holds the keys of findings to delete after the write: ones a
+	// later finding superseded (detector.Supersedes).
+	retract []core.Anomaly
 }
 
-func (p persistBatch) empty() bool { return len(p.fixes) == 0 && len(p.anomalies) == 0 }
+func (p persistBatch) empty() bool {
+	return len(p.fixes) == 0 && len(p.anomalies) == 0 && len(p.retract) == 0
+}
 
 // persistState holds flagged traffic decided under Buffer.mu but not yet
 // committed. applyFix only queues; Ingest writes the queue in one transaction
@@ -62,6 +67,59 @@ func (b *Buffer) queueAnomaliesLocked(anomalies []core.Anomaly) {
 	}
 }
 
+// retractAnomalyLocked withdraws an emitted finding: it leaves RAM and the
+// write queue now, and the store after the next write, which also deletes a
+// copy already in flight. Callers hold b.mu.
+func (b *Buffer) retractAnomalyLocked(a core.Anomaly) {
+	key := anomalyKeyOf(a)
+	kept := b.anomalies[:0]
+	for _, x := range b.anomalies {
+		if anomalyKeyOf(x) == key {
+			b.ramBytes -= approxAnomalyBytes(x)
+			continue
+		}
+		kept = append(kept, x)
+	}
+	b.anomalies = kept
+	queued := b.persist.queued.anomalies[:0]
+	for _, x := range b.persist.queued.anomalies {
+		if anomalyKeyOf(x) != key {
+			queued = append(queued, x)
+		}
+	}
+	b.persist.queued.anomalies = queued
+	b.persist.queued.retract = append(b.persist.queued.retract, a)
+}
+
+// retractingLocked reports the keys of findings waiting to be deleted.
+// Callers hold b.mu (read or write).
+func (b *Buffer) retractingLocked() map[anomalyKey]bool {
+	n := len(b.persist.inflight.retract) + len(b.persist.queued.retract)
+	if n == 0 {
+		return nil
+	}
+	out := make(map[anomalyKey]bool, n)
+	for _, batch := range []persistBatch{b.persist.inflight, b.persist.queued} {
+		for _, a := range batch.retract {
+			out[anomalyKeyOf(a)] = true
+		}
+	}
+	return out
+}
+
+// anomalyKey is the store's unique key of a finding.
+type anomalyKey struct {
+	mmsi    int64
+	code    string
+	version string
+	start   int64
+	end     int64
+}
+
+func anomalyKeyOf(a core.Anomaly) anomalyKey {
+	return anomalyKey{a.MMSI, a.Code, a.DetectorVersion, a.StartedAt.UnixMilli(), a.EndedAt.UnixMilli()}
+}
+
 // resetPersistLocked drops unsaved writes. Load uses it: the state it
 // rebuilds comes from disk, and after ResetIncidents a queued anomaly would
 // carry an incident id from the replaced table.
@@ -91,7 +149,20 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 	if write == nil {
 		write = b.store.PersistBatch
 	}
-	err := write(ctx, batch.fixes, batch.anomalies)
+	var err error
+	if len(batch.fixes) > 0 || len(batch.anomalies) > 0 {
+		err = write(ctx, batch.fixes, batch.anomalies)
+	}
+	if err == nil && len(batch.retract) > 0 {
+		if _, derr := b.store.DeleteAnomalies(ctx, batch.retract); derr != nil {
+			// The rows are written; only the deletes are retried.
+			b.mu.Lock()
+			b.persist.inflight = persistBatch{}
+			b.persist.queued.retract = append(batch.retract, b.persist.queued.retract...)
+			b.mu.Unlock()
+			return fmt.Errorf("retract superseded flags: %w", derr)
+		}
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -103,6 +174,7 @@ func (b *Buffer) persistQueued(ctx context.Context) error {
 	b.persist.queued = persistBatch{
 		fixes:     append(batch.fixes, newer.fixes...),
 		anomalies: append(batch.anomalies, newer.anomalies...),
+		retract:   append(batch.retract, newer.retract...),
 	}
 	if n := len(b.persist.queued.fixes) - maxUnsavedFixes; n > 0 {
 		b.log.Printf("persist queue full: dropping %d unsaved flagged fixes", n)
