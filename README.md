@@ -34,11 +34,7 @@ one data source keep the development dataset within the 1 GB cap. See
    flagged (teleport, dark gap with projection deviation, sharp speed change,
    sustained sideslip, land crossing, identity conflict, suspected collision, and
    so on). Selecting a reason highlights the exact track segment and shows the
-   numbers behind it. A suspected collision is always labelled **unconfirmed**:
-   AIS shows proximity and kinematics, not physical contact.
-5. **Evidence, not verdicts**: every flag is explainable, versioned, and marked
-   for human review. AIS anomalies have many innocent causes, including receiver
-   errors, GNSS interference, and transponder faults.
+   numbers behind it. AIS shows proximity and kinematics, not physical contact.
 
 ## Documentation
 
@@ -70,92 +66,73 @@ go run ./cmd/ais-scope serve
 # open http://localhost:8080
 ```
 
-For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
-once, and `serve` polls every minute by default. Normal positions stay in a RAM
-buffer (default 100 MiB, `--max-ram-mb`) at a 10-minute per-track resolution and
-are written to SQLite only on a graceful shutdown. The newest position of every
-track is kept in RAM and overlaid on all read endpoints, so the UI shows live
-traffic despite the sparse disk history. The live view holds at most 5,000
-tracks by default (`--max-tracks`); flagged tracks are kept first, and evicted
-tracks remain available from the disk history.
+## Deploying on a Raspberry Pi
 
-A position that triggers a flag is persisted immediately, together with the
-history of its track. An incident is one kind of suspicious behaviour: the first
-flag of a new incident is always saved immediately, while repeated flags of the
-same kind are stored at 5-minute resolution. A different kind of flag is a new
-incident and is also saved immediately. Clean positions on an incident track
-follow the same 5-minute resolution; only a clean position that was actually
-stored ends the incident, so a brief clean gap does not split a jamming event
-into several incidents. The map draws every saved anomalous position, while the
-review list under vessel details shows only the first flag of each incident.
+Target: Raspberry Pi 3B+ (1 GB RAM) running 32-bit Raspbian (armv7).
 
-All detector families in the catalog are implemented. Per-vessel detectors
-(teleport, dark gap, speed change, sideslip, motion mismatch, identity, and
-land) run on each incoming fix; cross-vessel detectors (fleet identity
-conflicts, suspected collisions, and encounters) run on a
-fleet-wide window during ingest. The land detector needs a validated coastline
-mask and stays silent until one is supplied, because the bundled shoreline is
-only a rendering layer. The encounter detector uses a small offline list of
-Baltic harbour points; a meeting inside 5 km of one of them is not reported.
-Deployments with a real port or anchorage dataset can inject it with
-`Batch.WithPort` and `Batch.WithHarbour`; the same inputs drive the collision
-exclusion. Every finding carries a detector version, a human-readable summary,
-and the numbers used to reach it; suspected collisions are always labelled
-unconfirmed.
+```bash
+make build-pi             # bin/ais-scope-linux-armv7, static, CGO-free
+scp bin/ais-scope-linux-armv7 pi@raspberrypi:ais-scope/ais-scope
+scp -r web pi@raspberrypi:ais-scope/
+# on the Pi
+cd ais-scope && ./ais-scope serve --web web --db data/ais-scope.db --addr :8080
+```
 
-A collision needs projected positions within 100 m at a common time, a median
-pre-event SOG of at least 3 kn on one vessel, and a significant speed, course, or
-sideslip change during the encounter. Pairs within 500 m of a port or anchorage,
-pairs with a majority anchored/moored status, and tracks whose newest fix is more
-than 120 minutes older than the snapshot are suppressed. A stale track can only
-be part of a collision if it was stationary below 0.5 kn. Teleport and
-simultaneous-position findings trigger once per vessel until that vessel has had
-no anomalous findings for 60 minutes.
-An encounter needs both vessels below 5 kn, within 100 m for at least 15 min,
-and at least 5 km from a harbour; it ends once they are over 500 m apart for
-45 min.
+The binary sets a soft Go memory limit of 300 MiB at startup so the garbage
+collector stays well inside the 1 GB budget. Override it by setting
+`GOMEMLIMIT` (for example `GOMEMLIMIT=200MiB ./ais-scope serve`); any value in
+the environment disables the built-in default. 64-bit Raspberry Pi OS (arm64)
+would give a little more headroom and speed but is optional.
 
-The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
-for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
-their history for one year. When the byte cap forces deletions, unflagged
-history goes first, but flagged history may stay at most 4× as far back as the
-oldest unflagged position. Older findings are dropped first, lowest severity
-first, and then the flagged positions past that horizon. `/api/v1/health`
-reports `flagged_positions`, `flagged_position_share`, `flagged_db_bytes_est`
-and `unflagged_horizon_hours` (how far back unflagged traffic really reaches),
-all as of the last prune. These limits are set with CLI flags only; there is
-no runtime settings endpoint or admin UI. Data is pruned after each ingest
-batch. WAL journaling keeps committed data durable across restarts; the byte
-budget counts the database and its WAL/shared-memory files. The one-shot
-`ingest` command flushes before exiting because it has no long-running shutdown.
+### Clearing superseded findings from a production database
 
-To bring an older database up to the current detector rules, stop the server and
-run `ais-scope reevaluate --db data/ais-scope.db`. It replays every stored
-position with the present per-vessel and cross-vessel detectors, replaces the
-anomaly table in one transaction, and updates position flag codes. Live
-findings whose detectors need denser fixes than are stored (collisions,
-encounters, speed changes, sideslip, motion mismatches; see
-`replay.KeptCodes`) are kept rather than deleted. The command
-prints a progress indicator with object count, percent complete, and ETA. Use
-`--dry-run` to preview the result without writing.
+Findings from retuned rules keep their tracks protected until the size cap
+ages them out. The current binary does that by itself under cap pressure, so
+rewriting the database is optional. If you do want to rewrite it, follow
+these steps. `reevaluate` alone is not enough: it keeps every stored live
+finding whose code is in `replay.KeptCodes` (collisions, encounters, speed
+changes, motion mismatches) whatever its `detector_version`.
 
-API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
-`/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
-`/api/v1/anomalies`, `/api/v1/map/flags` (flagged tracks and event
-geometry for the map, in one bounded response), and for replay playback
-`/api/v1/replay/frames?from=&to=&step=` (up to 32 time frames per request as
-column arrays; `&delta=1` sends only the vessels whose fix changed since the previous frame) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
-vessel). The API is read-only: a client
-cannot modify the database, so no auth layer is needed in this offline, read-only app.
-API requests are limited per client IP (60-request burst, then 2/s) and
-expensive map queries are capped at four concurrent requests; health checks use
-a separate read-only SQLite connection so they stay responsive under load.
-Behind a reverse proxy, configure the proxy to preserve client IPs if per-client
-limits are required. Successful read responses are cached in-process for 15
-seconds, keyed by request URI and the current ingest version, and carry an ETag
-so unchanged data can be revalidated with `304 Not Modified`. Larger JSON
-responses are gzip-compressed when the client accepts it. `/health` reports
-`data_version`, which increases once per applied ingest snapshot.
+1. Stop the server so nothing writes to the file. A copy taken while it runs
+   can miss the WAL.
+2. Back up every file of the database:
+   `mkdir -p backup && cp data/ais-scope.db* backup/`.
+3. List what is stored, and list the current versions in the source tree:
+
+   ```bash
+   sqlite3 data/ais-scope.db \
+     "SELECT detector_version, code, COUNT(*) FROM anomaly GROUP BY 1, 2 ORDER BY 1"
+   grep -h 'Version *= "' internal/detector/*.go
+   ```
+
+   A version is superseded when the same detector family has a newer one
+   (for example `suspected_collision-v0.2` once the code says `-v0.3`).
+4. Delete only the superseded versions. As of 2026-12-12 these are:
+
+   ```bash
+   sqlite3 data/ais-scope.db "DELETE FROM anomaly WHERE detector_version IN
+     ('suspected_collision-v0.2', 'encounter-v0.1', 'sideslip-v0.1', 'speed_change-v0.1');
+     PRAGMA wal_checkpoint(TRUNCATE);"
+   ```
+
+5. Optionally, bring the remaining findings up to the current rules. Run
+   `reevaluate` on a copy, check it, then swap the copy in:
+
+   ```bash
+   mkdir -p /tmp/reeval && cp data/ais-scope.db* /tmp/reeval/
+   ./ais-scope reevaluate -db /tmp/reeval/ais-scope.db -max-db-mb 100 -retention 96h
+   mv /tmp/reeval/ais-scope.db data/ais-scope.db && rm -f data/ais-scope.db-wal data/ais-scope.db-shm
+   ```
+
+   Pass the same `-max-db-mb` and `-retention` that `serve` uses. Before the
+   `mv`, the copy must have no `-wal` file left, or the swap loses its last
+   writes.
+6. Start the server. Unprotected history older than the unflagged retention
+   goes on the first prune. Watch `flagged_position_share` drop and
+   `unflagged_horizon_hours` grow in `/api/v1/health`. To restore the backup,
+   stop the server and copy the `backup/` files back.
+
+---
 
 ### Canvas map UI
 
@@ -239,72 +216,6 @@ The UI has no build step, CDN, or external tiles:
 - Vessel lists and detail panels show flag emoji plus flag-state name and a
   human-readable AIS ship type (e.g. "Cargo ship", code 70).
 
-## Deploying on a Raspberry Pi
-
-Target: Raspberry Pi 3B+ (1 GB RAM) running 32-bit Raspbian (armv7).
-
-```bash
-make build-pi             # bin/ais-scope-linux-armv7, static, CGO-free
-scp bin/ais-scope-linux-armv7 pi@raspberrypi:ais-scope/ais-scope
-scp -r web pi@raspberrypi:ais-scope/
-# on the Pi
-cd ais-scope && ./ais-scope serve --web web --db data/ais-scope.db --addr :8080
-```
-
-The binary sets a soft Go memory limit of 300 MiB at startup so the garbage
-collector stays well inside the 1 GB budget. Override it by setting
-`GOMEMLIMIT` (for example `GOMEMLIMIT=200MiB ./ais-scope serve`); any value in
-the environment disables the built-in default. 64-bit Raspberry Pi OS (arm64)
-would give a little more headroom and speed but is optional.
-
-### Clearing superseded findings from a production database
-
-Findings from retuned rules keep their tracks protected until the size cap
-ages them out. The current binary does that by itself under cap pressure, so
-rewriting the database is optional. If you do want to rewrite it, follow
-these steps. `reevaluate` alone is not enough: it keeps every stored live
-finding whose code is in `replay.KeptCodes` (collisions, encounters, speed
-changes, motion mismatches) whatever its `detector_version`.
-
-1. Stop the server so nothing writes to the file. A copy taken while it runs
-   can miss the WAL.
-2. Back up every file of the database:
-   `mkdir -p backup && cp data/ais-scope.db* backup/`.
-3. List what is stored, and list the current versions in the source tree:
-
-   ```bash
-   sqlite3 data/ais-scope.db \
-     "SELECT detector_version, code, COUNT(*) FROM anomaly GROUP BY 1, 2 ORDER BY 1"
-   grep -h 'Version *= "' internal/detector/*.go
-   ```
-
-   A version is superseded when the same detector family has a newer one
-   (for example `suspected_collision-v0.2` once the code says `-v0.3`).
-4. Delete only the superseded versions. As of 2026-12-12 these are:
-
-   ```bash
-   sqlite3 data/ais-scope.db "DELETE FROM anomaly WHERE detector_version IN
-     ('suspected_collision-v0.2', 'encounter-v0.1', 'sideslip-v0.1', 'speed_change-v0.1');
-     PRAGMA wal_checkpoint(TRUNCATE);"
-   ```
-
-5. Optionally, bring the remaining findings up to the current rules. Run
-   `reevaluate` on a copy, check it, then swap the copy in:
-
-   ```bash
-   mkdir -p /tmp/reeval && cp data/ais-scope.db* /tmp/reeval/
-   ./ais-scope reevaluate -db /tmp/reeval/ais-scope.db -max-db-mb 100 -retention 96h
-   mv /tmp/reeval/ais-scope.db data/ais-scope.db && rm -f data/ais-scope.db-wal data/ais-scope.db-shm
-   ```
-
-   Pass the same `-max-db-mb` and `-retention` that `serve` uses. Before the
-   `mv`, the copy must have no `-wal` file left, or the swap loses its last
-   writes.
-6. Start the server. Unprotected history older than the unflagged retention
-   goes on the first prune. Watch `flagged_position_share` drop and
-   `unflagged_horizon_hours` grow in `/api/v1/health`. To restore the backup,
-   stop the server and copy the `backup/` files back.
-
 ## Recommended stack at a glance
 
 | Layer | Recommended | Main reason |
@@ -320,35 +231,6 @@ changes, motion mismatches) whatever its `detector_version`.
 | Charts/table | uPlot, TanStack Table + Virtual | Fast vessel telemetry charts and long result lists |
 | Tests | `go test`, rapid, testify, testcontainers-go, kin-openapi, Vitest, Playwright, k6 | Covers pure detectors, DB/API integration, UI replay, and load |
 | Deploy | Docker Compose on one VPS, S3-compatible backups | Right-sized for a Baltic regional service; clear scale-up path |
-
-## Backend sizing at a glance
-
-These are planning envelopes, not measured benchmarks. The model assumes
-**20–60 million AIS messages/day**, 90 days of raw positions in the database,
-2+ years of Parquet archive, and peak ingest of roughly 1,500–2,500 messages/s.
-Phase 0 replaces the assumption with measured volume.
-
-| Tier | vCPU | RAM | Hot NVMe | Object storage | Fits |
-|---|---|---|---|---|---|
-| Local development | 4 | 8 GB | 80 GB free | — | Fixtures, 1–7 days of data, Docker Compose |
-| MVP / low traffic | 4 | 16 GB | 500 GB | 1 TB | FI+DK feeds, 90 days, tens of users |
-| Recommended production | 8 | 32 GB | 1 TB | 2–4 TB | 90 days raw, 2+ years Parquet, 100+ concurrent users |
-| Scale-up | 16 DB + 8 workers | 64 GB DB + 16–32 GB workers | 2 TB+ | 5 TB+ | > 60M msgs/day or heavy analytics |
-
-Rules of thumb:
-
-- **Storage** ≈ `[7 days × messages/day + 83 days × messages/day ÷ compression] ×
-  150 B × 1.5`, with 3–6× compression after 7 days. Budget **150–500 GB** for the
-  90-day hot database and **0.3–1 TB/year** of Parquet, depending on source mix and
-  deduplication.
-- **RAM** is mostly PostgreSQL (`shared_buffers` ≈ 25% of host RAM) plus OS page
-  cache. The Go API itself typically uses 100–300 MB; the Go detector worker is
-  sized for 0.5–2 GB per concurrent job.
-- **CPU** is bursty: ingest and nightly detection matter more than average load.
-  4 vCPU is the floor; 8 vCPU leaves room for PostgreSQL, compression, backfills,
-  and a 24-hour detector run under 10 minutes.
-- Keep at least **20–30% free disk** for WAL, vacuum, compression, and restore
-  headroom.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.1 for the detailed model.
 
@@ -368,6 +250,69 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.1 for the detailed model.
 - **Users**: anonymous, read-only triage UI; no accounts in the MVP. Review
   feedback is stored with a local anonymous identity and rate limits.
 - **Platform**: responsive desktop-first web app; no native mobile app.
+
+## Misc
+
+For a real single-source run, omit the fixture flags: `ingest` polls Digitraffic
+once, and `serve` polls every minute by default. Normal positions stay in a RAM
+buffer (default 100 MiB, `--max-ram-mb`) at a 10-minute per-track resolution and
+are written to SQLite only on a graceful shutdown. The newest position of every
+track is kept in RAM and overlaid on all read endpoints, so the UI shows live
+traffic despite the sparse disk history. The live view holds at most 5,000
+tracks by default (`--max-tracks`); flagged tracks are kept first, and evicted
+tracks remain available from the disk history.
+
+The local DB defaults to 100 MiB so a full RAM flush fits, with 24 h retention
+for unflagged history; caps over 1000 MiB are rejected. Flagged tracks keep
+their history for one year. When the byte cap forces deletions, unflagged
+history goes first, but flagged history may stay at most 4× as far back as the
+oldest unflagged position. Older findings are dropped first, lowest severity
+first, and then the flagged positions past that horizon. `/api/v1/health`
+reports `flagged_positions`, `flagged_position_share`, `flagged_db_bytes_est`
+and `unflagged_horizon_hours` (how far back unflagged traffic really reaches),
+all as of the last prune. These limits are set with CLI flags only; there is
+no runtime settings endpoint or admin UI. Data is pruned after each ingest
+batch. WAL journaling keeps committed data durable across restarts; the byte
+budget counts the database and its WAL/shared-memory files. The one-shot
+`ingest` command flushes before exiting because it has no long-running shutdown.
+
+A position that triggers a flag is persisted immediately, together with the
+history of its track. An incident is one kind of suspicious behaviour: the first
+flag of a new incident is always saved immediately, while repeated flags of the
+same kind are stored at 5-minute resolution. A different kind of flag is a new
+incident and is also saved immediately. Clean positions on an incident track
+follow the same 5-minute resolution; only a clean position that was actually
+stored ends the incident, so a brief clean gap does not split a jamming event
+into several incidents. The map draws every saved anomalous position, while the
+review list under vessel details shows only the first flag of each incident.
+
+To bring an older database up to the current detector rules, stop the server and
+run `ais-scope reevaluate --db data/ais-scope.db`. It replays every stored
+position with the present per-vessel and cross-vessel detectors, replaces the
+anomaly table in one transaction, and updates position flag codes. Live
+findings whose detectors need denser fixes than are stored (collisions,
+encounters, speed changes, sideslip, motion mismatches; see
+`replay.KeptCodes`) are kept rather than deleted. The command
+prints a progress indicator with object count, percent complete, and ETA. Use
+`--dry-run` to preview the result without writing.
+
+API endpoints: `/api/v1/health`, `/api/v1/detectors`, `/api/v1/vessels`,
+`/api/v1/vessels/{mmsi}`, `/api/v1/vessels/{mmsi}/track`,
+`/api/v1/anomalies`, `/api/v1/map/flags` (flagged tracks and event
+geometry for the map, in one bounded response), and for replay playback
+`/api/v1/replay/frames?from=&to=&step=` (up to 32 time frames per request as
+column arrays; `&delta=1` sends only the vessels whose fix changed since the previous frame) plus `/api/v1/replay/vessels?mmsi=` (metadata, fetched once per
+vessel). The API is read-only: a client
+cannot modify the database, so no auth layer is needed in this offline, read-only app.
+API requests are limited per client IP (60-request burst, then 2/s) and
+expensive map queries are capped at four concurrent requests; health checks use
+a separate read-only SQLite connection so they stay responsive under load.
+Behind a reverse proxy, configure the proxy to preserve client IPs if per-client
+limits are required. Successful read responses are cached in-process for 15
+seconds, keyed by request URI and the current ingest version, and carry an ETag
+so unchanged data can be revalidated with `304 Not Modified`. Larger JSON
+responses are gzip-compressed when the client accepts it. `/health` reports
+`data_version`, which increases once per applied ingest snapshot.
 
 ## Coverage reality check
 
@@ -395,26 +340,5 @@ This is documented in detail in [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md).
   Commons, public domain, or explicitly licensed community uploads).
 
 Attribution strings are shown in the "About data" panel.
-
-## Non-goals for v1
-
-- Global or satellite AIS coverage.
-- Collision avoidance, collision-risk warnings, or navigation advice. A
-  *suspected collision* flag is retrospective triage of AIS kinematics, not a
-  safety system.
-- Automated reporting to authorities, or claims that a vessel has broken the law.
-- Predictive ETA, fleet management, multi-tenant accounts, native mobile apps.
-- Real-time anomaly alerts by email/SMS (the architecture leaves room for it).
-
-## Ethical and legal stance
-
-AIS is a public safety broadcast, but publishing "suspicious vessel" labels can
-harm operators and is technically uncertain. The app therefore:
-
-- uses neutral wording ("flagged for review", "anomaly", "not observed");
-- shows confidence and data-quality caveats next to every flag;
-- keeps a human in the loop and records dismissals with reasons;
-- never asserts intent or identity from AIS alone;
-- documents detector versions and thresholds so results are reproducible.
 
 See ADR-020 in [docs/DECISIONS.md](docs/DECISIONS.md).
